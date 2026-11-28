@@ -55,13 +55,14 @@ COMPANIONS = frozenset({"go2rtc", "aec"})
 #   displays.read                see which screens are checking in (bdh_sdk.displays)
 #   stays.read                   see who is staying (bdh_sdk.stays)
 #   tools                        run assistant sessions over the apps' tools (bdh_sdk.tools)
+#   assistant.control            turn the voice assistant on or off (bdh_sdk.assistant)
 _ENTITY_GLOB = r"[a-z0-9_*]+(\.[a-z0-9_*]+)?"
 _TOPIC_GLOB = r"[A-Za-z0-9_./*#+-]+"
 _PERMISSION_RE = re.compile(
     rf"(ha\.read:{_ENTITY_GLOB}"
     r"|ha\.call:[a-z0-9_]+\.([a-z0-9_]+|\*)"
     rf"|events\.(publish|subscribe):{_TOPIC_GLOB}"
-    r"|alerts|speakers|media|displays\.read|stays\.read|tools)"
+    r"|alerts|speakers|media|displays\.read|stays\.read|tools|assistant\.control)"
 )
 
 

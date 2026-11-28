@@ -217,6 +217,8 @@ PERMISSION_RULES = {
     "hub.brand": _anyone,
     "displays.status": _require("displays.read"),
     "stays.current": _require("stays.read"),
+    "assistant.status": _anyone,
+    "assistant.set": _require("assistant.control"),
     "tools.open": _require("tools"),
     "tools.list": _require("tools"),
     "tools.call": _require("tools"),
@@ -264,7 +266,9 @@ class FakeBroker:
     speaker without ``caps["audio"]`` is ``unsupported``). It runs the
     ``tools.*`` ops (assistant sessions) over tools added with
     :meth:`add_tool`, in the mode the hub would pick (:meth:`session_mode`),
-    and records each call in :attr:`tool_calls`. Anything else answers ``None`` unless a
+    and records each call in :attr:`tool_calls`. It answers ``assistant.status``
+    / ``assistant.set`` from :attr:`assistant` (the voice assistant switch;
+    ``set`` records ``app:<app_id>`` as the source). Anything else answers ``None`` unless a
     handler is registered with :meth:`on` (``fn(payload) -> result``; raise
     :class:`FakeBroker.Error` to fail the call). With ``permissions`` (a
     list of manifest permission strings) every op is checked first under the
@@ -303,6 +307,8 @@ class FakeBroker:
         self.ready_since = None  # aware datetime; None means "when the FakeBroker was made"
         self._created = _utcnow()
         self.stay = None  # bdh_sdk.Stay in progress (stays.current); None between stays
+        # The voice assistant switch (assistant.status / assistant.set).
+        self.assistant = {"enabled": True, "changed_at": None, "source": "", "reason": ""}
         self.assistant_tools = {}  # name -> (Tool, fn(args) -> result)
         self.assistant_dashboard_control = True
         self.sessions = {}  # token -> {"sid", "kind", "display", "app"}
@@ -528,6 +534,8 @@ class FakeBroker:
             return self._displays()
         elif op == "stays.current":
             return self._stay()
+        elif op in ("assistant.status", "assistant.set"):
+            return self._assistant(op, p)
         elif op == "ha.registry":
             return self._registry(p.get("platform"), self._instance(p))
         elif op == "ha.get_all_states":
@@ -620,6 +628,14 @@ class FakeBroker:
             return t.isoformat() if t else None
         return {"stay": {"guest": s.guest, "arrival": iso(s.arrival), "checkout": iso(s.checkout),
                          "owner": bool(s.owner), "key": stays.key(s.guest, s.arrival)}}
+
+    def _assistant(self, op, p):
+        if op == "assistant.set":
+            if not isinstance(p.get("enabled"), bool):
+                raise FakeBroker.Error("invalid", "enabled must be true or false")
+            self.assistant = {"enabled": p["enabled"], "changed_at": _utcnow().isoformat(),
+                              "source": f"app:{self.app_id}", "reason": str(p.get("reason") or "")[:120]}
+        return dict(self.assistant)
 
     def _registry(self, platform, instance=None):
         from . import grants
