@@ -686,6 +686,25 @@ with FakeBroker(permissions=["stays.read"], install=True) as broker:
     assert stays.current().stay.guest == "The Smiths"
 ```
 
+## Voice assistant switch
+
+The hub has one on/off switch for the voice assistant (the screens' top-bar
+button, Settings → Voice assistant). Off, the screens stop listening for the
+wake word and release the mic they opened for it; other mic users (camera
+talk-back) carry on. It stays off until someone turns it back on.
+
+```python
+from bdh_sdk import assistant
+
+assistant.status()   # AssistantState(enabled, changed_at, source, reason); any app
+assistant.set_enabled(True, "new stay")   # needs the assistant.control permission
+```
+
+The hub records the calling app (`app:<id>`) as the source of each change;
+keep `reason` short and free of guest names. Hubs without the switch answer
+`status()` with `rpc.BrokerError(code="not_found")`. In tests,
+`FakeBroker.assistant` holds the switch.
+
 ## Assistant tools
 
 An app offers the hub's assistant things to look up or do with a `tools`

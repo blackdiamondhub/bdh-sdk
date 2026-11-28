@@ -286,6 +286,39 @@ class InstalledTests(unittest.TestCase):
         self.broker.stay = Stay("Gone", arrival, datetime.now(timezone.utc) - timedelta(minutes=1))
         self.assertIsNone(stays.current())
 
+    def test_assistant_switch(self):
+        from bdh_sdk import assistant
+
+        self.broker.app_id = "stays"
+        self.broker.permissions = ["stays.read"]
+        state = assistant.status()  # open to every app
+        self.assertTrue(state.enabled)
+        self.assertIsNone(state.changed_at)
+        with self.assertRaises(rpc.PermissionDenied):
+            assistant.set_enabled(True, "new stay")
+        self.assertTrue(self.broker.assistant["enabled"])
+
+        self.broker.permissions = ["assistant.control"]
+        off = assistant.set_enabled(False, "x" * 500)
+        self.assertFalse(off.enabled)
+        self.assertEqual(off.source, "app:stays")
+        self.assertEqual(len(off.reason), assistant.MAX_REASON)
+        self.assertIsNotNone(off.changed_at.tzinfo)
+        self.assertFalse(assistant.status().enabled)
+        self.assertTrue(assistant.set_enabled(True).enabled)
+        with self.assertRaises(TypeError):
+            assistant.set_enabled("off")
+
+    def test_assistant_status_on_old_hub(self):
+        from bdh_sdk import assistant, testing
+
+        self.broker.permissions = []
+        rules = {k: v for k, v in testing.PERMISSION_RULES.items() if not k.startswith("assistant.")}
+        with mock.patch.dict(testing.PERMISSION_RULES, rules, clear=True):
+            with self.assertRaises(rpc.BrokerError) as caught:
+                assistant.status()
+        self.assertEqual(caught.exception.code, "not_found")
+
     def test_stays_current_needs_permission_and_raises(self):
         from bdh_sdk import Stay, stays
 

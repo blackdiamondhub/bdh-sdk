@@ -51,7 +51,7 @@ _READ_OPS = frozenset({
     "ha.get_entity_state", "ha.get_entity_states", "ha.get_history",
     "ha.get_all_states", "ha.get_static", "ha.instances", "ha.registry", "speakers.list", "speakers.devices",
     "secrets.get",
-    "displays.status", "stays.current", "tools.list",
+    "displays.status", "stays.current", "tools.list", "assistant.status",
 })
 _RETRY_STATUS = frozenset({502, 503, 504})
 
