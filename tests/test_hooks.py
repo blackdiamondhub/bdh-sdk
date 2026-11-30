@@ -1,5 +1,5 @@
 import unittest
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from unittest import mock
 
 from bdh_sdk import hooks
@@ -183,3 +183,85 @@ class RunTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OccupancyTests(unittest.TestCase):
+    def setUp(self):
+        occ_calls.clear()
+
+    def occ_spec(self, **kw):
+        return spec(occupancy=f"{HERE}.occ", occupancy_status=f"{HERE}.occ_status",
+                    occupancy_label="TV photos", lifecycle="always", **kw)
+
+    def test_request_passes_state_id_and_aware_arrival(self):
+        hooks.run(self.occ_spec(), "occupancy", state="preparing", request_id="op-1",
+                  arrival="2026-12-20T23:00:00Z")
+        state, rid, arrival = occ_calls[0]
+        self.assertEqual((state, rid), ("preparing", "op-1"))
+        self.assertEqual(arrival, datetime(2026, 12, 20, 23, tzinfo=timezone.utc))
+
+    def test_bad_requests_never_reach_the_app(self):
+        from bdh_sdk.occupancy import BadRequest
+
+        for kw in ({"state": "asleep", "request_id": "x"}, {"state": "away", "request_id": ""},
+                   {"state": "away", "request_id": "x" * 65}, {"state": "away", "request_id": None},
+                   {"state": "away", "request_id": "x", "arrival": "2026-12-20T23:00:00"},
+                   {"state": "away", "request_id": "x", "arrival": "soon"}):
+            with self.subTest(kw=kw), self.assertRaises(BadRequest):
+                hooks.run(self.occ_spec(), "occupancy", **kw)
+        self.assertEqual(occ_calls, [])
+
+    def test_status_default_and_shape(self):
+        self.assertEqual(hooks.run(self.occ_spec(), "occupancy_status"),
+                         {"state": "home", "phase": "done", "request_id": None, "detail": "",
+                          "updated": None})
+        occ_calls.append(("away", "op-2", None))
+        out = hooks.run(self.occ_spec(), "occupancy_status")
+        self.assertEqual((out["state"], out["phase"], out["request_id"]), ("away", "partial", "op-2"))
+        self.assertEqual(len(out["detail"]), 300)
+        self.assertEqual(out["updated"], "2026-12-01T08:00:00Z")
+
+    def test_missing_hooks(self):
+        for hook in ("occupancy", "occupancy_status"):
+            with self.subTest(hook=hook), self.assertRaises(hooks.HookNotFound):
+                hooks.run(spec(), hook, state="away", request_id="x")
+
+    def test_status_validation(self):
+        from bdh_sdk.occupancy import OccupancyStatus
+
+        for kw in ({"state": "gone"}, {"phase": "nearly"}, {"updated": datetime(2026, 1, 1)}):
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                OccupancyStatus(**kw)
+        with self.assertRaises(TypeError):
+            hooks.run(spec(occupancy=f"{HERE}.occ", occupancy_status=f"{HERE}.broken",
+                           occupancy_label="x", lifecycle="always"), "occupancy_status")
+
+    def test_spec_rules(self):
+        ok = dict(occupancy="a.b", occupancy_status="a.c", occupancy_label="TV photos")
+        self.assertEqual(spec(lifecycle="always", **ok).manifest()["occupancy_label"], "TV photos")
+        self.assertEqual(spec().manifest()["occupancy_label"], "")
+        bad = [dict(occupancy="a.b", occupancy_label="x", lifecycle="always"),
+               dict(ok),  # on_demand
+               dict(ok, occupancy_label="", lifecycle="always"),
+               dict(ok, occupancy_label="x" * 41, lifecycle="always"),
+               dict(occupancy_label="TV photos")]
+        for kw in bad:
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                spec(**kw)
+
+
+occ_calls = []
+
+
+def occ(state, request_id, arrival=None):
+    occ_calls.append((state, request_id, arrival))
+
+
+def occ_status():
+    from bdh_sdk.occupancy import OccupancyStatus
+
+    if not occ_calls:
+        return None
+    state, rid, _ = occ_calls[-1]
+    return OccupancyStatus(state, "partial", rid, "x" * 500,
+                           datetime(2026, 12, 1, 0, tzinfo=timezone(timedelta(hours=-8))))
