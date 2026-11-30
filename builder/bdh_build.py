@@ -101,7 +101,12 @@ def lock_lines(report, config):
             raise SystemExit(f"{name}: no sha256 in the pip report (url {url})")
         if not url.endswith(".whl"):
             raise SystemExit(f"{name}: not a wheel ({url})")
-        lines.append(f"{name}=={meta['version']} --hash=sha256:{sha}")
+        if item.get("is_direct"):
+            # A dependency pinned by URL (e.g. a GitHub release wheel with
+            # ``#sha256=`` in pyproject) isn't on an index, so lock the URL.
+            lines.append(f"{name} @ {url} --hash=sha256:{sha}")
+        else:
+            lines.append(f"{name}=={meta['version']} --hash=sha256:{sha}")
     return sorted(lines)
 
 

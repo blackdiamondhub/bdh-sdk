@@ -77,6 +77,12 @@ class LockTests(unittest.TestCase):
             "yarl==1.0 --hash=sha256:" + "11" * 32,
         ])
 
+    def test_locks_direct_url_wheels_by_url(self):
+        url = "https://github.com/o/r/releases/download/v1.0/lib-1.0-py3-none-any.whl"
+        item = dict(report_item("Lib", "1.0", url, "33" * 32), is_direct=True)
+        self.assertEqual(bdh_build.lock_lines({"install": [item]}, self.config),
+                         [f"lib @ {url} --hash=sha256:" + "33" * 32])
+
     def test_rejects_unhashed_and_sdists(self):
         for item in (report_item("yarl", "1.0", "https://x/yarl-1.0-py3-none-any.whl", None),
                      report_item("yarl", "1.0", "https://x/yarl-1.0.tar.gz")):
