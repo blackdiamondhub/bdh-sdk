@@ -64,7 +64,9 @@ A `stay` hook returns the `Stay` in progress (guest name, arrival, checkout)
 or None. While an app reports a stay the homepage is in guest mode and
 welcomes the guest by name. Never put door codes in it: the homepage is a
 kiosk. A stay with `owner=True` is an owner visit: the homepage acts as
-signed in until it ends.
+signed in until it ends. Give each stay a permanent `id` (e.g. a UUID, no
+names in it) so it keeps its key when its guest or arrival is edited; other
+apps would otherwise see the edited stay as new guests.
 
 A `card` hook returns the lodge `Card` shown at the top of the homepage in
 every mode (title, detail line, `Reading`s such as temperatures, and
@@ -674,7 +676,8 @@ The hub caches the answer, keeps the last good one when the app reporting
 stays fails, and drops a stay once its checkout has passed. A broker failure
 raises `rpc.BrokerError` (`rpc.PermissionDenied` without the grant) instead of
 returning `None`, so keep your last known stay when it does.
-`stays.key(guest, arrival)` computes the key. In tests set
+`stays.key(guest, arrival, stay_id="")` (or `stays.key_of(stay)`) computes the key:
+from the stay's `id` when it has one, else from its guest and arrival. In tests set
 `FakeBroker.stay = Stay(...)` (`None` between stays):
 
 ```python

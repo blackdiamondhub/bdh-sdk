@@ -131,6 +131,15 @@ class RunTests(unittest.TestCase):
         self.assertEqual(hooks.run(spec(stay=f"{HERE}.stay"), "stay"),
                          {"guest": "Smith", "arrival": None, "checkout": None, "owner": True})
 
+    def test_stay_id_is_passed_on_and_checked(self):
+        from bdh_sdk.hooks import stay_value
+
+        self.assertEqual(stay_value(Stay("Smith", id="a1b2"))["id"], "a1b2")
+        self.assertNotIn("id", stay_value(Stay("Smith")))
+        for bad in (" ", "x" * 65, 5):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                stay_value(Stay("Smith", id=bad))
+
     def test_run_shortcut_and_action(self):
         s = spec(run_shortcut=f"{HERE}.run_shortcut", run_action=f"{HERE}.run_action")
         self.assertEqual(hooks.run(s, "run_shortcut", shortcut_id="movie"), "done")

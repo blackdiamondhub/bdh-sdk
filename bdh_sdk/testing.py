@@ -627,7 +627,7 @@ class FakeBroker:
         def iso(t):
             return t.isoformat() if t else None
         return {"stay": {"guest": s.guest, "arrival": iso(s.arrival), "checkout": iso(s.checkout),
-                         "owner": bool(s.owner), "key": stays.key(s.guest, s.arrival)}}
+                         "owner": bool(s.owner), "key": stays.key_of(s)}}
 
     def _assistant(self, op, p):
         if op == "assistant.set":

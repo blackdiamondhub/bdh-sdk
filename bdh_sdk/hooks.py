@@ -154,8 +154,18 @@ def stay_value(result):
         return None
     if not isinstance(result, Stay):
         raise TypeError(f"stay hook returned {type(result).__name__}")
-    return {"guest": result.guest, "arrival": result.arrival,
-            "checkout": result.checkout, "owner": bool(result.owner)}
+    out = {"guest": result.guest, "arrival": result.arrival,
+           "checkout": result.checkout, "owner": bool(result.owner)}
+    if result.id:
+        out["id"] = stay_id(result.id)
+    return out
+
+
+def stay_id(value):
+    """A :class:`Stay` id checked for the hub: a non-empty string up to 64 characters."""
+    if not isinstance(value, str) or not value.strip() or len(value) > 64:
+        raise ValueError("Stay.id must be a string of 1 to 64 characters")
+    return value
 
 
 def card_value(result):

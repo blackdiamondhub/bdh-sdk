@@ -286,6 +286,20 @@ class InstalledTests(unittest.TestCase):
         self.broker.stay = Stay("Gone", arrival, datetime.now(timezone.utc) - timedelta(minutes=1))
         self.assertIsNone(stays.current())
 
+    def test_stay_key_follows_its_id_not_its_name_or_arrival(self):
+        from bdh_sdk import Stay, stays
+
+        mt = timezone(timedelta(hours=-7))
+        a = Stay("The Smiths", datetime(2026, 12, 20, 16, tzinfo=mt), id="9f1c")
+        edited = Stay("The Smith family", datetime(2026, 12, 21, 15, tzinfo=mt), id="9f1c")
+        self.assertEqual(stays.key_of(a), stays.key_of(edited))
+        self.assertNotEqual(stays.key_of(a), stays.key_of(Stay("The Smiths", a.arrival, id="other")))
+        # Without an id nothing changes: the key is still the guest and arrival.
+        self.assertEqual(stays.key_of(Stay("The Smiths", a.arrival)), stays.key("The Smiths", a.arrival))
+        self.assertEqual(stays.key_of(None), "")
+        self.broker.stay = edited
+        self.assertEqual(stays.current().key, stays.key_of(a))
+
     def test_assistant_switch(self):
         from bdh_sdk import assistant
 
