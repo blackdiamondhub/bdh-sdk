@@ -207,6 +207,10 @@ class Stay:
     checkout: datetime | None = None
     # The owners themselves are staying: the homepage acts as signed in.
     owner: bool = False
+    # A permanent id from the app that reports stays (e.g. a UUID), so the
+    # stay keeps its key when its guest name or arrival is edited. Opaque: no
+    # names in it. Without one the key comes from the guest and arrival.
+    id: str = ""
 
 
 @dataclass(frozen=True)

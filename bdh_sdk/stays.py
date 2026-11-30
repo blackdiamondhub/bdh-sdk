@@ -15,7 +15,7 @@ from datetime import datetime
 
 from .plugins import Stay
 
-__all__ = ["CurrentStay", "current", "key"]
+__all__ = ["CurrentStay", "current", "key", "key_of"]
 
 
 @dataclass(frozen=True)
@@ -31,10 +31,22 @@ class CurrentStay:
     key: str
 
 
-def key(guest, arrival=None):
-    """The hub's opaque stay key: 12 hex chars from the guest and arrival."""
+def key(guest, arrival=None, stay_id=""):
+    """The hub's opaque stay key: 12 hex chars.
+
+    From the stay's permanent ``stay_id`` (:attr:`Stay.id`) when it has one, so
+    editing the guest name or arrival keeps the key; otherwise from the guest
+    and arrival.
+    """
+    if stay_id:
+        return hashlib.sha256(f"id|{stay_id}".encode()).hexdigest()[:12]
     when = arrival.isoformat() if arrival else ""
     return hashlib.sha256(f"{guest}|{when}".encode()).hexdigest()[:12]
+
+
+def key_of(stay):
+    """:func:`key` for a :class:`Stay`; "" for None."""
+    return key(stay.guest, stay.arrival, stay.id) if stay else ""
 
 
 def current():
@@ -49,7 +61,7 @@ def current():
         return None
     stay = Stay(guest=raw["guest"], arrival=_when(raw.get("arrival")),
                 checkout=_when(raw.get("checkout")), owner=bool(raw.get("owner")))
-    return CurrentStay(stay=stay, key=raw.get("key") or key(stay.guest, stay.arrival))
+    return CurrentStay(stay=stay, key=raw.get("key") or key_of(stay))
 
 
 def _when(value):
