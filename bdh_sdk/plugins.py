@@ -447,6 +447,11 @@ class PluginSpec:
       :class:`bdh_sdk.tools.ToolError` with a message it may pass on, or
       anything else for a bare failure. Accepts an optional ``mode``
       argument. ``tools`` and ``run_tool`` come together.
+    - ``occupancy`` / ``occupancy_status``: the app knows what "away",
+      "preparing" and "home" mean for its devices; see
+      :mod:`bdh_sdk.occupancy`. They come together, the app must be
+      ``lifecycle="always"`` (the work runs in the background), and
+      ``occupancy_label`` (e.g. ``"TV photos"``) names what it looks after.
 
     ``assistant=False`` keeps the app out of the hub's assistant entirely:
     the tool gateway then offers none of its tools, shortcuts or status
@@ -500,6 +505,9 @@ class PluginSpec:
     card: str | None = None
     tools: str | None = None
     run_tool: str | None = None
+    occupancy: str | None = None
+    occupancy_status: str | None = None
+    occupancy_label: str = ""
     assistant: bool = True
     settings: tuple[Setting, ...] = field(default_factory=tuple)
     settings_pages: tuple[SettingsPage, ...] = field(default_factory=tuple)
@@ -523,6 +531,7 @@ class PluginSpec:
             raise ValueError(f"plugin {self.id!r} assistant must be True or False")
         if not self.assistant and self.tools:
             raise ValueError(f"plugin {self.id!r} has tools but opts out of the assistant")
+        self._check_occupancy()
         self._check_shares()
         keys = [key for key, _label in self.stat_keys]
         if len(keys) != len(set(keys)):
@@ -568,6 +577,20 @@ class PluginSpec:
             raise ValueError(f"plugin {self.id!r} provides saver images but declares no saver_sources")
         object.__setattr__(self, "saver_sources", sources)
 
+    def _check_occupancy(self):
+        from .occupancy import MAX_LABEL
+
+        if bool(self.occupancy) != bool(self.occupancy_status):
+            raise ValueError(f"plugin {self.id!r} needs both occupancy and occupancy_status, or neither")
+        if not self.occupancy:
+            if self.occupancy_label:
+                raise ValueError(f"plugin {self.id!r} has occupancy_label but no occupancy hooks")
+            return
+        if self.lifecycle != LIFECYCLE_ALWAYS:
+            raise ValueError(f"plugin {self.id!r} occupancy hooks need lifecycle 'always'")
+        if not isinstance(self.occupancy_label, str) or not 1 <= len(self.occupancy_label) <= MAX_LABEL:
+            raise ValueError(f"plugin {self.id!r} occupancy_label must be 1-{MAX_LABEL} chars")
+
     def _check_shares(self):
         if isinstance(self.shares, (str, bytes, dict)) or isinstance(self.reads, (str, bytes)):
             raise ValueError(f"plugin {self.id!r} shares and reads must be lists")
@@ -611,6 +634,7 @@ class PluginSpec:
             "shares": [dict(s) for s in self.shares],
             "reads": sorted(set(self.reads)),
             "assistant": self.assistant,
+            "occupancy_label": self.occupancy_label if self.occupancy else "",
         }
 
     @property

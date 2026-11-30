@@ -28,6 +28,22 @@ def run_tool(tool_id, args):
     if args.get("crash"):
         raise RuntimeError("secret detail")
     return {"tool": tool_id, "args": args}
+
+
+OCC = []
+
+
+def occupancy(state, request_id, arrival=None):
+    from bdh_sdk.occupancy import OccupancyError
+    if request_id == "no":
+        raise OccupancyError("not set up")
+    OCC.append([state, request_id, arrival.isoformat() if arrival else None])
+
+
+def occupancy_status():
+    from bdh_sdk.occupancy import OccupancyStatus
+    state, request_id, _arrival = OCC[-1] if OCC else ("home", None, None)
+    return OccupancyStatus(state, "working", request_id, "2 of 3 TVs cleared")
 '''
 DEMO_URLS = '''
 from django.http import JsonResponse
@@ -48,6 +64,8 @@ from bdh_sdk import identity, plugins, runtime
 spec = plugins.PluginSpec(
     id="demo", app="demoapp", urls="demoapp.urls", status="demoapp.status",
     tools="demoapp.tools", run_tool="demoapp.run_tool",
+    occupancy="demoapp.occupancy", occupancy_status="demoapp.occupancy_status",
+    occupancy_label="TV photos", lifecycle="always",
     tiles=(plugins.Tile(title="Demo", url_name="demo_home", icon="demo/icon.svg", section="more",
                               icon_on="demo/icon-on.svg"),),
     settings=(plugins.Setting(key="color", label="Colour", type="choice", choices=("red", "blue")),),
@@ -93,6 +111,14 @@ r = post("/_bdh/hook", {"hook": "run_tool", "tool_id": "look", "args": {"fail": 
 out["tool_error"] = [r.status_code, r.json()]
 r = post("/_bdh/hook", {"hook": "run_tool", "tool_id": "look", "args": {"crash": 1}})
 out["tool_crash"] = [r.status_code, r.json()]
+r = post("/_bdh/hook", {"hook": "occupancy", "state": "preparing", "request_id": "op-7",
+                         "arrival": "2026-12-20T16:00:00-07:00"})
+out["occ"] = [r.status_code, r.json()]
+out["occ_status"] = post("/_bdh/hook", {"hook": "occupancy_status"}).json()
+r = post("/_bdh/hook", {"hook": "occupancy", "state": "asleep", "request_id": "op-8"})
+out["occ_bad"] = r.status_code
+r = post("/_bdh/hook", {"hook": "occupancy", "state": "away", "request_id": "no"})
+out["occ_refused"] = [r.status_code, r.json()]
 from bdh_sdk import events
 got = []
 events.subscribe("demo/+", lambda e: got.append(e.topic))
@@ -148,7 +174,8 @@ class RuntimeTests(unittest.TestCase):
         m = out["manifest"]
         self.assertEqual(m["id"], "demo")
         self.assertEqual(m["permissions"], ["alerts"])
-        self.assertEqual(m["hooks"], ["status", "tools", "run_tool"])
+        self.assertEqual(m["hooks"], ["status", "tools", "run_tool", "occupancy", "occupancy_status"])
+        self.assertEqual(m["occupancy_label"], "TV photos")
         self.assertEqual(m["tiles"][0]["url"], "/demo/")
         self.assertEqual(m["tiles"][0]["icon_on"], "demo/icon-on.svg")
         self.assertEqual(m["settings"][0]["choices"], [["red", "red"], ["blue", "blue"]])
@@ -161,6 +188,12 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(out["run_tool"], {"result": {"tool": "look", "args": {"x": 1}}})
         self.assertEqual(out["tool_error"], [422, {"error": "tool_error", "message": "the tub is offline"}])
         self.assertEqual(out["tool_crash"], [500, {"error": "hook failed"}])
+        self.assertEqual(out["occ"], [200, {"result": None}])
+        self.assertEqual(out["occ_status"]["result"]["state"], "preparing")
+        self.assertEqual(out["occ_status"]["result"]["request_id"], "op-7")
+        self.assertEqual(out["occ_status"]["result"]["phase"], "working")
+        self.assertEqual(out["occ_bad"], 400)
+        self.assertEqual(out["occ_refused"], [422, {"error": "refused", "message": "not set up"}])
         self.assertEqual(out["event"], {"ok": True})
         self.assertEqual(out["got"], ["demo/ping"])
         self.assertEqual(out["wrong_path_sig"], 403)

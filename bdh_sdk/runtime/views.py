@@ -13,10 +13,12 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
 from .. import hooks
+from ..occupancy import BadRequest, OccupancyError
 from ..tools import ToolError
 log = logging.getLogger(__name__)
 
-_HOOK_ARGS = ("mode", "shortcut_id", "row_id", "action_id", "capability", "key", "tool_id", "args")
+_HOOK_ARGS = ("mode", "shortcut_id", "row_id", "action_id", "capability", "key", "tool_id", "args",
+              "state", "request_id", "arrival")
 
 
 def _internal(request):
@@ -49,6 +51,10 @@ def hook(request):
         return JsonResponse({"error": "no such hook"}, status=404)
     except ToolError as exc:
         return JsonResponse({"error": "tool_error", "message": str(exc)[:300]}, status=422)
+    except OccupancyError as exc:
+        return JsonResponse({"error": "refused", "message": str(exc)[:300]}, status=422)
+    except BadRequest as exc:
+        return JsonResponse({"error": "bad request", "message": str(exc)[:300]}, status=400)
     except Exception:
         log.exception("hook %s failed", body["hook"])
         return JsonResponse({"error": "hook failed"}, status=500)
@@ -98,7 +104,7 @@ def describe(spec):
             for t in spec.tiles
         ],
         "hooks": [h for h in ("status", "shortcuts", "run_shortcut", "run_action", "stay", "card",
-                              "tools", "run_tool")
+                              "tools", "run_tool", "occupancy", "occupancy_status")
                   if getattr(spec, h)],
         "settings": [
             {**{f: getattr(s, f) for f in setting_fields},

@@ -260,7 +260,7 @@ def _message(result):
 
 
 HOOKS = ("status", "shortcuts", "stay", "card", "run_shortcut", "run_action",
-         "provide", "setting_options", "tools", "run_tool")
+         "provide", "setting_options", "tools", "run_tool", "occupancy", "occupancy_status")
 
 
 def tools_value(result):
@@ -291,12 +291,28 @@ def tool_result(result):
 
 
 def run(spec, hook, *, mode=None, shortcut_id=None, row_id="", action_id=None,
-        capability=None, key=None, tool_id=None, args=None):
+        capability=None, key=None, tool_id=None, args=None, state=None, request_id=None,
+        arrival=None):
     """Run ``spec``'s ``hook`` and return its JSON-ready result.
 
     Raises :class:`HookNotFound` when the app doesn't have it; anything the
     app raises propagates.
     """
+    if hook == "occupancy":
+        from . import occupancy
+
+        if not spec.occupancy:
+            raise HookNotFound(hook)
+        occupancy.check_request(state, request_id)
+        fn = _resolve(spec.occupancy)
+        fn(state, request_id, arrival=occupancy.parse_arrival(arrival))
+        return None
+    if hook == "occupancy_status":
+        from . import occupancy
+
+        if not spec.occupancy_status:
+            raise HookNotFound(hook)
+        return occupancy.status_value(_resolve(spec.occupancy_status)())
     if hook in ("status", "shortcuts", "stay", "card", "tools"):
         path = getattr(spec, hook)
         if not path:
