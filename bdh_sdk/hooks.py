@@ -289,11 +289,21 @@ def tools_value(result):
 
 
 def tool_result(result):
-    """``result`` as JSON for the model; raises TypeError if it can't be."""
+    """``result`` as JSON for the model; raises TypeError if it can't be.
+
+    A :class:`bdh_sdk.tools.ToolResult` becomes its ``_bdh`` envelope (the
+    hub takes it apart); a plain dict may not use that key.
+    """
     import json
 
+    from .tools import RESERVED, ToolResult
+
+    if isinstance(result, ToolResult):
+        return {RESERVED: {**result.as_dict()[RESERVED], "answer": tool_result(result.answer)}}
     if result is None or isinstance(result, str):
         return result
+    if isinstance(result, dict) and RESERVED in result:
+        raise TypeError(f"run_tool result key {RESERVED!r} is reserved: return a ToolResult")
     try:
         return json.loads(json.dumps(result))
     except (TypeError, ValueError):

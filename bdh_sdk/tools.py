@@ -12,6 +12,19 @@ An app granted the ``tools`` permission can run an assistant session:
 the session's mode and records every call as an ``assistant/<sid>/...``
 event.
 
+A tool may also put one of the app's pages on the screen the conversation is
+happening at: return a :class:`ToolResult` with ``show`` (a popup over the
+screen, like an alert) or ``open`` (the screen navigates to it). The hub
+strips that from what the model sees, checks the session is a live voice
+conversation bound to a screen, and answers ``shown``/``opened``.
+
+``Tool(touch=True)`` marks a tool that needs a physical tap on a screen (a
+purchase, say). While the hub's "Voice purchases/actions need a tap" setting
+is on (the default) voice sessions can't run it: the hub answers
+``{"ok": False, "needs_touch": True, ...}``, and the app's way in is another
+tool that returns ``ToolResult(..., show="/confirm/<draft>/")``, a popup
+whose Confirm button the user taps (an ordinary request to the app).
+
 Nothing here imports Django.
 """
 import hashlib
@@ -22,8 +35,9 @@ from dataclasses import dataclass, field
 from .plugins import ALL_MODES, OWNER_ONLY
 
 __all__ = [
-    "InvalidArgs", "Tool", "ToolError", "call_tool", "check_params", "list_tools", "open_session",
-    "tool_dict", "tool_name", "validate_args",
+    "InvalidArgs", "Tool", "ToolError", "ToolResult", "app_path", "call_tool", "check_params",
+    "close_session", "list_tools", "open_session", "split_result", "tool_dict", "tool_name",
+    "validate_args",
 ]
 
 TOOL_ID_RE = re.compile(r"[a-z0-9]+(_[a-z0-9]+)*")
@@ -47,6 +61,14 @@ KINDS = frozenset({VOICE})
 # open a new session.
 BAD_SESSION = "bad_session"
 SESSION_SECONDS = 15 * 60
+# The key a ToolResult is sent under; a plain dict result may not use it.
+RESERVED = "_bdh"
+PAGE_ACTIONS = ("show", "open")
+MAX_APP_PATH = 512
+# tools.call answers {"ok": False, "needs_touch": True} for a touch tool from voice.
+NEEDS_TOUCH = "needs_touch"
+TOUCH_ERROR = ("That needs a tap on the screen. Use the tool that shows the confirmation on the screen, "
+               "then ask the user to tap Confirm there.")
 
 
 class InvalidArgs(ValueError):
@@ -148,7 +170,9 @@ class Tool:
     assistant sessions may use the tool: owner-only unless the app lists
     others, since guest and dashboard sessions don't require sign-in.
     ``readonly`` marks a pure lookup; ``confirm`` asks the assistant to
-    confirm with the user before running it.
+    confirm with the user before running it. ``touch`` marks a tool that
+    needs a physical tap (a purchase): voice sessions can't run it while the
+    hub's tap setting is on; it implies ``confirm``.
     """
 
     id: str
@@ -158,6 +182,7 @@ class Tool:
     modes: frozenset = OWNER_ONLY
     confirm: bool = False
     readonly: bool = False
+    touch: bool = False
 
     def __post_init__(self):
         if (not isinstance(self.id, str) or len(self.id) > MAX_TOOL_ID
@@ -178,15 +203,102 @@ class Tool:
             raise ValueError(f"tool {self.id!r} modes must be a non-empty subset of {sorted(ALL_MODES)}")
         object.__setattr__(self, "params", params)
         object.__setattr__(self, "modes", modes)
-        object.__setattr__(self, "confirm", bool(self.confirm))
+        object.__setattr__(self, "touch", bool(self.touch))
+        object.__setattr__(self, "confirm", bool(self.confirm) or self.touch)
         object.__setattr__(self, "readonly", bool(self.readonly))
+        if self.touch and self.readonly:
+            raise ValueError(f"tool {self.id!r} can't be both readonly and touch")
 
 
 def tool_dict(tool):
     """``tool`` as the JSON the runtime sends the hub."""
-    return {"id": tool.id, "title": tool.title, "description": tool.description,
-            "params": tool.params, "modes": sorted(tool.modes), "confirm": tool.confirm,
-            "readonly": tool.readonly}
+    out = {"id": tool.id, "title": tool.title, "description": tool.description,
+           "params": tool.params, "modes": sorted(tool.modes), "confirm": tool.confirm,
+           "readonly": tool.readonly}
+    if tool.touch:
+        # Only when set: hubs before 0.54 refuse tools with keys they don't know.
+        out["touch"] = True
+    return out
+
+
+def app_path(value):
+    """Whether ``value`` is a path inside an app a screen may be sent to.
+
+    Like ``"/confirm/123/?size=l"``: it starts with ``/``, has no dot
+    segments (raw or percent-encoded), encoded separators, ``//``,
+    backslashes, whitespace, control or non-ASCII characters or fragment,
+    is at most 512 characters, and its first segment doesn't start with
+    ``_`` (the hub's own routes). The hub puts it under ``/apps/<app>/``.
+    """
+    from .alerts import _hub_path
+
+    if not isinstance(value, str) or len(value) > MAX_APP_PATH or not _hub_path(value):
+        return False
+    return not value.split("?", 1)[0][1:].startswith("_")
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    """What ``run_tool`` returns to also put a page on the screen.
+
+    ``answer`` is what the model gets (a short string, or a JSON-serialisable
+    dict/list). ``show`` is an app path (:func:`app_path`) to pop up over the
+    screen the conversation is at, served from the app's ``_bare`` view;
+    ``open`` navigates that screen to the app path. At most one of them.
+
+    The hub only acts on it for a live voice conversation bound to a screen,
+    once per call, and tells the model whether it did (``shown``/``opened``
+    next to ``result``). The page loads as the screen's own user, so the
+    app's normal access checks apply.
+    """
+
+    answer: object = None
+    show: str | None = None
+    open: str | None = None
+
+    def __post_init__(self):
+        if self.show is not None and self.open is not None:
+            raise ValueError("a ToolResult shows or opens one page, not both")
+        for action in PAGE_ACTIONS:
+            value = getattr(self, action)
+            if value is not None and not app_path(value):
+                raise ValueError(f"ToolResult {action} must be a path inside the app, like '/confirm/1/'")
+        if isinstance(self.answer, ToolResult):
+            raise ValueError("a ToolResult's answer can't be another ToolResult")
+        if isinstance(self.answer, dict) and RESERVED in self.answer:
+            raise ValueError(f"{RESERVED!r} is reserved")
+
+    @property
+    def page(self):
+        """``("show"|"open", path)`` or None."""
+        for action in PAGE_ACTIONS:
+            if getattr(self, action) is not None:
+                return action, getattr(self, action)
+        return None
+
+    def as_dict(self):
+        """The JSON the runtime sends the hub."""
+        out = {"answer": self.answer}
+        if self.page:
+            out[self.page[0]] = self.page[1]
+        return {RESERVED: out}
+
+
+def split_result(result):
+    """``(answer, page)`` for a ``run_tool`` result as JSON; ``page`` is
+    ``("show"|"open", path)`` or None. Raises ValueError for a malformed
+    :class:`ToolResult` envelope.
+    """
+    if isinstance(result, ToolResult):
+        return result.answer, result.page
+    if not isinstance(result, dict) or RESERVED not in result:
+        return result, None
+    body = result[RESERVED]
+    if len(result) != 1 or not isinstance(body, dict) or not set(body) <= {"answer", *PAGE_ACTIONS}:
+        raise ValueError("malformed tool result envelope")
+    kw = {k: body[k] for k in PAGE_ACTIONS if k in body}
+    parsed = ToolResult(body.get("answer"), **kw)
+    return parsed.answer, parsed.page
 
 
 def _coerce(kind, value):
@@ -259,26 +371,40 @@ def tool_name(*parts):
     return f"{clean[:55]}_{digest}"
 
 
-def open_session(kind=VOICE, display=None):
+def open_session(kind=VOICE, display=None, screen=None):
     """Start an assistant session and return its token (valid ~15 minutes).
 
-    ``display`` is the IP of the screen the conversation happens on, if any;
-    it is recorded with every call. Needs the ``tools`` permission.
+    ``screen`` is the screen id the hub gave the page the conversation is
+    happening at (the kiosk passes it on); with a valid one the session
+    follows that screen's sign-in (owner mode for a signed-in admin) and
+    tools may ``show``/``open`` pages on it. ``display`` is the screen's IP,
+    recorded with every call. Needs the ``tools`` permission. Call
+    :func:`close_session` when the conversation ends.
     """
     from . import rpc
 
     payload = {"kind": kind}
     if display:
         payload["display"] = str(display)
+    if screen:
+        payload["screen"] = str(screen)
     return rpc.client().call("tools.open", payload)["token"]
+
+
+def close_session(token):
+    """End the session: it can't be used again, and the screen it was bound
+    to is told the conversation is over. Safe to call twice."""
+    from . import rpc
+
+    rpc.client().call("tools.close", {"token": token})
 
 
 def list_tools(token):
     """The tools the session may use, as dicts.
 
     Each has ``name`` (the function name to give the model), ``title``,
-    ``description``, ``parameters`` (JSON schema), ``readonly`` and
-    ``confirm``. The list can change during a session (a stay starts, an
+    ``description``, ``parameters`` (JSON schema), ``readonly``,
+    ``confirm`` and ``touch``. The list can change during a session (a stay starts, an
     app goes away), so ask again rather than caching it for long.
     """
     from . import rpc
@@ -290,8 +416,10 @@ def call_tool(token, name, args=None, *, timeout=30.0):
     """Run tool ``name``: ``{"ok": True, "result": ...}`` or ``{"ok": False, "error": str}``.
 
     A tool that fails, isn't offered, or gets bad arguments answers
-    ``ok: false`` with a short reason for the model; a bad or expired token
-    raises :class:`bdh_sdk.rpc.BrokerError`.
+    ``ok: false`` with a short reason for the model (plus ``needs_touch``
+    for a touch tool the hub won't run by voice); a bad or expired token
+    raises :class:`bdh_sdk.rpc.BrokerError`. A tool that put a page on the
+    screen adds ``shown: true`` or ``opened: true``.
     """
     from . import rpc
 

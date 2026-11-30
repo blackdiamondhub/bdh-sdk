@@ -444,10 +444,12 @@ class PluginSpec:
     - ``tools``: ``() -> iterable of Tool`` (:class:`bdh_sdk.tools.Tool`),
       what the hub's assistant may look up or do through the app. Called
       like ``status`` and accepts an optional ``mode`` argument too.
-    - ``run_tool``: ``(tool_id, args) -> str | dict | list | None``. Runs a
+    - ``run_tool``: ``(tool_id, args) -> str | dict | list | ToolResult | None``. Runs a
       tool the hub has already checked is offered in the session's mode,
       with ``args`` validated against its ``params``. Return a short
-      JSON-serialisable result for the model; raise
+      JSON-serialisable result for the model, or a
+      :class:`bdh_sdk.tools.ToolResult` to also show or open one of the
+      app's pages on the screen being talked to; raise
       :class:`bdh_sdk.tools.ToolError` with a message it may pass on, or
       anything else for a bare failure. Accepts an optional ``mode``
       argument. ``tools`` and ``run_tool`` come together.

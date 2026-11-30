@@ -222,6 +222,7 @@ PERMISSION_RULES = {
     "tools.open": _require("tools"),
     "tools.list": _require("tools"),
     "tools.call": _require("tools"),
+    "tools.close": _require("tools"),
     "shares.missing": _anyone,  # shares.* enforce their own rules
     "shares.put_blob": _anyone,
     "shares.publish": _anyone,
@@ -266,7 +267,12 @@ class FakeBroker:
     speaker without ``caps["audio"]`` is ``unsupported``). It runs the
     ``tools.*`` ops (assistant sessions) over tools added with
     :meth:`add_tool`, in the mode the hub would pick (:meth:`session_mode`),
-    and records each call in :attr:`tool_calls`. It answers ``assistant.status``
+    and records each call in :attr:`tool_calls`. Like the hub, it takes a
+    :class:`bdh_sdk.tools.ToolResult` apart: a ``show``/``open`` from a live
+    session opened with a ``screen`` lands in :attr:`screen_pages` and the
+    answer says ``shown``/``opened``; sessions on a screen in
+    :attr:`staff_screens` are owner mode; and while :attr:`touch_needs_tap`
+    is true (the hub's default) ``touch`` tools answer ``needs_touch``. It answers ``assistant.status``
     / ``assistant.set`` from :attr:`assistant` (the voice assistant switch;
     ``set`` records ``app:<app_id>`` as the source). Anything else answers ``None`` unless a
     handler is registered with :meth:`on` (``fn(payload) -> result``; raise
@@ -311,7 +317,13 @@ class FakeBroker:
         self.assistant = {"enabled": True, "changed_at": None, "source": "", "reason": ""}
         self.assistant_tools = {}  # name -> (Tool, fn(args) -> result)
         self.assistant_dashboard_control = True
-        self.sessions = {}  # token -> {"sid", "kind", "display", "app"}
+        self.sessions = {}  # token -> {"sid", "kind", "display", "screen", "app", "closed"}
+        # The hub's "Voice purchases/actions need a tap" setting (default on).
+        self.touch_needs_tap = True
+        # Screen ids signed in as an admin: their voice sessions are owner mode.
+        self.staff_screens = set()
+        # {"sid", "app", "screen", "tool", "action": "show"|"open", "path"} per page put on a screen.
+        self.screen_pages = []
         self.tool_calls = []  # {"sid", "mode", "name", "args", "ok", ...} like the hub's audit events
         self.handlers = {}
         self._install = install
@@ -382,9 +394,12 @@ class FakeBroker:
         """
         self.assistant_tools[name or tool.id] = (tool, fn)
 
-    def session_mode(self):
-        """The mode the hub gives a voice session now: guest during a stay."""
-        from .plugins import DASHBOARD, GUEST
+    def session_mode(self, session=None):
+        """The mode the hub gives a voice session now: owner on a screen in
+        :attr:`staff_screens`, else guest during a stay, else dashboard."""
+        from .plugins import DASHBOARD, GUEST, OWNER
+        if session and session.get("screen") and session["screen"] in self.staff_screens:
+            return OWNER
         return GUEST if self.stay is not None else DASHBOARD
 
     def _offered_tools(self, mode):
@@ -394,29 +409,38 @@ class FakeBroker:
                 and (tool.readonly or mode != DASHBOARD or self.assistant_dashboard_control)}
 
     def _tools(self, op, p):
-        from . import tools
+        from . import hooks, tools
         if op == "tools.open":
             if p.get("kind", tools.VOICE) not in tools.KINDS:
                 raise FakeBroker.Error("invalid", f"unknown session kind {p.get('kind')!r}")
             sid = f"s{len(self.sessions) + 1}"
             token = f"fake-session-{sid}"
-            self.sessions[token] = {"sid": sid, "kind": p.get("kind", tools.VOICE),
-                                    "display": p.get("display"), "app": self.app_id}
-            return {"token": token, "sid": sid, "mode": self.session_mode(), "expires_in": 900}
+            session = self.sessions[token] = {
+                "sid": sid, "kind": p.get("kind", tools.VOICE), "display": p.get("display"),
+                "screen": p.get("screen") or None, "app": self.app_id, "closed": False}
+            return {"token": token, "sid": sid, "mode": self.session_mode(session), "expires_in": 900,
+                    "screen": bool(session["screen"])}
         session = self.sessions.get(p.get("token"))
         if session is None or session["app"] != self.app_id:
             raise FakeBroker.Error(tools.BAD_SESSION, "session token is invalid or expired")
-        mode = self.session_mode()
+        if op == "tools.close":
+            session["closed"] = True
+            return None
+        if session["closed"]:
+            raise FakeBroker.Error(tools.BAD_SESSION, "session is closed")
+        mode = self.session_mode(session)
         offered = self._offered_tools(mode)
         if op == "tools.list":
             return {"tools": [{"name": name, "title": tool.title, "description": tool.description,
                                "parameters": tool.params, "readonly": tool.readonly,
-                               "confirm": tool.confirm}
+                               "confirm": tool.confirm, "touch": tool.touch}
                               for name, (tool, _fn) in sorted(offered.items())]}
         name = p.get("name")
         record = {"sid": session["sid"], "mode": mode, "name": name, "args": p.get("args")}
         if name not in offered:
             answer = {"ok": False, "error": f"no tool {name!r} here"}
+        elif offered[name][0].touch and self.touch_needs_tap and session["kind"] == tools.VOICE:
+            answer = {"ok": False, tools.NEEDS_TOUCH: True, "error": tools.TOUCH_ERROR}
         else:
             tool, fn = offered[name]
             try:
@@ -427,6 +451,20 @@ class FakeBroker:
                 answer = {"ok": False, "error": str(exc)}
             except Exception:
                 answer = {"ok": False, "error": "the tool failed"}
+            if answer["ok"]:
+                try:
+                    result, page = tools.split_result(hooks.tool_result(answer["result"]))
+                except (TypeError, ValueError):
+                    answer = {"ok": False, "error": "the tool failed"}
+                else:
+                    answer = {"ok": True, "result": result}
+                    if page:
+                        done = bool(session["screen"]) and session["kind"] == tools.VOICE
+                        if done:
+                            self.screen_pages.append({"sid": session["sid"], "app": self.app_id,
+                                                      "screen": session["screen"], "tool": name,
+                                                      "action": page[0], "path": page[1]})
+                        answer[{"show": "shown", "open": "opened"}[page[0]]] = done
         self.tool_calls.append({**record, **answer})
         return answer
 
