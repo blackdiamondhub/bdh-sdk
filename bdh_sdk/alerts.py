@@ -50,8 +50,28 @@ CHIMES = (
 SILENT = "none"
 
 
+_PATH_CHARS = re.compile(r'^[\x21-\x7e]*$')
+_PATH_BAD = re.compile(r'["<>`{}#\\]|%(?![0-9A-Fa-f]{2})|%([01][0-9a-f]|7f)', re.I)
+_PATH_ENCODED = re.compile(r'%(2e|2f|5c|25)', re.I)
+MAX_PATH = 1024
+
+
 def _hub_path(value):
-    return isinstance(value, str) and value.startswith("/") and not value.startswith("//") and "\\" not in value
+    """A same-origin path a browser can't resolve anywhere else.
+
+    No dot segments (raw or percent-encoded), encoded separators, backslashes,
+    ``//``, whitespace, control or non-ASCII characters, or fragments: the hub
+    shows the page in an iframe on every screen, so it must be exactly the path
+    it says it is.
+    """
+    if not isinstance(value, str) or not value.startswith("/") or len(value) > MAX_PATH:
+        return False
+    if not _PATH_CHARS.match(value) or _PATH_BAD.search(value):
+        return False
+    path = value.split("?", 1)[0]
+    if _PATH_ENCODED.search(path):
+        return False
+    return "//" not in path and not any(seg in (".", "..") for seg in path.split("/"))
 
 
 @dataclass(frozen=True)
