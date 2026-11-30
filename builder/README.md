@@ -63,6 +63,10 @@ custom_base = false       # true: allow docker/bdh-extra.Dockerfile (flagged for
   must cope with the distribution being absent (`pip check` ignores
   excluded names). Cameras uses this for PyAV, which uiprotect imports but
   never uses for anything cameras calls.
+- **Dependencies not on PyPI** can be pinned by URL to a release wheel with
+  its sha256, e.g. `"lib @ https://github.com/o/lib/releases/download/v1.0/lib-1.0-py3-none-any.whl#sha256=<hex>"`.
+  The lock keeps the URL (`lib @ <url> --hash=sha256:<hex>`) instead of
+  `lib==1.0`, so the image build fetches exactly that wheel.
 - **custom_base**: the contents of `docker/bdh-extra.Dockerfile` replace
   the `#BDH-EXTRA` marker in `app.Dockerfile`. They run as root after the
   dependencies are installed. The snippet may not contain `FROM`.
