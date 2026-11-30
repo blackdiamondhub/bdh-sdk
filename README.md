@@ -771,7 +771,8 @@ answer = tools.call_tool(token, "hottub__set_temperature", {"celsius": 38})
 ```
 
 The hub, not the app, picks the session's mode: a `voice` session is guest
-mode while a stay is active and dashboard mode otherwise, never owner, and
+mode while a stay is active and dashboard mode otherwise (owner only when
+bound to a screen an admin is signed in on, see below), and
 re-checked on every call. Tool names are `<app>__<tool>`, mapped to
 `^[a-zA-Z0-9_-]{1,64}$` (`tools.tool_name`). A forged, expired or other
 app's token raises `rpc.BrokerError` with code `tools.BAD_SESSION`: open a
@@ -783,6 +784,94 @@ In tests, `FakeBroker.add_tool(Tool(...), fn)` offers a tool to sessions
 (`fn(args)` runs it); `broker.stay` drives the session mode,
 `broker.assistant_dashboard_control = False` limits dashboard sessions to
 read-only tools, and `broker.tool_calls` records each call.
+
+### Showing a page on the screen
+
+A voice conversation happens at a screen. A tool can put one of its app's
+pages on that screen by returning a `ToolResult`:
+
+```python
+from bdh_sdk.tools import ToolResult
+
+def run_tool(tool_id, args, mode=None):
+    if tool_id == "show_menu":
+        return ToolResult("The menu is on the screen.", show="/menu/?size=large")
+    if tool_id == "open_orders":
+        return ToolResult("Here are your orders.", open="/orders/")
+```
+
+- `show="/path/"` pops the page up over that screen, in the same overlay as
+  alerts, from the app's `_bare` view (so `/menu/` shows
+  `/apps/<app>/_bare/menu/`). It wakes the screen (a Connect screen off for
+  the night too). `open="/path/"` navigates the screen to
+  `/apps/<app>/path/`.
+- The path is inside your app: it starts with `/`, has no `.`/`..`
+  segments (raw or percent-encoded), encoded `/` or `\`, `//`, fragment,
+  whitespace or non-ASCII characters, its first segment doesn't start with
+  `_`, and it is at most 512 characters (`tools.app_path`). `ToolResult`
+  raises `ValueError` otherwise. Percent-encode query values.
+- `answer` is what the model gets. The hub strips the rest and adds
+  `"shown": true|false` (or `"opened"`) next to `result`, so the model
+  knows whether the user can see it. Don't say "on the screen" in `answer`
+  unconditionally if the page matters; it's `false` when the session isn't
+  bound to a screen, the conversation already ended, or the screen is busy.
+- The page loads with the screen's own sign-in, so your views' normal access
+  checks apply: a guest's screen can't open an owner-only page.
+- Only voice sessions bound to a screen the hub has verified get pages
+  (screens with BDH Display 1.17+; older kiosks only when theirs is the one
+  screen on that address), one per tool call, a few per minute. Owner
+  sessions from MCP clients never drive screens. The hub records each one
+  as an `assistant/<sid>/show` or `assistant/<sid>/open` event, accepted or
+  refused with the reason.
+- The hub also offers a built-in `hub__open_app` tool that opens any app
+  tile visible on that screen.
+
+A plain dict result may not use the reserved `_bdh` key.
+
+### Tools that need a tap
+
+Mark a tool that should only ever run from a person tapping a screen (a
+purchase, unlocking something) with `touch=True` (it implies `confirm`):
+
+```python
+Tool(id="place_order", title="Place order", description="...", touch=True)
+```
+
+While the hub's **Voice purchases/actions need a tap** setting is on (the
+default; Settings → Voice assistant), voice sessions can't run it: the call
+answers `{"ok": False, "needs_touch": True, "error": ...}` and the model is
+told to show the confirmation and ask the user to tap Confirm. So give the
+assistant a second tool that prepares the action and shows a confirmation
+popup:
+
+```python
+def run_tool(tool_id, args, mode=None):
+    if tool_id == "draft_order":
+        draft = save_draft(args)
+        return ToolResult(f"Order for {draft.total}: tap Confirm on the screen.",
+                          show=f"/confirm/{draft.id}/")
+    if tool_id == "place_order":   # touch=True
+        return place(args)
+```
+
+The popup's `/confirm/<draft>/` page has the Confirm button; tapping it is an
+ordinary request from the screen to your app (with the screen's sign-in),
+so it runs whatever the setting. With the setting off, a spoken "yes" may
+run `place_order` directly.
+
+`tools.open_session(screen=...)` binds a session to the screen id the hub
+gave that screen's page (the kiosk hands it to the voice app); with a valid
+one the session's mode follows that screen's sign-in: an admin signed in on
+the screen gets an owner-mode conversation, a signed-out screen guest or
+dashboard mode as above. An owner visit (hub signed in automatically while
+the owners stay) doesn't count as a sign-in. `tools.close_session(token)`
+ends the session (call it when the conversation ends): it can't be used
+again and its screen is told the conversation is over.
+
+In tests, a `FakeBroker` session opened with `screen=` records pages in
+`broker.screen_pages` (`{"sid", "app", "screen", "tool", "action", "path"}`)
+and answers `shown`/`opened`; screens in `broker.staff_screens` get owner
+mode; `broker.touch_needs_tap` (default `True`) is the tap setting.
 
 ## Testing helpers
 

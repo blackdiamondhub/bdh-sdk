@@ -248,6 +248,93 @@ class SessionTests(unittest.TestCase):
         self.assertNotIn("tools.call", rpc._READ_OPS)
         self.assertTrue(re.fullmatch(r"[a-z_]+", tools.BAD_SESSION))
 
+    def test_screen_pages_touch_and_close(self):
+        from bdh_sdk.tools import ToolResult
+        self.broker.add_tool(Tool("draft", "Draft", "Draft an order.", modes=ALL_MODES),
+                             lambda a: ToolResult("Check the screen.", show="/confirm/7/"), name="pizza__draft")
+        self.broker.add_tool(Tool("menu", "Menu", "Open the menu.", modes=ALL_MODES),
+                             lambda a: ToolResult({"items": 3}, open="/menu/"), name="pizza__menu")
+        self.broker.add_tool(Tool("buy", "Buy", "Place the order.", modes=ALL_MODES, touch=True),
+                             lambda a: "ordered", name="pizza__buy")
+        token = tools.open_session(screen="scr-1")
+        self.assertEqual(self.broker.ops("tools.open")[0], {"kind": "voice", "screen": "scr-1"})
+        self.assertEqual(tools.call_tool(token, "pizza__draft"),
+                         {"ok": True, "result": "Check the screen.", "shown": True})
+        self.assertEqual(tools.call_tool(token, "pizza__menu"),
+                         {"ok": True, "result": {"items": 3}, "opened": True})
+        self.assertEqual([(p["action"], p["path"], p["screen"]) for p in self.broker.screen_pages],
+                         [("show", "/confirm/7/", "scr-1"), ("open", "/menu/", "scr-1")])
+        refused = tools.call_tool(token, "pizza__buy")
+        self.assertEqual((refused["ok"], refused[tools.NEEDS_TOUCH]), (False, True))
+        self.broker.touch_needs_tap = False
+        self.assertEqual(tools.call_tool(token, "pizza__buy"), {"ok": True, "result": "ordered"})
+        self.assertTrue(next(t for t in tools.list_tools(token) if t["name"] == "pizza__buy")["touch"])
+        # No screen: nothing is shown, and the model is told so.
+        unbound = tools.open_session()
+        self.assertEqual(tools.call_tool(unbound, "pizza__draft"),
+                         {"ok": True, "result": "Check the screen.", "shown": False})
+        self.assertEqual(len(self.broker.screen_pages), 2)
+        tools.close_session(token)
+        tools.close_session(token)
+        with self.assertRaises(rpc.BrokerError) as ctx:
+            tools.call_tool(token, "pizza__draft")
+        self.assertEqual(ctx.exception.code, tools.BAD_SESSION)
+
+    def test_staff_screen_sessions_are_owner_mode(self):
+        self.broker.staff_screens.add("admin-screen")
+        self.assertIn("unlock", self.names(tools.open_session(screen="admin-screen")))
+        self.assertNotIn("unlock", self.names(tools.open_session(screen="guest-screen")))
+
+
+class ToolResultTests(unittest.TestCase):
+    HOSTILE = ["/../settings/", "/%2e%2e/settings/", "//evil/", "/x//y", "/_bare/x", "/_raw/", "/x\\y",
+               "x/", "", "/x#y", "/x y", "/caf\u00e9", "/" + "a" * 600, "https://evil/", 3]
+
+    def test_show_and_open_are_app_paths(self):
+        from bdh_sdk.tools import ToolResult, app_path
+        for path in self.HOSTILE:
+            with self.subTest(path=path):
+                self.assertFalse(app_path(path))
+                with self.assertRaises(ValueError):
+                    ToolResult("x", show=path)
+                with self.assertRaises(ValueError):
+                    ToolResult("x", open=path)
+        self.assertFalse(app_path(None))
+        for path in ("/", "/confirm/7/", "/menu/?size=l&q=a%20b", "/x_bare/"):
+            with self.subTest(path=path):
+                self.assertTrue(app_path(path))
+                self.assertEqual(ToolResult("x", show=path).page, ("show", path))
+        with self.assertRaises(ValueError):
+            ToolResult("x", show="/a/", open="/b/")
+        with self.assertRaises(ValueError):
+            ToolResult({"_bdh": 1})
+
+    def test_envelope_round_trip(self):
+        from bdh_sdk.tools import RESERVED, ToolResult, split_result
+        wire = hooks.tool_result(ToolResult({"n": 1}, open="/menu/"))
+        self.assertEqual(wire, {RESERVED: {"answer": {"n": 1}, "open": "/menu/"}})
+        self.assertEqual(split_result(wire), ({"n": 1}, ("open", "/menu/")))
+        self.assertEqual(split_result(hooks.tool_result(ToolResult("hi"))), ("hi", None))
+        self.assertEqual(split_result({"plain": 1}), ({"plain": 1}, None))
+        self.assertEqual(split_result("text"), ("text", None))
+        for bad in ({RESERVED: {"answer": 1, "show": "/../x"}}, {RESERVED: {"answer": 1, "go": "/x/"}},
+                    {RESERVED: "x"}, {RESERVED: {"answer": 1}, "extra": 2},
+                    {RESERVED: {"show": "/a/", "open": "/b/"}}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                split_result(bad)
+        with self.assertRaises(TypeError):
+            hooks.tool_result({RESERVED: {"answer": 1}})
+        with self.assertRaises(TypeError):
+            hooks.tool_result(ToolResult(object()))
+
+    def test_touch_implies_confirm_and_is_only_sent_when_set(self):
+        t = Tool("buy", "Buy", "Buy it.", touch=True)
+        self.assertTrue(t.confirm and t.touch)
+        self.assertTrue(tools.tool_dict(t)["touch"])
+        self.assertNotIn("touch", tools.tool_dict(Tool("look", "Look", "Look.")))
+        with self.assertRaises(ValueError):
+            Tool("buy", "Buy", "Buy it.", touch=True, readonly=True)
+
 
 if __name__ == "__main__":
     unittest.main()
