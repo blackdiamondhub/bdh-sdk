@@ -64,9 +64,27 @@ class AlertTests(unittest.TestCase):
         for snd in (None, SILENT, *CHIMES, "/static/cameras/ring.mp3"):
             with self.subTest(sound=snd):
                 self.assertEqual(make(sound=snd).as_dict()["sound"], snd)
-        for snd in ("", "foghorn", "https://evil.example/a.mp3", "//evil.example/a.mp3", "/\\evil", 3):
+        for snd in ("", "foghorn", "https://evil.example/a.mp3", "//evil.example/a.mp3", "/\\evil", 3,
+                    "/static/../../settings/a.mp3", "/%2e%2e/a.mp3"):
             with self.subTest(sound=snd), self.assertRaises(ValueError):
                 make(sound=snd)
+
+    def test_embed_url_cannot_resolve_elsewhere(self):
+        # A browser would normalise each of these to some other page (a hub
+        # page, another app, another host) than the one the path names.
+        hostile = [
+            "/..", "/../settings/", "/apps/cams/_bare/../../settings/", "/x/.", "/./x",
+            "/%2e%2e/settings/", "/%2E%2E/x", "/.%2e/x", "/%2e./x", "/x%2f..%2fy", "/x%5c..%5cy",
+            "/x%252e%252e/", "/x%00", "/x%0a", "/%", "/x%zz", "/x\\y", "\\\\evil", "//evil", "/x//y",
+            "http://evil/", "javascript:alert(1)", "/\tx", "/x\ny", "/x y", "/x#f", '/x"y', "/x<y", "/x`y",
+            "/caf\u00e9", "/\uff0e\uff0e/settings/", "/" + "a" * 1100, "", None, 5,
+        ]
+        for url in hostile:
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                make(embed_url=url)
+        for url in ("/", "/apps/cams/_bare/door/", "/x/a.b/..c?next=%2Fy&q=a%20b", "/hub/alerts/sample/"):
+            with self.subTest(url=url):
+                self.assertEqual(make(embed_url=url).embed_url, url)
 
 
 if __name__ == "__main__":
