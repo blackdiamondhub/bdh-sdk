@@ -32,7 +32,7 @@ import json
 import re
 from dataclasses import dataclass, field
 
-from .plugins import ALL_MODES, OWNER_ONLY
+from .plugins import ADMIN_ONLY, ALL_MODES, normalize_modes, wire_modes
 
 __all__ = [
     "InvalidArgs", "Tool", "ToolError", "ToolResult", "app_path", "call_tool", "check_params",
@@ -54,7 +54,7 @@ TYPES = ("string", "integer", "number", "boolean")
 _PROP_KEYS = frozenset({"type", "description", "enum", "minimum", "maximum", "minLength", "maxLength"})
 _SCHEMA_KEYS = frozenset({"type", "properties", "required", "additionalProperties"})
 
-# Session kinds an app may open. "voice" sessions are never owner mode.
+# Session kinds an app may open. "voice" sessions are never admin mode unless bound to a signed-in screen.
 VOICE = "voice"
 KINDS = frozenset({VOICE})
 # BrokerError code for a token that is forged, expired or another app's:
@@ -166,9 +166,9 @@ class Tool:
     ``id`` is lowercase letters, digits and single underscores (at most 40
     chars), unique within the app. ``description`` tells the model when to use
     the tool (at most 300 chars); ``params`` is a flat JSON-schema object
-    (see :func:`check_params`). ``modes`` are the homepage modes whose
-    assistant sessions may use the tool: owner-only unless the app lists
-    others, since guest and dashboard sessions don't require sign-in.
+    (see :func:`check_params`). ``modes`` are the roles whose assistant
+    sessions may use the tool: admin-only unless the app lists others, since
+    guests don't sign in.
     ``readonly`` marks a pure lookup; ``confirm`` asks the assistant to
     confirm with the user before running it. ``touch`` marks a tool that
     needs a physical tap (a purchase): voice sessions can't run it while the
@@ -179,7 +179,7 @@ class Tool:
     title: str
     description: str
     params: dict = field(default_factory=dict, hash=False)
-    modes: frozenset = OWNER_ONLY
+    modes: frozenset = ADMIN_ONLY
     confirm: bool = False
     readonly: bool = False
     touch: bool = False
@@ -198,7 +198,7 @@ class Tool:
             raise ValueError(f"tool {self.id!r}: {exc}") from None
         if isinstance(self.modes, str):
             raise ValueError(f"tool {self.id!r} modes must be a set of modes")
-        modes = frozenset(self.modes)
+        modes = normalize_modes(self.modes)
         if not modes or not modes <= ALL_MODES:
             raise ValueError(f"tool {self.id!r} modes must be a non-empty subset of {sorted(ALL_MODES)}")
         object.__setattr__(self, "params", params)
@@ -213,7 +213,7 @@ class Tool:
 def tool_dict(tool):
     """``tool`` as the JSON the runtime sends the hub."""
     out = {"id": tool.id, "title": tool.title, "description": tool.description,
-           "params": tool.params, "modes": sorted(tool.modes), "confirm": tool.confirm,
+           "params": tool.params, "modes": wire_modes(tool.modes), "confirm": tool.confirm,
            "readonly": tool.readonly}
     if tool.touch:
         # Only when set: hubs before 0.54 refuse tools with keys they don't know.
@@ -376,7 +376,7 @@ def open_session(kind=VOICE, display=None, screen=None):
 
     ``screen`` is the screen id the hub gave the page the conversation is
     happening at (the kiosk passes it on); with a valid one the session
-    follows that screen's sign-in (owner mode for a signed-in admin) and
+    follows that screen's sign-in (admin mode for a signed-in admin) and
     tools may ``show``/``open`` pages on it. ``display`` is the screen's IP,
     recorded with every call. Needs the ``tools`` permission. Call
     :func:`close_session` when the conversation ends.

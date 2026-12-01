@@ -277,7 +277,7 @@ class InstalledTests(unittest.TestCase):
         cur = stays.current()
         self.assertEqual(cur.stay, self.broker.stay)
         self.assertEqual(cur.stay.arrival.utcoffset(), timedelta(hours=-7))
-        self.assertFalse(cur.stay.owner)
+        self.assertFalse(cur.stay.admin)
         # The hub's identity "stay" key (hub/context_processors.stay_key).
         expected = hashlib.sha256(f"The Smiths|{arrival.isoformat()}".encode()).hexdigest()[:12]
         self.assertEqual(cur.key, expected)
@@ -336,14 +336,17 @@ class InstalledTests(unittest.TestCase):
     def test_stays_current_needs_permission_and_raises(self):
         from bdh_sdk import Stay, stays
 
-        self.broker.stay = Stay("Owners", owner=True)
+        self.broker.stay = Stay("Family", admin=True)
         self.broker.permissions = ["displays.read"]
         with self.assertRaises(rpc.PermissionDenied):
             stays.current()
         self.broker.permissions = ["stays.read"]
         cur = stays.current()
-        self.assertTrue(cur.stay.owner)
+        self.assertTrue(cur.stay.admin)
         self.assertIsNone(cur.stay.arrival)
+        # A hub before 0.57 sends only the legacy key.
+        with mock.patch.object(rpc.client(), "call", return_value={"stay": {"guest": "Family", "owner": True}}):
+            self.assertTrue(stays.current().stay.admin)
 
         def boom(payload):
             raise FakeBroker.Error("internal", status=500)

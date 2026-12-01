@@ -25,6 +25,9 @@ from .plugins import (
     GUEST,
     INFO,
     ON,
+    ADMIN,
+    ADMIN_ONLY,
+    ROLES,
     OWNER,
     OWNER_ONLY,
     SECTIONS,
@@ -46,16 +49,20 @@ from .provides import (
     Stat,
 )
 
-__version__ = "0.56.0"
+__version__ = "0.57.0"
 
 __all__ = [
     "__version__",
     "API_VERSION",
     "ENTRY_POINT_GROUP",
     "GUEST",
+    "ADMIN",
+    "ROLES",
+    "ALL_MODES",
+    "ADMIN_ONLY",
+    # Deprecated since 0.57 (use ADMIN / ADMIN_ONLY / GUEST).
     "DASHBOARD",
     "OWNER",
-    "ALL_MODES",
     "OWNER_ONLY",
     "SECTIONS",
     "Tile",

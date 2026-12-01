@@ -150,7 +150,8 @@ class RuntimeWebsocketTests(unittest.TestCase):
         out = json.loads(line[len("RESULT"):])
         self.assertEqual(out["unsigned"], 4403)
         self.assertEqual(out["anon"], {"user": "", "admin": False, "mode": "guest"})
-        self.assertEqual(out["admin"], {"user": "sam", "admin": True, "mode": "owner"})
+        # Sent by a hub before 0.57 as "owner".
+        self.assertEqual(out["admin"], {"user": "sam", "admin": True, "mode": "admin"})
         self.assertEqual(out["replayed"], 4403)
         self.assertEqual(out["other_path"], 4403)
         self.assertEqual(out["unknown"], 4404)

@@ -272,7 +272,7 @@ class FakeBroker:
     :class:`bdh_sdk.tools.ToolResult` apart: a ``show``/``open`` from a live
     session opened with a ``screen`` lands in :attr:`screen_pages` and the
     answer says ``shown``/``opened``; sessions on a screen in
-    :attr:`staff_screens` are owner mode; and while :attr:`touch_needs_tap`
+    :attr:`staff_screens` are admin mode; and while :attr:`touch_needs_tap`
     is true (the hub's default) ``touch`` tools answer ``needs_touch``. It answers ``assistant.status``
     / ``assistant.set`` from :attr:`assistant` (the voice assistant switch;
     ``set`` records ``app:<app_id>`` as the source), and records ``notify.phone`` in
@@ -318,11 +318,13 @@ class FakeBroker:
         # The voice assistant switch (assistant.status / assistant.set).
         self.assistant = {"enabled": True, "changed_at": None, "source": "", "reason": ""}
         self.assistant_tools = {}  # name -> (Tool, fn(args) -> result)
-        self.assistant_dashboard_control = True
+        # The hub's "control things when no stay is active" setting: off, guest
+        # sessions between stays only get read-only tools.
+        self.assistant_between_stays_control = True
         self.sessions = {}  # token -> {"sid", "kind", "display", "screen", "app", "closed"}
         # The hub's "Voice purchases/actions need a tap" setting (default on).
         self.touch_needs_tap = True
-        # Screen ids signed in as an admin: their voice sessions are owner mode.
+        # Screen ids signed in as an admin: their voice sessions are admin mode.
         self.staff_screens = set()
         # {"sid", "app", "screen", "tool", "action": "show"|"open", "path"} per page put on a screen.
         self.screen_pages = []
@@ -397,19 +399,29 @@ class FakeBroker:
         """
         self.assistant_tools[name or tool.id] = (tool, fn)
 
+    # Deprecated since 0.57: the old name of assistant_between_stays_control.
+    @property
+    def assistant_dashboard_control(self):
+        return self.assistant_between_stays_control
+
+    @assistant_dashboard_control.setter
+    def assistant_dashboard_control(self, value):
+        self.assistant_between_stays_control = value
+
     def session_mode(self, session=None):
-        """The mode the hub gives a voice session now: owner on a screen in
-        :attr:`staff_screens`, else guest during a stay, else dashboard."""
-        from .plugins import DASHBOARD, GUEST, OWNER
+        """The mode the hub gives a voice session now: admin on a screen in
+        :attr:`staff_screens`, else guest."""
+        from .plugins import ADMIN, GUEST
         if session and session.get("screen") and session["screen"] in self.staff_screens:
-            return OWNER
-        return GUEST if self.stay is not None else DASHBOARD
+            return ADMIN
+        return GUEST
 
     def _offered_tools(self, mode):
-        from .plugins import DASHBOARD
+        from .plugins import GUEST
         return {name: (tool, fn) for name, (tool, fn) in self.assistant_tools.items()
                 if mode in tool.modes
-                and (tool.readonly or mode != DASHBOARD or self.assistant_dashboard_control)}
+                and (tool.readonly or mode != GUEST or self.stay is not None
+                     or self.assistant_between_stays_control)}
 
     def _tools(self, op, p):
         from . import hooks, tools
@@ -676,13 +688,15 @@ class FakeBroker:
 
     def _stay(self):
         from . import stays
+        from .plugins import LEGACY_STAY_KEY
         s = self.stay
         if s is None or (s.checkout is not None and s.checkout <= _utcnow()):
             return {"stay": None}
         def iso(t):
             return t.isoformat() if t else None
         return {"stay": {"guest": s.guest, "arrival": iso(s.arrival), "checkout": iso(s.checkout),
-                         "owner": bool(s.owner), "key": stays.key_of(s)}}
+                         "admin": bool(s.admin), LEGACY_STAY_KEY: bool(s.admin),
+                         "key": stays.key_of(s)}}
 
     def _assistant(self, op, p):
         if op == "assistant.set":

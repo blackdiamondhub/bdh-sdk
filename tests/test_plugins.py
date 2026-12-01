@@ -15,8 +15,9 @@ from bdh_sdk import (
     Card,
     ENTRY_POINT_GROUP,
     INFO,
-    OWNER,
-    OWNER_ONLY,
+    ADMIN,
+    ADMIN_ONLY,
+    GUEST,
     PluginSpec,
     SettingsPage,
     Reading,
@@ -50,8 +51,82 @@ class ContractTests(unittest.TestCase):
         self.assertEqual((tile.subtitle, tile.order, tile.modes), ("", 100, ALL_MODES))
         self.assertEqual(Status("ok").level, INFO)
         shortcut = Shortcut(id="movie", title="Movie", icon="fa-solid fa-film")
-        self.assertEqual(shortcut.modes, OWNER_ONLY)
-        self.assertEqual(OWNER_ONLY, frozenset({OWNER}))
+        self.assertEqual(shortcut.modes, ADMIN_ONLY)
+        self.assertEqual(ADMIN_ONLY, frozenset({ADMIN}))
+        self.assertEqual(ALL_MODES, frozenset({GUEST, ADMIN}))
+
+
+class RoleTests(unittest.TestCase):
+    """0.57 renamed "owner" to "admin" and folded "dashboard" into "guest"."""
+
+    def test_deprecated_aliases(self):
+        self.assertEqual((bdh_sdk.OWNER, bdh_sdk.OWNER_ONLY, bdh_sdk.DASHBOARD), (ADMIN, ADMIN_ONLY, GUEST))
+
+    def test_legacy_modes_are_normalised_everywhere(self):
+        from bdh_sdk.plugins import allows, normalize_mode
+        from bdh_sdk.tools import Tool
+
+        self.assertEqual([normalize_mode(m) for m in ("owner", "dashboard", "guest", "admin", None)],
+                         ["admin", "guest", "guest", "admin", None])
+        legacy = frozenset({"owner", "dashboard"})
+        self.assertEqual(Tile("t", "u", "i", "more", modes=legacy).modes, ALL_MODES)
+        self.assertEqual(Shortcut("s", "t", "i", modes={"dashboard"}).modes, frozenset({GUEST}))
+        self.assertEqual(Tool("t", "T", "d.", modes={"owner"}).modes, ADMIN_ONLY)
+        self.assertTrue(allows({"owner"}, "admin"))
+        self.assertTrue(allows({"guest"}, "dashboard"))
+        self.assertFalse(allows(ADMIN_ONLY, "guest"))
+
+    def test_wire_keeps_older_hubs_working(self):
+        from bdh_sdk.plugins import wire_mode, wire_modes
+
+        self.assertEqual(wire_modes(ALL_MODES), ["dashboard", "guest", "owner"])
+        self.assertEqual(wire_modes(ADMIN_ONLY), ["owner"])
+        self.assertEqual(wire_modes({GUEST}), ["dashboard", "guest"])
+        self.assertEqual((wire_mode(ADMIN), wire_mode(GUEST), wire_mode(GUEST, stay=False)),
+                         ("owner", "guest", "dashboard"))
+
+    def test_stay_admin_flag_and_legacy_owner(self):
+        from bdh_sdk.plugins import stay_is_admin
+
+        for stay in (Stay("A", admin=True), Stay("A", owner=True)):
+            self.assertEqual((stay.admin, stay.owner), (True, True))
+        self.assertFalse(Stay("A").admin)
+        self.assertTrue(stay_is_admin({"owner": True}))
+        self.assertTrue(stay_is_admin({"admin": True}))
+        self.assertFalse(stay_is_admin({"admin": False, "owner": True}))
+        self.assertFalse(stay_is_admin(None))
+
+    def test_core_never_spells_the_old_mode_names(self):
+        """"owner"/"dashboard" are only legacy wire names, kept in plugins.py.
+        Anywhere else in the package they mean a new spot that should use
+        ADMIN/GUEST (or another word)."""
+        import re
+
+        # (file, a piece of the line): the legacy names and deprecated
+        # aliases themselves, and the unrelated "owner" of a share blob.
+        allowed = {
+            ("plugins.py", 'the old names. ADMIN was'), ("plugins.py", '# "owner"; "dashboard"'),
+            ("plugins.py", "OWNER = ADMIN"), ("plugins.py", "OWNER_ONLY = ADMIN_ONLY"),
+            ("plugins.py", "DASHBOARD = GUEST"), ("plugins.py", "before 0.57 send on the wire"),
+            ("plugins.py", '# "dashboard" for GUEST while'), ("plugins.py", 'LEGACY_ADMIN = "owner"'),
+            ("plugins.py", 'LEGACY_GUEST = "dashboard"'), ("plugins.py", '(``"owner"``, ``"dashboard"``)'),
+            ("plugins.py", 'ADMIN as ``"owner"``'), ("plugins.py", 'GUEST as ``"dashboard"``'),
+            ("plugins.py", '``"owner"`` and GUEST as both'), ("plugins.py", "owner: bool = False"),
+            ("plugins.py", "self.admin or self.owner"), ("plugins.py", '"owner", admin)'),
+            ("plugins.py", 'LEGACY_STAY_KEY = "owner"'),
+            ("__init__.py", "DASHBOARD"), ("__init__.py", "OWNER"),
+            ("testing.py", "assistant_dashboard_control"), ("testing.py", "(owner, sha256)"),
+        }
+        root = Path(bdh_sdk.__file__).parent
+        bad = []
+        for path in sorted(root.rglob("*")):
+            if path.suffix not in {".py", ".html", ".js", ".css", ".txt"} or path.name == "qr.py":
+                continue
+            for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if re.search(r"owner|dashboard", line, re.I) and not any(
+                        name == path.name and piece in line for name, piece in allowed):
+                    bad.append(f"{path.relative_to(root)}:{n}: {line.strip()}")
+        self.assertEqual(bad, [])
 
     def test_dataclasses_are_frozen(self):
         objs = [

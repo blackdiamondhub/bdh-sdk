@@ -1,7 +1,7 @@
 """Who is staying at the lodge right now.
 
 :func:`current` asks the hub for the stay in progress, the same one the
-homepage uses for guest mode, so an app (a picture frame, say) doesn't need
+homepage welcomes, so an app (a picture frame, say) doesn't need
 its own source. Needs the ``stays.read`` permission (container apps only).
 
 The hub caches the answer, keeps the last good one when the app that reports
@@ -13,7 +13,7 @@ import hashlib
 from dataclasses import dataclass
 from datetime import datetime
 
-from .plugins import Stay
+from .plugins import Stay, stay_is_admin
 
 __all__ = ["CurrentStay", "current", "key", "key_of"]
 
@@ -60,7 +60,7 @@ def current():
     if not isinstance(raw, dict) or not raw.get("guest"):
         return None
     stay = Stay(guest=raw["guest"], arrival=_when(raw.get("arrival")),
-                checkout=_when(raw.get("checkout")), owner=bool(raw.get("owner")))
+                checkout=_when(raw.get("checkout")), admin=stay_is_admin(raw))
     return CurrentStay(stay=stay, key=raw.get("key") or key_of(stay))
 
 

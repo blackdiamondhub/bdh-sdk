@@ -15,7 +15,10 @@ import time
 from datetime import timezone
 from importlib import import_module
 
-from .plugins import STATUS_LEVELS, INFO, Action, Card, Reading, Shortcut, Status, StatusRow, Stay
+from .plugins import (
+    STATUS_LEVELS, INFO, LEGACY_STAY_KEY, Action, Card, Reading, Shortcut, Status, StatusRow, Stay,
+    normalize_mode, wire_modes,
+)
 from .provides import (
     BACKGROUNDS, LIVE, MAX_SAVER_IMAGES, SAVER, SAVER_TEXT_MAX, SEASON, STATS, Background,
     SaverImage, SeasonHint, Stat,
@@ -149,7 +152,7 @@ def shortcuts_value(result):
             log.warning("Skipping shortcut with invalid id %r", sc.id)
             continue
         items.append({"id": sc.id, "title": sc.title, "icon": sc.icon,
-                      "order": sc.order, "modes": sorted(sc.modes)})
+                      "order": sc.order, "modes": wire_modes(sc.modes)})
     return items
 
 
@@ -159,7 +162,9 @@ def stay_value(result):
     if not isinstance(result, Stay):
         raise TypeError(f"stay hook returned {type(result).__name__}")
     out = {"guest": result.guest, "arrival": result.arrival,
-           "checkout": result.checkout, "owner": bool(result.owner)}
+           "checkout": result.checkout, "admin": bool(result.admin)}
+    # Hubs before 0.57 only read the legacy key.
+    out[LEGACY_STAY_KEY] = out["admin"]
     if result.id:
         out["id"] = stay_id(result.id)
     return out
@@ -322,6 +327,8 @@ def run(spec, hook, *, mode=None, shortcut_id=None, row_id="", action_id=None,
     Raises :class:`HookNotFound` when the app doesn't have it; anything the
     app raises propagates.
     """
+    # Hubs before 0.57 call the admin mode by its legacy name.
+    mode = normalize_mode(mode)
     if hook == "occupancy":
         from . import occupancy
 

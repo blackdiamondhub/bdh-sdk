@@ -1,7 +1,7 @@
 """The voice assistant's on/off switch.
 
 The hub keeps one switch for the voice assistant (the screen's "Voice
-assistant" button in the top bar, Settings → Voice assistant for owners).
+assistant" button in the top bar, Settings → Voice assistant for admins).
 Off means the wall screens stop listening for the wake word altogether: the
 voice app closes their listen sockets and the screens release the mic they
 opened for it. It only covers the assistant; other mic users (the cameras'
@@ -10,7 +10,7 @@ talk-back) are unaffected. It stays off until someone turns it back on.
 :func:`status` is open to every app. :func:`set_enabled` needs the
 ``assistant.control`` permission (e.g. the stays app turning the assistant
 back on for the next guests). Each change records who made it
-(``source``: ``screen``, ``owner``, ``app:<id>``...) and when.
+(``source``: ``screen``, ``admin``, ``app:<id>``...) and when.
 """
 from dataclasses import dataclass
 from datetime import datetime
@@ -53,7 +53,7 @@ def status():
 def set_enabled(enabled, reason=""):
     """Turn the assistant on or off; returns the new :class:`AssistantState`.
 
-    ``reason`` is a short note for the owners' log (no guest names), cut to
+    ``reason`` is a short note for the admins' log (no guest names), cut to
     :data:`MAX_REASON` characters. The hub records the calling app as the
     source. Needs ``assistant.control`` (``rpc.PermissionDenied`` without it).
     """
