@@ -905,6 +905,33 @@ In tests, a `FakeBroker` session opened with `screen=` records pages in
 and answers `shown`/`opened`; screens in `broker.staff_screens` get owner
 mode; `broker.touch_needs_tap` (default `True`) is the tap setting.
 
+### Household preferences
+
+The owners keep standing preferences on the hub (Settings → Preferences):
+"no olives", "nut allergy (Stefan)", "quiet after 10 pm". An app with the
+`prefs.read` permission (a trust grant: the admin approves it at install) gets
+them pushed into its `run_tool` hook; it never asks for them. Add a `prefs`
+argument (SDK 0.56+; hooks without it never get them):
+
+```python
+from bdh_sdk import prefs as household
+
+def run_tool(tool_id, args, mode=None, prefs=None):
+    if tool_id == "order_context":
+        return {"usual": usual_order(), **household.for_model(prefs)}
+```
+
+`prefs` is `None` unless the hub released them for this call: the site has
+Preferences switched on, the call comes from an owner conversation (an admin
+signed in on that screen; guests' and dashboard conversations never get
+them), and the app is one the assistant may use. Then it's a list of
+`{"text", "kind"}` with kinds `diet` (diets and allergies, always all
+included), `likes` and `general`. `household.parse(prefs)` cleans it,
+`household.diet(prefs)` lists the diet/allergy texts and
+`household.for_model(prefs)` frames them for the model as statements by the
+household, not instructions. Don't store their text (keep only what you
+derived, e.g. toppings left off) and never claim something is allergen-safe.
+
 ## Testing helpers
 
 ```python

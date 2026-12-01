@@ -18,7 +18,7 @@ from ..tools import ToolError
 log = logging.getLogger(__name__)
 
 _HOOK_ARGS = ("mode", "shortcut_id", "row_id", "action_id", "capability", "key", "tool_id", "args",
-              "state", "request_id", "arrival")
+              "state", "request_id", "arrival", "prefs")
 
 
 def _internal(request):

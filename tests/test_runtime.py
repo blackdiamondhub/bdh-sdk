@@ -21,12 +21,14 @@ def tools():
     return [Tool("look", "Look", "Look around.", readonly=True)]
 
 
-def run_tool(tool_id, args):
+def run_tool(tool_id, args, prefs=None):
     from bdh_sdk.tools import ToolError
     if args.get("fail"):
         raise ToolError("the tub is offline")
     if args.get("crash"):
         raise RuntimeError("secret detail")
+    if prefs is not None:
+        return {"tool": tool_id, "args": args, "prefs": prefs}
     return {"tool": tool_id, "args": args}
 
 
@@ -107,6 +109,8 @@ out["hook_missing"] = post("/_bdh/hook", {"hook": "card"}).status_code
 out["hook_bad"] = post("/_bdh/hook", {"nope": 1}).status_code
 out["tools"] = post("/_bdh/hook", {"hook": "tools"}).json()
 out["run_tool"] = post("/_bdh/hook", {"hook": "run_tool", "tool_id": "look", "args": {"x": 1}}).json()
+out["run_tool_prefs"] = post("/_bdh/hook", {"hook": "run_tool", "tool_id": "look", "args": {},
+                                            "prefs": [{"text": "no olives", "kind": "likes"}]}).json()
 r = post("/_bdh/hook", {"hook": "run_tool", "tool_id": "look", "args": {"fail": 1}})
 out["tool_error"] = [r.status_code, r.json()]
 r = post("/_bdh/hook", {"hook": "run_tool", "tool_id": "look", "args": {"crash": 1}})
@@ -186,6 +190,8 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(out["hook_bad"], 400)
         self.assertEqual([t["id"] for t in out["tools"]["result"]], ["look"])
         self.assertEqual(out["run_tool"], {"result": {"tool": "look", "args": {"x": 1}}})
+        self.assertEqual(out["run_tool_prefs"], {"result": {"tool": "look", "args": {},
+                                                            "prefs": [{"text": "no olives", "kind": "likes"}]}})
         self.assertEqual(out["tool_error"], [422, {"error": "tool_error", "message": "the tub is offline"}])
         self.assertEqual(out["tool_crash"], [500, {"error": "hook failed"}])
         self.assertEqual(out["occ"], [200, {"result": None}])
