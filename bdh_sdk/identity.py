@@ -6,7 +6,7 @@ headers instead:
 
 ``X-BDH-Identity``
     base64url JSON ``{"u": username, "n": first name, "staff": bool,
-    "mode": "guest"|"owner"|..., "stay": stay key, "o": the hub origin the
+    "mode": "guest"|"admin"|..., "stay": stay key, "o": the hub origin the
     visitor is using}``; ``u``/``n``/``staff`` are absent for anonymous visitors.
 ``X-BDH-Time``
     Unix seconds when the hub signed the request.
@@ -36,6 +36,8 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
+
+from .plugins import normalize_mode
 
 log = logging.getLogger(__name__)
 
@@ -249,7 +251,7 @@ class IdentityMiddleware:
             return HttpResponseForbidden("not signed by the hub")
         request.user = user_for(identity)
         request.bdh_internal = internal
-        request.bdh_mode = str(identity.get("mode") or "guest")
+        request.bdh_mode = normalize_mode(str(identity.get("mode") or "guest"))
         request.bdh_stay_key = str(identity.get("stay") or "")
         request.bdh_hub_origin = str(identity.get("o") or "")
         return self.get_response(request)

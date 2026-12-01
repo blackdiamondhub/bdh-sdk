@@ -1,6 +1,6 @@
 """Who is using the hub.
 
-The hub signs its owners in as Django staff users. Apps should ask
+The hub signs its admins in as Django staff users. Apps should ask
 :func:`is_admin` instead of reading ``request.user`` fields themselves, so
 the rule stays the same everywhere and apps never need to touch the user
 table.

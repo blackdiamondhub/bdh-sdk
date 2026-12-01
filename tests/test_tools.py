@@ -1,7 +1,7 @@
 import re
 import unittest
 
-from bdh_sdk import ALL_MODES, DASHBOARD, GUEST, OWNER, OWNER_ONLY, PluginSpec, Stay, grants, hooks, rpc, tools
+from bdh_sdk import ADMIN, ADMIN_ONLY, ALL_MODES, GUEST, PluginSpec, Stay, grants, hooks, rpc, tools
 from bdh_sdk.testing import FakeBroker
 from bdh_sdk.tools import InvalidArgs, Tool, ToolError, check_params, tool_name, validate_args
 
@@ -43,9 +43,9 @@ def spec(**kw):
 
 
 class ToolTests(unittest.TestCase):
-    def test_defaults_are_owner_only_and_normalised(self):
+    def test_defaults_are_admin_only_and_normalised(self):
         t = Tool("look", "Look", "Look around.")
-        self.assertEqual(t.modes, OWNER_ONLY)
+        self.assertEqual(t.modes, ADMIN_ONLY)
         self.assertEqual(t.params, {"type": "object", "properties": {}, "required": [],
                                     "additionalProperties": False})
         self.assertFalse(t.confirm or t.readonly)
@@ -160,12 +160,13 @@ class SpecAndHookTests(unittest.TestCase):
         s = spec(tools=f"{HERE}.demo_tools", run_tool=f"{HERE}.demo_run")
         out = hooks.run(s, "tools", mode="guest")
         self.assertEqual([t["id"] for t in out], ["look", "heat"])
-        self.assertEqual(out[0]["modes"], sorted(ALL_MODES))
+        # Legacy names on the wire, for hubs before 0.57.
+        self.assertEqual(out[0]["modes"], ["dashboard", "guest", "owner"])
         self.assertEqual(out[1]["params"]["required"], ["celsius"])
         self.assertEqual(hooks.run(s, "run_tool", tool_id="heat", args={"celsius": 38}, mode="owner"),
                          {"ok": "heat", "args": {"celsius": 38}})
         self.assertIn(("tools", "guest"), seen)
-        self.assertIn(("heat", {"celsius": 38}, "owner"), seen)
+        self.assertIn(("heat", {"celsius": 38}, "admin"), seen)
         with self.assertRaises(ToolError):
             hooks.run(s, "run_tool", tool_id="fail")
         with self.assertRaises(TypeError):
@@ -176,15 +177,15 @@ class SpecAndHookTests(unittest.TestCase):
     def test_prefs_reach_only_hooks_that_take_them(self):
         household = [{"text": "no olives", "kind": "likes"}]
         s = spec(tools=f"{HERE}.demo_tools", run_tool=f"{HERE}.prefs_run")
-        self.assertEqual(hooks.run(s, "run_tool", tool_id="look", args={}, mode="owner", prefs=household),
-                         {"prefs": household, "mode": "owner"})
+        self.assertEqual(hooks.run(s, "run_tool", tool_id="look", args={}, mode="admin", prefs=household),
+                         {"prefs": household, "mode": "admin"})
         self.assertEqual(hooks.run(s, "run_tool", tool_id="look", args={}, mode="guest"),
                          {"prefs": None, "mode": "guest"})
         # An app without a prefs argument keeps working and never sees them.
         old = spec(tools=f"{HERE}.demo_tools", run_tool=f"{HERE}.demo_run")
-        self.assertEqual(hooks.run(old, "run_tool", tool_id="look", args={}, mode="owner", prefs=household),
+        self.assertEqual(hooks.run(old, "run_tool", tool_id="look", args={}, mode="admin", prefs=household),
                          {"ok": "look", "args": {}})
-        self.assertIn(("look", {}, "owner"), seen)
+        self.assertIn(("look", {}, "admin"), seen)
 
     def test_prefs_permission(self):
         from bdh_sdk.plugins import valid_permission
@@ -205,7 +206,7 @@ class SessionTests(unittest.TestCase):
         self.calls = []
         self.broker.add_tool(Tool("look", "Look", "Look.", readonly=True, modes=ALL_MODES),
                              lambda a: "all quiet", name="cams__look")
-        self.broker.add_tool(Tool("heat", "Heat", "Heat.", params=TEMP, modes={GUEST, DASHBOARD}),
+        self.broker.add_tool(Tool("heat", "Heat", "Heat.", params=TEMP, modes={GUEST}),
                              self._heat, name="tub__heat")
         self.broker.add_tool(Tool("unlock", "Unlock", "Unlock the door."), lambda a: "open")
 
@@ -220,7 +221,7 @@ class SessionTests(unittest.TestCase):
     def names(self, token):
         return [t["name"] for t in tools.list_tools(token)]
 
-    def test_session_follows_stay_and_never_owner(self):
+    def test_session_is_guest_and_never_admin(self):
         token = tools.open_session("voice", display="10.0.0.5")
         self.assertEqual(self.names(token), ["cams__look", "tub__heat"])
         self.assertEqual(self.broker.ops("tools.open")[0], {"kind": "voice", "display": "10.0.0.5"})
@@ -229,7 +230,7 @@ class SessionTests(unittest.TestCase):
         self.assertNotIn("unlock", self.names(token))
         self.assertEqual(tools.call_tool(token, "unlock"), {"ok": False, "error": "no tool 'unlock' here"})
         with self.assertRaises(rpc.BrokerError):
-            tools.open_session(OWNER)
+            tools.open_session(ADMIN)
 
     def test_call_validates_and_reports(self):
         token = tools.open_session()
@@ -244,10 +245,10 @@ class SessionTests(unittest.TestCase):
                          {"ok": False, "error": "the tool failed"})
         self.assertEqual(self.calls, [{"celsius": 38}, {"celsius": 40}, {"celsius": 39}])
         self.assertEqual([c["ok"] for c in self.broker.tool_calls], [True, False, False, False])
-        self.assertEqual(self.broker.tool_calls[0]["mode"], DASHBOARD)
+        self.assertEqual(self.broker.tool_calls[0]["mode"], GUEST)
 
-    def test_dashboard_control_off_leaves_readonly_tools(self):
-        self.broker.assistant_dashboard_control = False
+    def test_control_off_between_stays_leaves_readonly_tools(self):
+        self.broker.assistant_between_stays_control = False
         token = tools.open_session()
         self.assertEqual(self.names(token), ["cams__look"])
         self.broker.stay = Stay("Smiths")
@@ -303,7 +304,7 @@ class SessionTests(unittest.TestCase):
             tools.call_tool(token, "pizza__draft")
         self.assertEqual(ctx.exception.code, tools.BAD_SESSION)
 
-    def test_staff_screen_sessions_are_owner_mode(self):
+    def test_staff_screen_sessions_are_admin_mode(self):
         self.broker.staff_screens.add("admin-screen")
         self.assertIn("unlock", self.names(tools.open_session(screen="admin-screen")))
         self.assertNotIn("unlock", self.names(tools.open_session(screen="guest-screen")))

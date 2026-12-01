@@ -377,7 +377,7 @@ li {
 }
 
 /* ── Phones: one-row title bar ──
-   App pages: home button, full app title, then Feedback + lock (guests) or the avatar (owners,
+   App pages: home button, full app title, then Feedback + lock (guests) or the avatar (admins,
    whose menu gets "Send feedback"). Page controls (navbar_extras) drop into a frosted row
    under the bar that scrolls sideways. The homepage keeps its monogram, clock and °C/°F. */
 .hub-menu-fb { display: none !important; }
@@ -390,7 +390,7 @@ li {
         text-align: left; font-size: 1.02rem; letter-spacing: .06em; font-weight: 500;
     }
     .navbar.is-home .navhub-title { display: none; }
-    .navbar.is-owner .feedback-button { display: none; }
+    .navbar.is-admin .feedback-button { display: none; }
     .hub-menu-fb { display: flex !important; }
     .hub-ava { padding: 0; gap: 0; background: none; border: 0; }
     .hub-ava:hover, .hub-ava[aria-expanded="true"] { background: none; }

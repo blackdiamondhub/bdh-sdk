@@ -122,13 +122,21 @@ class MiddlewareTests(unittest.TestCase):
 
     def test_sets_user_and_context(self):
         mw = ident.IdentityMiddleware(lambda r: r)
-        who = {"u": "steve", "mode": "owner", "stay": "s1", "o": "http://hub:8000"}
+        who = {"u": "steve", "mode": "admin", "stay": "s1", "o": "http://hub:8000"}
         req = _request("/x/?q=1", ident.signed_headers(TOKEN, "GET", "/x/?q=1", who))
         out = mw(req)
         self.assertIs(out, req)
         self.assertEqual(str(req.user), "steve")
         self.assertEqual((req.bdh_mode, req.bdh_stay_key, req.bdh_hub_origin, req.bdh_internal),
-                         ("owner", "s1", "http://hub:8000", False))
+                         ("admin", "s1", "http://hub:8000", False))
+
+    def test_legacy_modes_from_older_hubs_become_roles(self):
+        mw = ident.IdentityMiddleware(lambda r: r)
+        for sent, mode in (("owner", "admin"), ("dashboard", "guest"), ("guest", "guest")):
+            with self.subTest(sent=sent):
+                req = _request("/x/", ident.signed_headers(TOKEN, "GET", "/x/", {"u": "s", "mode": sent}))
+                mw(req)
+                self.assertEqual(req.bdh_mode, mode)
 
     def test_replayed_request_is_refused(self):
         mw = ident.IdentityMiddleware(lambda r: r)

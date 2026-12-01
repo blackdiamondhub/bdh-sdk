@@ -140,7 +140,7 @@ def internal_get(path, ident=None):
 
 out["push_off"] = internal_get("/_bdh/push/authorize").status_code
 push.authorize(lambda request: ["demo/#", "other/#", "demo/x/+"] if is_admin(request) else [])
-admin = {"u": "sam", "staff": True, "mode": "owner"}
+admin = {"u": "sam", "staff": True, "mode": "admin"}
 out["push_admin"] = internal_get("/_bdh/push/authorize", admin).json()
 out["push_anon"] = internal_get("/_bdh/push/authorize").json()
 out["push_unsigned"] = c.get("/_bdh/push/authorize").status_code
@@ -170,7 +170,8 @@ class RuntimeTests(unittest.TestCase):
         out = json.loads(line[len("RESULT"):])
         self.assertEqual(out["health"], {"ok": True, "app": "demo"})
         self.assertEqual(out["unsigned"], 403)
-        self.assertEqual(out["visitor"], {"user": "sam", "staff": True, "mode": "owner", "cookie": "1"})
+        # Sent by a hub before 0.57 as "owner".
+        self.assertEqual(out["visitor"], {"user": "sam", "staff": True, "mode": "admin", "cookie": "1"})
         self.assertEqual(out["anon"], {"user": "", "staff": False, "mode": "guest", "cookie": ""})
         # Map tile servers (OSM) block requests with no Referer, so cross-origin
         # requests must still carry the app's origin.

@@ -1,10 +1,10 @@
 """Household preferences the hub hands an app's assistant tools.
 
-The owners keep standing preferences on the hub (Settings → Preferences):
+The admins keep standing preferences on the hub (Settings → Preferences):
 "no olives", "nut allergy (Stefan)", "quiet after 10 pm". Apps never ask for
 them. When an app holds the ``prefs.read`` permission and is one of the
 assistant's apps, the hub passes them to its ``run_tool`` hook, but only for
-a call from an owner conversation (an admin signed in on that screen) while
+a call from an admin conversation (an admin signed in on that screen) while
 the site has preferences switched on. Guests' conversations never get them.
 
 Take them with a ``prefs`` argument::

@@ -25,7 +25,7 @@ release notes). Apps depend on `bdh-sdk>=0.1,<1`.
 ## Plugin contract
 
 ```python
-from bdh_sdk import PluginSpec, Tile, OWNER_ONLY
+from bdh_sdk import PluginSpec, Tile, ADMIN_ONLY
 
 spec = PluginSpec(
     id="wifi",
@@ -39,13 +39,30 @@ spec = PluginSpec(
 ```
 
 `bdh_sdk` exports `API_VERSION`, `ENTRY_POINT_GROUP`
-(`"blackdiamondhub.plugins"`), the homepage modes `GUEST`, `DASHBOARD`,
-`OWNER`, `ALL_MODES`, `OWNER_ONLY`, `SECTIONS`, the status levels `INFO`,
+(`"blackdiamondhub.plugins"`), the modes (roles) `GUEST`,
+`ADMIN`, `ROLES`/`ALL_MODES`, `ADMIN_ONLY`, `SECTIONS`, the status levels `INFO`,
 `ON`, `WARN`, `STATUS_LEVELS`, and the frozen dataclasses `PluginSpec`,
 `Tile`, `Status`, `StatusRow`, `Action`, `Shortcut`, `Stay`, `Card`, `Reading` and
 `Setting`. Hooks (`status`, `shortcuts`, `run_shortcut`, `run_action`,
 `websocket_routes`, `stay`, `card`, `tools`, `run_tool`) are dotted
 `module.attribute` paths that the hub resolves lazily.
+
+A mode is the viewer's role: `"guest"` (nobody signed in) or `"admin"` (a
+signed-in staff user). `modes` on a `Tile`, `Shortcut` or `Tool` lists the
+roles that may see or use it (`bdh_sdk.plugins.allows(modes, mode)`); a later
+hub may add roles (say a `family` role) without changing that shape, so treat
+`modes` as a set of roles rather than branching on every value. Whether a
+stay is in progress is not a mode: ask `stays.current()` (or `request.bdh_stay_key`)
+when something should only happen while guests are staying.
+
+Before 0.57 the admin role was called `"owner"`, and a guest without a stay
+in progress was a separate `"dashboard"` mode. `OWNER`/`OWNER_ONLY` and
+`DASHBOARD` remain as deprecated aliases of `ADMIN`/`ADMIN_ONLY` and `GUEST`
+(the aliases go in a later release). The SDK maps incoming `"owner"` and
+`"dashboard"` (identity header, hook `mode`, `Tile`/`Shortcut`/`Tool` modes)
+to `"admin"` and `"guest"`, and until every hub is on 0.57 it still sends hubs
+the legacy names (guest modes as both `"guest"` and `"dashboard"`), so a new
+app works on an older hub.
 
 A `status` hook can return live `rows` (`StatusRow`: title, detail,
 image URL, `dimmed`, and `Action` buttons) instead of just a line of text,
@@ -61,10 +78,12 @@ With `Status.readings` (`Reading`s, no rows) the tile shows the first one
 big and the rest as small stats; unit `"C"` follows the hub's °C/°F toggle.
 
 A `stay` hook returns the `Stay` in progress (guest name, arrival, checkout)
-or None. While an app reports a stay the homepage is in guest mode and
+or None. While an app reports a stay the homepage
 welcomes the guest by name. Never put door codes in it: the homepage is a
-kiosk. A stay with `owner=True` is an owner visit: the homepage acts as
-signed in until it ends. Give each stay a permanent `id` (e.g. a UUID, no
+kiosk. A stay with `admin=True` is an admin stay: the homepage acts as
+signed in as admin until it ends (which stays those are is the app's call;
+`owner=` is the deprecated pre-0.57 name and still accepted).
+Give each stay a permanent `id` (e.g. a UUID, no
 names in it) so it keeps its key when its guest or arrival is edited; other
 apps would otherwise see the edited stay as new guests.
 
@@ -380,7 +399,7 @@ logs at debug level. Import `bdh_sdk.alerts` inside your worker, not in `plugin.
 ## Phone notifications
 
 `bdh_sdk.notify.phone(title, message, *, key=None, priority="default", click=None)`
-pushes a notification to the owner's phone through [ntfy](https://ntfy.sh), for
+pushes a notification to the admin's phone through [ntfy](https://ntfy.sh), for
 things a person has to deal with (a job keeps failing, a device dropped off).
 The app needs the `notify.phone` permission, and the hub needs an ntfy topic
 (Settings → Phone notifications); without one nothing is sent.
@@ -693,14 +712,14 @@ staleness limit. `FakeBroker.heartbeats` (`{ip: datetime}`) and
 
 `bdh_sdk.stays.current()` (needs the `stays.read` permission, container apps
 only) returns who is staying at the lodge right now, the same stay the
-homepage uses for guest mode, or `None` between stays:
+homepage welcomes, or `None` between stays:
 
 ```python
 from bdh_sdk import stays
 
 cur = stays.current()  # CurrentStay | None
 if cur:
-    cur.stay      # bdh_sdk.Stay(guest, arrival, checkout, owner); aware datetimes
+    cur.stay      # bdh_sdk.Stay(guest, arrival, checkout, admin); aware datetimes
     cur.key       # opaque 12-char id, equal to request.bdh_stay_key
 ```
 
@@ -771,8 +790,8 @@ chars), `title` (≤ 60), `description` (what the model reads to pick the
 tool, ≤ 300), `params` (a flat JSON-schema object: properties of type
 `string`, `integer`, `number` or `boolean` with optional `description`,
 `enum`, `minimum`/`maximum`, `minLength`/`maxLength`; unknown arguments are
-refused), `modes` (**owner-only by default**: list `GUEST`/`DASHBOARD` to let
-guests' sessions use it), `confirm` (ask the user first) and `readonly` (a
+refused), `modes` (**admin-only by default**: list `GUEST` to let guests'
+sessions use it), `confirm` (ask the user first) and `readonly` (a
 pure lookup). The hub checks the session's mode and the arguments
 (`bdh_sdk.tools.validate_args`) before calling `run_tool`, so `args` is
 already clean. Return a short string or JSON-serialisable dict/list for the
@@ -803,9 +822,8 @@ answer = tools.call_tool(token, "hottub__set_temperature", {"celsius": 38})
 ```
 
 The hub, not the app, picks the session's mode: a `voice` session is guest
-mode while a stay is active and dashboard mode otherwise (owner only when
-bound to a screen an admin is signed in on, see below), and
-re-checked on every call. Tool names are `<app>__<tool>`, mapped to
+mode (admin only when bound to a screen an admin is signed in on, see
+below), re-checked on every call. Tool names are `<app>__<tool>`, mapped to
 `^[a-zA-Z0-9_-]{1,64}$` (`tools.tool_name`). A forged, expired or other
 app's token raises `rpc.BrokerError` with code `tools.BAD_SESSION`: open a
 new session. The hub records every session and call as hub-only
@@ -813,9 +831,10 @@ new session. The hub records every session and call as hub-only
 publish.
 
 In tests, `FakeBroker.add_tool(Tool(...), fn)` offers a tool to sessions
-(`fn(args)` runs it); `broker.stay` drives the session mode,
-`broker.assistant_dashboard_control = False` limits dashboard sessions to
-read-only tools, and `broker.tool_calls` records each call.
+(`fn(args)` runs it); `broker.stay` is the stay in progress,
+`broker.assistant_between_stays_control = False` limits guest sessions to
+read-only tools while no stay is in progress (the hub's "Can control things
+when no stay is active" setting), and `broker.tool_calls` records each call.
 
 ### Showing a page on the screen
 
@@ -848,10 +867,10 @@ def run_tool(tool_id, args, mode=None):
   unconditionally if the page matters; it's `false` when the session isn't
   bound to a screen, the conversation already ended, or the screen is busy.
 - The page loads with the screen's own sign-in, so your views' normal access
-  checks apply: a guest's screen can't open an owner-only page.
+  checks apply: a guest's screen can't open an admin-only page.
 - Only voice sessions bound to a screen the hub has verified get pages
   (screens with BDH Display 1.17+; older kiosks only when theirs is the one
-  screen on that address), one per tool call, a few per minute. Owner
+  screen on that address), one per tool call, a few per minute. Admin
   sessions from MCP clients never drive screens. The hub records each one
   as an `assistant/<sid>/show` or `assistant/<sid>/open` event, accepted or
   refused with the reason.
@@ -894,20 +913,20 @@ run `place_order` directly.
 `tools.open_session(screen=...)` binds a session to the screen id the hub
 gave that screen's page (the kiosk hands it to the voice app); with a valid
 one the session's mode follows that screen's sign-in: an admin signed in on
-the screen gets an owner-mode conversation, a signed-out screen guest or
-dashboard mode as above. An owner visit (hub signed in automatically while
-the owners stay) doesn't count as a sign-in. `tools.close_session(token)`
+the screen gets an admin-mode conversation, a signed-out screen guest mode.
+An admin stay (hub signed in automatically during a
+stay marked `admin`) doesn't count as a sign-in. `tools.close_session(token)`
 ends the session (call it when the conversation ends): it can't be used
 again and its screen is told the conversation is over.
 
 In tests, a `FakeBroker` session opened with `screen=` records pages in
 `broker.screen_pages` (`{"sid", "app", "screen", "tool", "action", "path"}`)
-and answers `shown`/`opened`; screens in `broker.staff_screens` get owner
+and answers `shown`/`opened`; screens in `broker.staff_screens` get admin
 mode; `broker.touch_needs_tap` (default `True`) is the tap setting.
 
 ### Household preferences
 
-The owners keep standing preferences on the hub (Settings → Preferences):
+The admins keep standing preferences on the hub (Settings → Preferences):
 "no olives", "nut allergy (Stefan)", "quiet after 10 pm". An app with the
 `prefs.read` permission (a trust grant: the admin approves it at install) gets
 them pushed into its `run_tool` hook; it never asks for them. Add a `prefs`
@@ -922,8 +941,8 @@ def run_tool(tool_id, args, mode=None, prefs=None):
 ```
 
 `prefs` is `None` unless the hub released them for this call: the site has
-Preferences switched on, the call comes from an owner conversation (an admin
-signed in on that screen; guests' and dashboard conversations never get
+Preferences switched on, the call comes from an admin conversation (an admin
+signed in on that screen; guests' conversations never get
 them), and the app is one the assistant may use. Then it's a list of
 `{"text", "kind"}` with kinds `diet` (diets and allergies, always all
 included), `likes` and `general`. `household.parse(prefs)` cleans it,

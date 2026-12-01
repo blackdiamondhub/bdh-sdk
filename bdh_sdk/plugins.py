@@ -56,8 +56,8 @@ COMPANIONS = frozenset({"go2rtc", "aec"})
 #   stays.read                   see who is staying (bdh_sdk.stays)
 #   tools                        run assistant sessions over the apps' tools (bdh_sdk.tools)
 #   assistant.control            turn the voice assistant on or off (bdh_sdk.assistant)
-#   notify.phone                 push notifications to the owner's phone (bdh_sdk.notify)
-#   prefs.read                   household preferences in owner conversations' run_tool calls (bdh_sdk.prefs)
+#   notify.phone                 push notifications to the admin's phone (bdh_sdk.notify)
+#   prefs.read                   household preferences in admin conversations' run_tool calls (bdh_sdk.prefs)
 _ENTITY_GLOB = r"[a-z0-9_*]+(\.[a-z0-9_*]+)?"
 _TOPIC_GLOB = r"[A-Za-z0-9_./*#+-]+"
 _PERMISSION_RE = re.compile(
@@ -84,13 +84,70 @@ def valid_mime(mime: str) -> bool:
 # Entry point group that separately installed apps register their spec under.
 ENTRY_POINT_GROUP = "blackdiamondhub.plugins"
 
-# Homepage modes. "guest" is used while a stay is active, "dashboard" when the
-# lodge is between stays, "owner" when someone is signed in.
+# Modes are the viewer's role: who is looking at a page, a tile or an
+# assistant session. Today a hub has two, "guest" (nobody signed in) and
+# "admin" (a signed-in staff user). A ``modes`` set (Tile, Shortcut, Tool)
+# lists the roles allowed to see or use something; a later hub may add roles
+# (say "family") without changing that shape. Whether a stay is in progress
+# isn't a role: read it from ``stays.current`` (or the ``stay`` hook).
 GUEST = "guest"
-DASHBOARD = "dashboard"
-OWNER = "owner"
-ALL_MODES = frozenset({GUEST, DASHBOARD, OWNER})
-OWNER_ONLY = frozenset({OWNER})
+ADMIN = "admin"
+ROLES = frozenset({GUEST, ADMIN})
+ALL_MODES = ROLES
+ADMIN_ONLY = frozenset({ADMIN})
+
+# Deprecated since 0.57, removed in a later release: the old names. ADMIN was
+# "owner"; "dashboard" (nobody signed in, no stay) is now plain GUEST.
+OWNER = ADMIN
+OWNER_ONLY = ADMIN_ONLY
+DASHBOARD = GUEST
+
+# What hubs and apps before 0.57 send on the wire: "owner" for ADMIN, and
+# "dashboard" for GUEST while no stay is in progress. Both sides accept them
+# (normalize_mode) and, until every hub and app is on 0.57+, keep sending them
+# where an older peer compares modes (wire_mode / wire_modes).
+LEGACY_ADMIN = "owner"
+LEGACY_GUEST = "dashboard"
+_LEGACY = {LEGACY_ADMIN: ADMIN, LEGACY_GUEST: GUEST}
+
+
+def normalize_mode(mode):
+    """``mode`` with a pre-0.57 name (``"owner"``, ``"dashboard"``) mapped to
+    its role; anything else as is."""
+    return _LEGACY.get(mode, mode)
+
+
+def normalize_modes(modes):
+    """A frozenset of ``modes`` with pre-0.57 names mapped (see :func:`normalize_mode`)."""
+    return frozenset(normalize_mode(m) for m in modes)
+
+
+def allows(modes, mode):
+    """Whether a ``modes`` set lets a viewer in role ``mode`` see or use the thing."""
+    return normalize_mode(mode) in normalize_modes(modes)
+
+
+def wire_mode(mode, *, stay=True):
+    """``mode`` as sent to a peer that may predate 0.57: ADMIN as ``"owner"``,
+    GUEST as ``"dashboard"`` when no stay is in progress (``stay`` false)."""
+    mode = normalize_mode(mode)
+    if mode == ADMIN:
+        return LEGACY_ADMIN
+    if mode == GUEST and not stay:
+        return LEGACY_GUEST
+    return mode
+
+
+def wire_modes(modes):
+    """Sorted ``modes`` as sent to a peer that may predate 0.57: ADMIN as
+    ``"owner"`` and GUEST as both ``"guest"`` and ``"dashboard"``, so an older
+    hub shows the thing to guests with or without a stay."""
+    out = set()
+    for m in normalize_modes(modes):
+        out.add(wire_mode(m))
+        if m == GUEST:
+            out.add(LEGACY_GUEST)
+    return sorted(out)
 
 # Homepage sections, in display order.
 SECTIONS = {
@@ -105,7 +162,7 @@ class Tile:
     """A homepage tile that links to one of the app's pages.
 
     ``modes`` only controls where the tile is shown. Views behind an
-    owner-only tile must still enforce sign-in themselves.
+    admin-only tile must still enforce sign-in themselves.
     """
 
     title: str
@@ -118,6 +175,9 @@ class Tile:
     # Shown instead of ``icon`` while the app's status level is ON, e.g. a
     # fireplace with animated flames. Same kind of static path as ``icon``.
     icon_on: str = ""
+
+    def __post_init__(self):
+        object.__setattr__(self, "modes", normalize_modes(self.modes))
 
 
 # Status levels. "on" highlights something that is running (lights on, lifts
@@ -185,15 +245,18 @@ class Status:
 class Shortcut:
     """A one-tap action shown in the homepage quick actions row.
 
-    Shortcuts are owner-only unless the app lists other modes explicitly,
-    because guest and dashboard modes don't require sign-in.
+    Shortcuts are admin-only unless the app lists other modes explicitly,
+    because guests don't sign in.
     """
 
     id: str
     title: str
     icon: str  # Font Awesome classes, e.g. "fa-solid fa-film"
     order: int = 100
-    modes: frozenset = OWNER_ONLY
+    modes: frozenset = ADMIN_ONLY
+
+    def __post_init__(self):
+        object.__setattr__(self, "modes", normalize_modes(self.modes))
 
 
 @dataclass(frozen=True)
@@ -207,12 +270,35 @@ class Stay:
     guest: str
     arrival: datetime | None = None
     checkout: datetime | None = None
-    # The owners themselves are staying: the homepage acts as signed in.
-    owner: bool = False
+    # An admin stay: the homepage acts as signed in as admin while it lasts.
+    # Which stays those are is up to the app that reports them.
+    admin: bool = False
     # A permanent id from the app that reports stays (e.g. a UUID), so the
     # stay keeps its key when its guest name or arrival is edited. Opaque: no
     # names in it. Without one the key comes from the guest and arrival.
     id: str = ""
+    # Deprecated since 0.57: the old name of ``admin``, still accepted as a
+    # keyword and kept equal to it. Removed in a later release.
+    owner: bool = False
+
+    def __post_init__(self):
+        admin = bool(self.admin or self.owner)
+        object.__setattr__(self, "admin", admin)
+        object.__setattr__(self, "owner", admin)
+
+
+# The key hubs and apps before 0.57 use for a stay's ``admin`` flag in JSON.
+LEGACY_STAY_KEY = "owner"
+
+
+def stay_is_admin(value):
+    """Whether a stay dict (hub or hook JSON) is an admin stay: its ``admin``
+    key, else the legacy key older peers send."""
+    if not isinstance(value, dict):
+        return False
+    if "admin" in value:
+        return bool(value["admin"])
+    return bool(value.get(LEGACY_STAY_KEY))
 
 
 @dataclass(frozen=True)
@@ -438,7 +524,7 @@ class PluginSpec:
       application after Django is set up and mounted under the shared
       websocket router.
     - ``stay``: ``() -> Stay | None``. Reports the stay in progress, if any;
-      the homepage is in guest mode while one is reported. Called like
+      the homepage welcomes the guest while one is reported. Called like
       ``status`` (worker thread, timeout, cached briefly).
     - ``card``: ``() -> Card | None``. The lodge card shown at the top of
       the homepage in every mode; the first app that provides one is used.
@@ -463,7 +549,7 @@ class PluginSpec:
 
     ``assistant=False`` keeps the app out of the hub's assistant entirely:
     the tool gateway then offers none of its tools, shortcuts or status
-    buttons to any session (voice, owner list, MCP), nor its status in
+    buttons to any session (voice, admin list, MCP), nor its status in
     ``hub__status``. It can't be combined with ``tools``/``run_tool``.
 
     ``settings`` lists the :class:`Setting` objects admins can change on the

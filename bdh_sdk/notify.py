@@ -1,6 +1,6 @@
-"""Phone notifications to the hub's owner, for things that need a person.
+"""Phone notifications to the hub's admin, for things that need a person.
 
-An app tells the owner something went wrong (a job keeps failing, a device
+An app tells the admin something went wrong (a job keeps failing, a device
 dropped off) and the hub pushes it to their phone through ntfy::
 
     from bdh_sdk import notify
@@ -100,7 +100,7 @@ def sent():
 
 
 def phone(title, message, *, key=None, priority="default", click=None, app=None):
-    """Push ``title``/``message`` to the owner's phone; True when the hub took it."""
+    """Push ``title``/``message`` to the admin's phone; True when the hub took it."""
     note = check(title, message, key, priority, click)
     app_id = "" if getattr(_backend, "app_from_token", False) else (app or os.environ.get(_APP_ENV, ""))
     try:

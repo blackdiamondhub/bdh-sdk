@@ -14,6 +14,7 @@ from django.views.decorators.http import require_GET, require_POST
 
 from .. import hooks
 from ..occupancy import BadRequest, OccupancyError
+from ..plugins import wire_modes
 from ..tools import ToolError
 log = logging.getLogger(__name__)
 
@@ -100,7 +101,7 @@ def describe(spec):
         "tiles": [
             {"title": t.title, "url": _url(t.url_name), "url_name": t.url_name, "icon": t.icon,
              "icon_on": t.icon_on, "section": t.section, "subtitle": t.subtitle, "order": t.order,
-             "modes": sorted(t.modes)}
+             "modes": wire_modes(t.modes)}
             for t in spec.tiles
         ],
         "hooks": [h for h in ("status", "shortcuts", "run_shortcut", "run_action", "stay", "card",
