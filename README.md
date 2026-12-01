@@ -349,7 +349,8 @@ every mode and on every page, waking the screensaver. It shows `title`, an optio
 `body` and an `<iframe>` of `embed_url`, which must be a path on the hub. The modal closes
 after `ttl` seconds (1-600, default 60), or when someone taps X or the
 backdrop. Pushing again with the same `key` while it's showing restarts the timer;
-a different alert replaces it. Nothing goes to phones.
+a different alert replaces it. Nothing goes to phones (see
+[Phone notifications](#phone-notifications)).
 
 A new alert plays a chime. `sound=None` (the default) uses the hub's default
 chime, `"none"` (`SILENT`) is quiet, a name from `CHIMES` picks a built-in
@@ -375,6 +376,37 @@ push(Alert(app="cameras", key="doorbell:front", title="Someone's at the door",
 event loop. Async code can `await apush(alert)`. The hub installs the delivery
 function with `set_sender`. Without one (unit tests, scripts), pushing only
 logs at debug level. Import `bdh_sdk.alerts` inside your worker, not in `plugin.py`.
+
+## Phone notifications
+
+`bdh_sdk.notify.phone(title, message, *, key=None, priority="default", click=None)`
+pushes a notification to the owner's phone through [ntfy](https://ntfy.sh), for
+things a person has to deal with (a job keeps failing, a device dropped off).
+The app needs the `notify.phone` permission, and the hub needs an ntfy topic
+(Settings → Phone notifications); without one nothing is sent.
+
+```python
+from bdh_sdk import notify
+
+try:
+    run_backup()
+except Exception as exc:
+    notify.phone("Backup failed", str(exc)[:2000], key="backup", priority="high", click="/status/")
+```
+
+- `title` up to 120 characters, `message` up to 2000. The hub prefixes the title
+  with its name and the app's (`"Sun Peaks: Backup: Backup failed"`).
+- `priority` is one of ntfy's `min`, `low`, `default`, `high`, `urgent`.
+- `click` is a path within the app (`/status/`) the notification opens; the hub
+  only adds it when it knows its own address.
+- `key` dedupes: the hub sends an app's `key` at most once every 6 hours. Without
+  a `key` there is no dedupe. Each app gets at most 20 notifications an hour.
+
+It returns `True` when the hub took the notification and `False` when it didn't
+(no permission, no topic, a repeat, over the limit, the hub unreachable), and
+never raises for those, so it is safe in an `except` block. Bad arguments raise
+`ValueError`. Without a backend (unit tests) notifications are recorded in
+memory: `notify.sent()`. `FakeBroker` keeps them in `broker.phone_notifications`.
 
 ## Events
 
@@ -894,7 +926,7 @@ serves the app named by `BDH_APP_ID` with uvicorn, a SQLite database in
 and the hub proxies to it inside an iframe.
 
 - `BDH_BROKER_URL` / `BDH_APP_TOKEN` switch settings, state, secrets, alerts,
-  events, speakers and `ha` to RPC calls to the hub broker (`bdh_sdk.rpc`). Without
+  events, speakers, phone notifications and `ha` to RPC calls to the hub broker (`bdh_sdk.rpc`). Without
   them everything runs in-process as before.
 - `bdh_sdk.identity.IdentityMiddleware` only accepts requests the hub signed
   with the app token and sets `request.user` (`username`, `is_staff`) and
