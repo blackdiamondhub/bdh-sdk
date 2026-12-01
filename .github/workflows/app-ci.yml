@@ -15,7 +15,7 @@ on:
   workflow_call:
     inputs:
       app_id:
-        description: Plugin id (and, by default, the app's Python package).
+        description: Plugin id (and, unless package is set, the app's Python package).
         required: true
         type: string
       hub_ref:
@@ -27,8 +27,13 @@ on:
         required: false
         type: string
         default: "3.12"
+      package:
+        description: The app's Python package when it isn't named after app_id (e.g. a library already owns that name).
+        required: false
+        type: string
+        default: ""
       test_module:
-        description: Module passed to `manage.py test`. Defaults to app_id.
+        description: Module passed to `manage.py test`. Defaults to the package.
         required: false
         type: string
         default: ""
@@ -85,7 +90,8 @@ jobs:
     runs-on: ubuntu-22.04
     env:
       APP_ID: ${{ inputs.app_id }}
-      TEST_MODULE: ${{ inputs.test_module || inputs.app_id }}
+      PACKAGE: ${{ inputs.package || inputs.app_id }}
+      TEST_MODULE: ${{ inputs.test_module || inputs.package || inputs.app_id }}
       DJANGO_SETTINGS_MODULE: BlackDiamondHub.settings_test
       DJANGO_SECRET_KEY: ci
       # A copy of the hub's default site with every app in-process (see the
@@ -149,7 +155,7 @@ jobs:
 
       - name: Plugin module imports cleanly
         working-directory: ${{ runner.temp }}
-        run: python -c "from bdh_sdk.testing import assert_plugin_importable; assert_plugin_importable('${APP_ID}.plugin')"
+        run: python -c "from bdh_sdk.testing import assert_plugin_importable; assert_plugin_importable('${PACKAGE}.plugin')"
 
       - name: Django checks
         working-directory: hub
@@ -170,7 +176,8 @@ jobs:
     runs-on: ubuntu-22.04
     env:
       APP_ID: ${{ inputs.app_id }}
-      TEST_MODULE: ${{ inputs.test_module || inputs.app_id }}
+      PACKAGE: ${{ inputs.package || inputs.app_id }}
+      TEST_MODULE: ${{ inputs.test_module || inputs.package || inputs.app_id }}
       DJANGO_SETTINGS_MODULE: BlackDiamondHub.settings_test
       DJANGO_SECRET_KEY: ci
       # A copy of the hub's default site with every app in-process (see the
