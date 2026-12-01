@@ -64,8 +64,12 @@ def _resolve(path):
 
 
 def _takes_mode(fn):
+    return _takes(fn, "mode")
+
+
+def _takes(fn, name):
     try:
-        return "mode" in inspect.signature(fn).parameters
+        return name in inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
 
@@ -312,7 +316,7 @@ def tool_result(result):
 
 def run(spec, hook, *, mode=None, shortcut_id=None, row_id="", action_id=None,
         capability=None, key=None, tool_id=None, args=None, state=None, request_id=None,
-        arrival=None):
+        arrival=None, prefs=None):
     """Run ``spec``'s ``hook`` and return its JSON-ready result.
 
     Raises :class:`HookNotFound` when the app doesn't have it; anything the
@@ -346,9 +350,13 @@ def run(spec, hook, *, mode=None, shortcut_id=None, row_id="", action_id=None,
             raise HookNotFound(hook)
         fn = _resolve(spec.run_tool)
         args = dict(args or {})
+        kwargs = {}
         if _takes_mode(fn):
-            return tool_result(fn(tool_id, args, mode=mode))
-        return tool_result(fn(tool_id, args))
+            kwargs["mode"] = mode
+        # Household preferences only reach a hook that asks for them (bdh_sdk.prefs).
+        if prefs is not None and _takes(fn, "prefs"):
+            kwargs["prefs"] = prefs
+        return tool_result(fn(tool_id, args, **kwargs))
     if hook == "run_shortcut":
         if not spec.run_shortcut:
             raise HookNotFound(hook)

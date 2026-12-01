@@ -34,6 +34,10 @@ def demo_run(tool_id, args, mode=None):
     return {"ok": tool_id, "args": args}
 
 
+def prefs_run(tool_id, args, mode=None, prefs=None):
+    return {"prefs": prefs, "mode": mode}
+
+
 def spec(**kw):
     return PluginSpec(id="demo", app="demo", **kw)
 
@@ -168,6 +172,25 @@ class SpecAndHookTests(unittest.TestCase):
             hooks.run(s, "run_tool", tool_id="object")
         with self.assertRaises(hooks.HookNotFound):
             hooks.run(spec(), "run_tool", tool_id="heat")
+
+    def test_prefs_reach_only_hooks_that_take_them(self):
+        household = [{"text": "no olives", "kind": "likes"}]
+        s = spec(tools=f"{HERE}.demo_tools", run_tool=f"{HERE}.prefs_run")
+        self.assertEqual(hooks.run(s, "run_tool", tool_id="look", args={}, mode="owner", prefs=household),
+                         {"prefs": household, "mode": "owner"})
+        self.assertEqual(hooks.run(s, "run_tool", tool_id="look", args={}, mode="guest"),
+                         {"prefs": None, "mode": "guest"})
+        # An app without a prefs argument keeps working and never sees them.
+        old = spec(tools=f"{HERE}.demo_tools", run_tool=f"{HERE}.demo_run")
+        self.assertEqual(hooks.run(old, "run_tool", tool_id="look", args={}, mode="owner", prefs=household),
+                         {"ok": "look", "args": {}})
+        self.assertIn(("look", {}, "owner"), seen)
+
+    def test_prefs_permission(self):
+        from bdh_sdk.plugins import valid_permission
+        self.assertTrue(valid_permission("prefs.read"))
+        self.assertFalse(valid_permission("prefs.write"))
+        self.assertEqual(grants.PREFS_READ, "prefs.read")
 
     def test_hub_topics_are_never_publishable(self):
         self.assertFalse(grants.can_publish(["events.publish:#"], "voice", "assistant/s1/call"))
