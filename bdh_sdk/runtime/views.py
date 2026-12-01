@@ -16,6 +16,7 @@ from .. import hooks
 from ..occupancy import BadRequest, OccupancyError
 from ..plugins import wire_modes
 from ..tools import ToolError
+
 log = logging.getLogger(__name__)
 
 _HOOK_ARGS = ("mode", "shortcut_id", "row_id", "action_id", "capability", "key", "tool_id", "args",
@@ -151,6 +152,75 @@ def events(request):
     except ValueError:
         return JsonResponse({"error": "bad topic"}, status=400)
     return JsonResponse({"ok": True})
+
+
+def _connector():
+    """The connector module of this app, or None when the app isn't a connector."""
+    from importlib import import_module
+
+    from ..plugins import KIND_CONNECTOR
+    from . import app_spec
+
+    spec = app_spec()
+    if spec.kind != KIND_CONNECTOR or not spec.connector:
+        return None, spec
+    return import_module(spec.connector), spec
+
+
+@require_GET
+def appliances_mapping(request):
+    """The connector's ``mapping()`` as a ``MappingSpec`` dict, for the hub's mapping page."""
+    from .. import appliances as ap
+
+    if not _internal(request):
+        return JsonResponse({"error": "forbidden"}, status=403)
+    try:
+        module, _spec = _connector()
+        if module is None:
+            return JsonResponse({"error": "not a connector"}, status=404)
+        mapping = module.mapping()
+        if not isinstance(mapping, ap.MappingSpec):
+            raise TypeError(f"mapping() returned {type(mapping).__name__}, not a MappingSpec")
+    except Exception:
+        log.exception("appliances mapping failed")
+        return JsonResponse({"error": "mapping failed"}, status=500)
+    return JsonResponse(mapping.to_dict())
+
+
+@csrf_exempt
+@require_POST
+def appliances_decode(request):
+    """``{"appliance": ApplianceRef, "snapshot": Snapshot}`` -> the connector's ``Decoded`` dict."""
+    from .. import appliances as ap
+
+    if not _internal(request):
+        return JsonResponse({"error": "forbidden"}, status=403)
+    try:
+        module, spec = _connector()
+    except Exception:
+        log.exception("appliances connector failed to load")
+        return JsonResponse({"error": "decode failed"}, status=500)
+    if module is None:
+        return JsonResponse({"error": "not a connector"}, status=404)
+    body = _json_body(request)
+    try:
+        if body is None:
+            raise ValueError("body must be a JSON object")
+        appliance = ap.ApplianceRef.from_dict(body.get("appliance"))
+        snapshot = ap.Snapshot.from_dict(body.get("snapshot"))
+        if appliance.type not in spec.appliance_types:
+            raise ValueError(f"this connector doesn't serve {appliance.type!r}")
+    except (TypeError, ValueError) as exc:
+        return JsonResponse({"error": "bad request", "message": str(exc)[:300]}, status=400)
+    try:
+        decoded = module.decode(appliance, snapshot)
+        if not isinstance(decoded, ap.Decoded):
+            raise TypeError(f"decode() returned {type(decoded).__name__}, not a Decoded")
+        decoded.check(appliance.type)
+    except Exception:
+        log.exception("appliances decode of %s failed", appliance.key)
+        return JsonResponse({"error": "decode failed"}, status=500)
+    return JsonResponse(decoded.to_dict())
 
 
 @require_GET

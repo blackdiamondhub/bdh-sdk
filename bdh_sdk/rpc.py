@@ -2,7 +2,7 @@
 
 The hub starts each app container with ``BDH_BROKER_URL``, ``BDH_APP_ID`` and
 ``BDH_APP_TOKEN``. :func:`install` then points the SDK's settings, state, secrets,
-alerts, phone notifications, events, Home Assistant and speaker modules at the broker, so app code
+alerts, phone notifications, appliances, events, Home Assistant and speaker modules at the broker, so app code
 calls the same functions it always has.
 
 Every call is ``POST {BDH_BROKER_URL}/rpc/<op>`` with a JSON body and the
@@ -277,7 +277,7 @@ class _Desired:
                 log.error("broker refused %s: %s", op, exc)
                 return True
             log.warning("broker %s failed (will retry): %s", op, exc)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             log.warning("broker %s failed (will retry): %s", op, exc)
         return False
 
@@ -407,6 +407,30 @@ class NotifyBackend:
     def phone(self, app_id, note):
         res = self.client.call("notify.phone", note) or {}
         return bool(res.get("delivered"))
+
+
+class AppliancesBackend:
+    """``appliances.set_backend`` backend: ``appliances.report`` / ``event`` /
+    ``signal`` via the broker, which takes the app from the token, checks the
+    ``appliances.report`` grant and that the appliance belongs to this install."""
+
+    app_from_token = True
+
+    def __init__(self, client):
+        self.client = client
+
+    def _call(self, op, payload):
+        res = self.client.call(f"appliances.{op}", payload) or {}
+        return bool(res.get("accepted"))
+
+    def report(self, app_id, payload):
+        return self._call("report", payload)
+
+    def event(self, app_id, payload):
+        return self._call("event", payload)
+
+    def signal(self, app_id, payload):
+        return self._call("signal", payload)
 
 
 class HABackend:
@@ -580,7 +604,17 @@ def client():
 def install(rpc_client=None):
     """Point the SDK at the broker. Uses the environment unless a client is given."""
     global _client, _background, _desired, _unsubscribe
-    from . import alerts, events, ha, notify, secrets, settings, speakers, storage
+    from . import (
+        alerts,
+        appliances,
+        events,
+        ha,
+        notify,
+        secrets,
+        settings,
+        speakers,
+        storage,
+    )
 
     if rpc_client is None:
         rpc_client = Client(os.environ[BROKER_ENV], os.environ.get(TOKEN_ENV, ""))
@@ -595,6 +629,7 @@ def install(rpc_client=None):
     storage.set_state_backend(StateBackend(rpc_client))
     secrets.set_backend(SecretsBackend(rpc_client))
     notify.set_backend(NotifyBackend(rpc_client))
+    appliances.set_backend(AppliancesBackend(rpc_client))
     alerts.set_sender(lambda alert: bg.send("alerts.push", alert.as_dict()),
                       lambda app, key: bg.send("alerts.dismiss", {"app": app, "key": key}))
     ha.set_backend(HABackend(rpc_client))
@@ -609,7 +644,17 @@ def install(rpc_client=None):
 def uninstall():
     """Undo :func:`install`; the SDK goes back to its in-process defaults."""
     global _client, _background, _desired, _unsubscribe
-    from . import alerts, events, ha, notify, secrets, settings, speakers, storage
+    from . import (
+        alerts,
+        appliances,
+        events,
+        ha,
+        notify,
+        secrets,
+        settings,
+        speakers,
+        storage,
+    )
 
     with _lock:
         was = _client is not None
@@ -627,6 +672,7 @@ def uninstall():
     storage.set_state_backend(None)
     secrets.set_backend(None)
     notify.set_backend(None)
+    appliances.set_backend(None)
     alerts.set_sender(None)
     ha.set_backend(None)
     speakers.set_backend(None)

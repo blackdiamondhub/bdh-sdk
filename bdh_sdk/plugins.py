@@ -46,6 +46,11 @@ MAX_MEMORY_MB = 256
 # Helper containers the platform knows how to run next to an app.
 COMPANIONS = frozenset({"go2rtc", "aec"})
 
+# What an app is. A connector reads vendor appliances for the hub (bdh_sdk.appliances).
+KIND_APP = "app"
+KIND_CONNECTOR = "connector"
+KINDS = frozenset({KIND_APP, KIND_CONNECTOR})
+
 # Permissions an app can request; the admin approves a subset.
 #   ha.read:<entity glob>        read states/history, e.g. ha.read:sensor.*
 #   ha.call:<domain>.<service>   call a service, e.g. ha.call:light.turn_on
@@ -58,13 +63,15 @@ COMPANIONS = frozenset({"go2rtc", "aec"})
 #   assistant.control            turn the voice assistant on or off (bdh_sdk.assistant)
 #   notify.phone                 push notifications to the admin's phone (bdh_sdk.notify)
 #   prefs.read                   household preferences in admin conversations' run_tool calls (bdh_sdk.prefs)
+#   appliances.report            a connector pushes its appliances' values, events and signals (bdh_sdk.appliances)
 _ENTITY_GLOB = r"[a-z0-9_*]+(\.[a-z0-9_*]+)?"
 _TOPIC_GLOB = r"[A-Za-z0-9_./*#+-]+"
 _PERMISSION_RE = re.compile(
     rf"(ha\.read:{_ENTITY_GLOB}"
     r"|ha\.call:[a-z0-9_]+\.([a-z0-9_]+|\*)"
     rf"|events\.(publish|subscribe):{_TOPIC_GLOB}"
-    r"|alerts|speakers|media|displays\.read|stays\.read|tools|assistant\.control|notify\.phone|prefs\.read)"
+    r"|alerts|speakers|media|displays\.read|stays\.read|tools|assistant\.control|notify\.phone|prefs\.read"
+    r"|appliances\.report)"
 )
 
 
@@ -73,6 +80,7 @@ def valid_permission(perm: str) -> bool:
 
 # Shares an app publishes for other apps (see bdh_sdk.shares).
 _SHARE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
+_DOTTED_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*")
 _MIME_RE = re.compile(r"[a-z]+/[a-z0-9.+-]+")
 SHARE_KEYS = frozenset({"name", "type", "title"})
 MAX_SHARE_TITLE = 80
@@ -583,6 +591,13 @@ class PluginSpec:
     ``title`` (1-80 chars). ``reads`` lists the MIME types the app can
     consume; the hub only uses it to suggest consumers when the admin grants
     a share. Neither is a permission.
+
+    ``kind`` is :data:`KIND_APP` or :data:`KIND_CONNECTOR`. A connector reads
+    vendor appliances for the hub (:mod:`bdh_sdk.appliances`): it lists the
+    ``appliance_types`` it serves (known ids such as ``"water_heater/1"``)
+    and names its ``connector`` module, which provides ``mapping() ->
+    MappingSpec`` and ``decode(appliance, snapshot) -> Decoded``. Both are
+    required for a connector and refused for an app.
     """
 
     id: str
@@ -617,8 +632,12 @@ class PluginSpec:
     wake_every: int = 0
     shares: tuple[dict, ...] = field(default_factory=tuple, hash=False)
     reads: tuple[str, ...] = field(default_factory=tuple)
+    kind: str = KIND_APP
+    appliance_types: tuple[str, ...] = field(default_factory=tuple)
+    connector: str | None = None
 
     def __post_init__(self):
+        self._check_connector()
         if bool(self.tools) != bool(self.run_tool):
             raise ValueError(f"plugin {self.id!r} needs both tools and run_tool, or neither")
         if not isinstance(self.assistant, bool):
@@ -685,6 +704,29 @@ class PluginSpec:
         if not isinstance(self.occupancy_label, str) or not 1 <= len(self.occupancy_label) <= MAX_LABEL:
             raise ValueError(f"plugin {self.id!r} occupancy_label must be 1-{MAX_LABEL} chars")
 
+    def _check_connector(self):
+        from .appliances import TYPES
+
+        if self.kind not in KINDS:
+            raise ValueError(f"plugin {self.id!r} kind must be one of {sorted(KINDS)}")
+        if isinstance(self.appliance_types, (str, bytes, dict)):
+            raise ValueError(f"plugin {self.id!r} appliance_types must be a list")
+        types = tuple(self.appliance_types)
+        object.__setattr__(self, "appliance_types", types)
+        if self.kind != KIND_CONNECTOR:
+            if types or self.connector:
+                raise ValueError(f"plugin {self.id!r} sets appliance_types or connector but isn't a connector")
+            return
+        if not types or not self.connector:
+            raise ValueError(f"connector {self.id!r} needs appliance_types and a connector module")
+        if not isinstance(self.connector, str) or not _DOTTED_RE.fullmatch(self.connector):
+            raise ValueError(f"connector {self.id!r} connector must be a dotted module path")
+        for type_id in types:
+            if type_id not in TYPES:
+                raise ValueError(f"connector {self.id!r} has unknown appliance type {type_id!r}")
+        if len(set(types)) != len(types):
+            raise ValueError(f"connector {self.id!r} has duplicate appliance_types")
+
     def _check_shares(self):
         if isinstance(self.shares, (str, bytes, dict)) or isinstance(self.reads, (str, bytes)):
             raise ValueError(f"plugin {self.id!r} shares and reads must be lists")
@@ -729,6 +771,8 @@ class PluginSpec:
             "reads": sorted(set(self.reads)),
             "assistant": self.assistant,
             "occupancy_label": self.occupancy_label if self.occupancy else "",
+            "kind": self.kind,
+            "appliance_types": list(self.appliance_types),
         }
 
     @property

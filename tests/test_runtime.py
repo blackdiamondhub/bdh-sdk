@@ -146,8 +146,91 @@ out["push_anon"] = internal_get("/_bdh/push/authorize").json()
 out["push_unsigned"] = c.get("/_bdh/push/authorize").status_code
 # Signed like a page request (no body hash): a visitor can't ask for themselves.
 out["push_proxied"] = get("/_bdh/push/authorize", admin).status_code
+out["decode_not_connector"] = post("/_bdh/appliances/decode", {"appliance": {}, "snapshot": {}}).status_code
+out["mapping_not_connector"] = internal_get("/_bdh/appliances/mapping").status_code
 print("RESULT" + json.dumps(out))
 '''
+
+CONNECTOR_INIT = '''
+from bdh_sdk import appliances as ap
+
+
+def mapping():
+    return ap.MappingSpec("esphome", "econet", {"upper": ap.Role("sensor", "upper_tank_temperature")},
+                          freshness={"upper": 300})
+
+
+def decode(appliance, snapshot):
+    upper = snapshot.states["upper"]
+    if upper.state == "crash":
+        raise RuntimeError("secret detail")
+    if upper.state == "bad":
+        return ap.Decoded({"upper_tank_temp": "hot"})
+    return ap.Decoded({"upper_tank_temp": float(upper.state)},
+                      signals=[ap.Signal("S131", ap.MAINTENANCE, ap.MAINTENANCE, True, "Filter due.")],
+                      observed_at=upper.observed_at)
+'''
+CONNECTOR_SCRIPT = '''
+import json, os
+from bdh_sdk import identity, plugins, runtime
+
+spec = plugins.PluginSpec(id="rheem", app="rheemapp", kind="connector",
+                          appliance_types=("water_heater/1",), connector="rheemapp",
+                          permissions=("appliances.report",), lifecycle="always")
+runtime.app_spec = lambda: spec
+runtime.setup()
+
+from django.test import Client
+
+TOKEN = os.environ["BDH_APP_TOKEN"]
+c = Client()
+out = {}
+REF = {"key": "hpwh", "type": "water_heater/1", "name": "Water heater"}
+
+
+def snap(state):
+    return {"source": "esphome", "changed": ["upper"],
+            "states": {"upper": {"state": state, "attributes": {}, "observed_at": 1764633600.0}}}
+
+
+def decode(body, sign_body=True, raw=None):
+    raw = raw if raw is not None else json.dumps(body).encode()
+    h = identity.signed_headers(TOKEN, "POST", "/_bdh/appliances/decode", body=raw if sign_body else None)
+    r = c.post("/_bdh/appliances/decode", raw, content_type="application/json", headers=h)
+    return [r.status_code, r.json() if r.status_code != 403 else None]
+
+
+out["ok"] = decode({"appliance": REF, "snapshot": snap("48.5")})
+out["bad_ref"] = decode({"appliance": {**REF, "type": "fridge/1"}, "snapshot": snap("1")})
+out["bad_snapshot"] = decode({"appliance": REF, "snapshot": {"source": "mqtt", "states": {}}})
+out["bad_json"] = decode(None, raw=b"[1")
+out["crash"] = decode({"appliance": REF, "snapshot": snap("crash")})
+out["bad_values"] = decode({"appliance": REF, "snapshot": snap("bad")})
+out["unsigned_body"] = decode({"appliance": REF, "snapshot": snap("1")}, sign_body=False)[0]
+out["unsigned"] = c.post("/_bdh/appliances/decode", b"{}", content_type="application/json").status_code
+h = identity.signed_headers(TOKEN, "GET", "/_bdh/appliances/mapping", body=b"")
+out["mapping"] = c.get("/_bdh/appliances/mapping", headers=h).json()
+out["mapping_unsigned"] = c.get("/_bdh/appliances/mapping").status_code
+h = identity.signed_headers("wrong", "GET", "/_bdh/appliances/mapping", body=b"")
+out["mapping_wrong_token"] = c.get("/_bdh/appliances/mapping", headers=h).status_code
+h = identity.signed_headers(TOKEN, "GET", "/_bdh/manifest", body=b"")
+m = c.get("/_bdh/manifest", headers=h).json()
+out["manifest"] = [m["kind"], m["appliance_types"]]
+print("RESULT" + json.dumps(out))
+'''
+
+
+def _run(tmp, package, files, script):
+    pkg = Path(tmp, package)
+    pkg.mkdir()
+    for name, text in files.items():
+        (pkg / name).write_text(text, encoding="utf-8")
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("BDH_") and k != "DJANGO_SETTINGS_MODULE"}
+    env.update(BDH_APP_ID=package, BDH_APP_TOKEN="tok", BDH_DATA_DIR=tmp,
+               PYTHONPATH=os.pathsep.join([tmp, str(ROOT)]))
+    return subprocess.run([sys.executable, "-c", textwrap.dedent(script)], env=env,
+                          capture_output=True, text=True, timeout=60)
 
 
 @unittest.skipIf(find_spec("django") is None or find_spec("whitenoise") is None,
@@ -209,6 +292,33 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(out["push_anon"], {"patterns": []})
         self.assertEqual(out["push_unsigned"], 403)
         self.assertEqual(out["push_proxied"], 403)
+        self.assertEqual(out["decode_not_connector"], 404)
+        self.assertEqual(out["mapping_not_connector"], 404)
+
+    def test_serves_connector(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = _run(tmp, "rheemapp", {"__init__.py": CONNECTOR_INIT}, CONNECTOR_SCRIPT)
+        line = next((l for l in proc.stdout.splitlines() if l.startswith("RESULT")), None)
+        self.assertIsNotNone(line, proc.stderr)
+        out = json.loads(line[len("RESULT"):])
+        status, decoded = out["ok"]
+        self.assertEqual(status, 200)
+        self.assertEqual(decoded["values"], {"upper_tank_temp": 48.5})
+        self.assertEqual(decoded["observed_at"], 1764633600.0)
+        self.assertEqual([s["code"] for s in decoded["signals"]], ["S131"])
+        self.assertEqual(out["bad_ref"][0], 400)
+        self.assertEqual(out["bad_snapshot"][0], 400)
+        self.assertEqual(out["bad_json"][0], 400)
+        self.assertEqual(out["crash"], [500, {"error": "decode failed"}])
+        self.assertIn("secret detail", proc.stderr)  # the traceback is logged
+        self.assertEqual(out["bad_values"], [500, {"error": "decode failed"}])
+        self.assertEqual(out["unsigned_body"], 403)
+        self.assertEqual(out["unsigned"], 403)
+        self.assertEqual(out["mapping"]["roles"]["upper"]["match"], "upper_tank_temperature")
+        self.assertEqual(out["mapping"]["freshness"], {"upper": 300})
+        self.assertEqual(out["mapping_unsigned"], 403)
+        self.assertEqual(out["mapping_wrong_token"], 403)
+        self.assertEqual(out["manifest"], ["connector", ["water_heater/1"]])
 
 
 if __name__ == "__main__":
@@ -222,6 +332,7 @@ class RuntimeTemplateLayoutTests(unittest.TestCase):
 
     def test_no_hub_navbar_offsets(self):
         import re
+
         import bdh_sdk.runtime as rt
         root = Path(rt.__file__).resolve().parent / "templates"
         self.assertTrue(root.is_dir())

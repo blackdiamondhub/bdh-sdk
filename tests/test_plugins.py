@@ -183,7 +183,7 @@ class ManifestTests(unittest.TestCase):
                  "ha.call:light.turn_on", "ha.call:scene.*",
                  "events.publish:cameras/motion", "events.subscribe:cameras/#",
                  "alerts", "speakers", "media", "displays.read", "stays.read", "assistant.control",
-                 "notify.phone", "prefs.read")
+                 "notify.phone", "prefs.read", "appliances.report")
         spec = PluginSpec(id="a", app="a", permissions=perms)
         self.assertEqual(spec.manifest()["permissions"], sorted(perms))
 
@@ -215,6 +215,34 @@ class ManifestTests(unittest.TestCase):
     def test_aec_companion(self):
         spec = PluginSpec(id="a", app="a", network="lan", companions=("go2rtc", "aec"))
         self.assertEqual(spec.manifest()["companions"], ["go2rtc", "aec"])
+
+    def test_connector(self):
+        m = PluginSpec(id="a", app="a").manifest()
+        self.assertEqual((m["kind"], m["appliance_types"]), ("app", []))
+        spec = PluginSpec(id="rheem", app="rheem", kind="connector", appliance_types=["water_heater/1"],
+                          connector="rheem.connector")
+        self.assertEqual(spec.appliance_types, ("water_heater/1",))
+        m = spec.manifest()
+        self.assertEqual((m["kind"], m["appliance_types"]), ("connector", ["water_heater/1"]))
+        hash(spec)
+
+    def test_rejects_bad_connector(self):
+        ok = {"kind": "connector", "appliance_types": ("water_heater/1",), "connector": "rheem.connector"}
+        bad = [
+            {"kind": "driver"},
+            {**ok, "appliance_types": ()},
+            {**ok, "connector": None},
+            {**ok, "connector": "rheem connector"},
+            {**ok, "appliance_types": ("fridge/1",)},
+            {**ok, "appliance_types": "water_heater/1"},
+            {**ok, "appliance_types": ("water_heater/1", "water_heater/1")},
+            {"appliance_types": ("water_heater/1",)},
+            {"connector": "rheem.connector"},
+        ]
+        for kwargs in bad:
+            with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
+                with self.assertRaises(ValueError):
+                    PluginSpec(id="a", app="a", **kwargs)
 
     def test_shares_and_reads(self):
         self.assertEqual(PluginSpec(id="a", app="a").manifest()["shares"], [])
