@@ -219,6 +219,7 @@ PERMISSION_RULES = {
     "stays.current": _require("stays.read"),
     "assistant.status": _anyone,
     "assistant.set": _require("assistant.control"),
+    "notify.phone": _require("notify.phone"),
     "tools.open": _require("tools"),
     "tools.list": _require("tools"),
     "tools.call": _require("tools"),
@@ -274,7 +275,8 @@ class FakeBroker:
     :attr:`staff_screens` are owner mode; and while :attr:`touch_needs_tap`
     is true (the hub's default) ``touch`` tools answer ``needs_touch``. It answers ``assistant.status``
     / ``assistant.set`` from :attr:`assistant` (the voice assistant switch;
-    ``set`` records ``app:<app_id>`` as the source). Anything else answers ``None`` unless a
+    ``set`` records ``app:<app_id>`` as the source), and records ``notify.phone`` in
+    :attr:`phone_notifications` (answering ``delivered``). Anything else answers ``None`` unless a
     handler is registered with :meth:`on` (``fn(payload) -> result``; raise
     :class:`FakeBroker.Error` to fail the call). With ``permissions`` (a
     list of manifest permission strings) every op is checked first under the
@@ -325,6 +327,7 @@ class FakeBroker:
         # {"sid", "app", "screen", "tool", "action": "show"|"open", "path"} per page put on a screen.
         self.screen_pages = []
         self.tool_calls = []  # {"sid", "mode", "name", "args", "ok", ...} like the hub's audit events
+        self.phone_notifications = []  # notify.phone payloads with the caller's "app"
         self.handlers = {}
         self._install = install
         self._server = None
@@ -574,6 +577,8 @@ class FakeBroker:
             return self._stay()
         elif op in ("assistant.status", "assistant.set"):
             return self._assistant(op, p)
+        elif op == "notify.phone":
+            return self._notify(p)
         elif op == "ha.registry":
             return self._registry(p.get("platform"), self._instance(p))
         elif op == "ha.get_all_states":
@@ -589,6 +594,18 @@ class FakeBroker:
     def _readable(self, entity_id):
         from . import grants
         return self.permissions is None or grants.can_read(self.permissions, entity_id)
+
+    def _notify(self, p):
+        """``notify.phone``: checked like the hub does, then kept in :attr:`phone_notifications`."""
+        from . import notify
+
+        try:
+            note = notify.check(p.get("title"), p.get("message"), p.get("key"),
+                                p.get("priority", "default"), p.get("click"))
+        except ValueError as exc:
+            raise FakeBroker.Error("invalid", str(exc)) from None
+        self.phone_notifications.append({"app": self.app_id, **note})
+        return {"delivered": True}
 
     def _states(self, p):
         """The instance's :attr:`ha_states`, or None when the test set none."""

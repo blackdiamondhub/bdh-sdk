@@ -2,7 +2,7 @@
 
 The hub starts each app container with ``BDH_BROKER_URL``, ``BDH_APP_ID`` and
 ``BDH_APP_TOKEN``. :func:`install` then points the SDK's settings, state, secrets,
-alerts, events, Home Assistant and speaker modules at the broker, so app code
+alerts, phone notifications, events, Home Assistant and speaker modules at the broker, so app code
 calls the same functions it always has.
 
 Every call is ``POST {BDH_BROKER_URL}/rpc/<op>`` with a JSON body and the
@@ -395,6 +395,20 @@ class SecretsBackend:
             self._cache.clear()
 
 
+class NotifyBackend:
+    """``notify.set_backend`` backend: ``notify.phone`` via the broker, which
+    takes the app from the token and checks the ``notify.phone`` grant."""
+
+    app_from_token = True
+
+    def __init__(self, client):
+        self.client = client
+
+    def phone(self, app_id, note):
+        res = self.client.call("notify.phone", note) or {}
+        return bool(res.get("delivered"))
+
+
 class HABackend:
     """``ha.set_backend`` backend: Home Assistant calls go via the broker,
     which holds the token and checks the app's ``ha.*`` grants."""
@@ -566,7 +580,7 @@ def client():
 def install(rpc_client=None):
     """Point the SDK at the broker. Uses the environment unless a client is given."""
     global _client, _background, _desired, _unsubscribe
-    from . import alerts, events, ha, secrets, settings, speakers, storage
+    from . import alerts, events, ha, notify, secrets, settings, speakers, storage
 
     if rpc_client is None:
         rpc_client = Client(os.environ[BROKER_ENV], os.environ.get(TOKEN_ENV, ""))
@@ -580,6 +594,7 @@ def install(rpc_client=None):
     settings.set_store(SettingsLookup(rpc_client))
     storage.set_state_backend(StateBackend(rpc_client))
     secrets.set_backend(SecretsBackend(rpc_client))
+    notify.set_backend(NotifyBackend(rpc_client))
     alerts.set_sender(lambda alert: bg.send("alerts.push", alert.as_dict()),
                       lambda app, key: bg.send("alerts.dismiss", {"app": app, "key": key}))
     ha.set_backend(HABackend(rpc_client))
@@ -594,7 +609,7 @@ def install(rpc_client=None):
 def uninstall():
     """Undo :func:`install`; the SDK goes back to its in-process defaults."""
     global _client, _background, _desired, _unsubscribe
-    from . import alerts, events, ha, secrets, settings, speakers, storage
+    from . import alerts, events, ha, notify, secrets, settings, speakers, storage
 
     with _lock:
         was = _client is not None
@@ -611,6 +626,7 @@ def uninstall():
     settings.set_store(None)
     storage.set_state_backend(None)
     secrets.set_backend(None)
+    notify.set_backend(None)
     alerts.set_sender(None)
     ha.set_backend(None)
     speakers.set_backend(None)
