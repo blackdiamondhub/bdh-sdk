@@ -1022,7 +1022,7 @@ It checks out the app (into `app/`) and `blackdiamondhub/BlackDiamondHub`
 (into `hub/`), installs the hub requirements and `bdh-sdk`, builds and
 installs the app wheel, then:
 
-- runs `assert_plugin_importable("<app_id>.plugin")` against the installed wheel;
+- runs `assert_plugin_importable("<package>.plugin")` against the installed wheel;
 - runs `manage.py check` and `manage.py collectstatic --noinput` with
   `DJANGO_SETTINGS_MODULE=BlackDiamondHub.settings_test`;
 - runs `manage.py hub_smoke --app <app_id>` (plugin loaded via entry point,
@@ -1037,7 +1037,9 @@ installs the app wheel, then:
   runs it (`builder/app_artifacts.sh`; see [builder/README.md](builder/README.md)).
 
 Inputs: `app_id` (required), `hub_ref` (default `main`), `python-version`
-(default `3.12`), `test_module` (default `app_id`), `sdk_ref` (default
+(default `3.12`), `package` (the app's Python package, default `app_id`;
+set it when a library already owns that name), `test_module` (default the
+package), `sdk_ref` (default
 `v0`), `selenium` (default true), `go2rtc` (default false), `image`
 (default true), `hub_api` (default 2), `smoke_env` (extra `KEY=VALUE` lines
 for the image smoke test), `smoke_settle` (default 5 seconds). Optional
