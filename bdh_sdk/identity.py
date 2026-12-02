@@ -37,7 +37,6 @@ import threading
 import time
 from collections import OrderedDict
 
-from .plugins import normalize_mode
 
 log = logging.getLogger(__name__)
 
@@ -251,7 +250,7 @@ class IdentityMiddleware:
             return HttpResponseForbidden("not signed by the hub")
         request.user = user_for(identity)
         request.bdh_internal = internal
-        request.bdh_mode = normalize_mode(str(identity.get("mode") or "guest"))
+        request.bdh_mode = str(identity.get("mode") or "guest")
         request.bdh_stay_key = str(identity.get("stay") or "")
         request.bdh_hub_origin = str(identity.get("o") or "")
         return self.get_response(request)

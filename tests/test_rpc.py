@@ -344,9 +344,9 @@ class InstalledTests(unittest.TestCase):
         cur = stays.current()
         self.assertTrue(cur.stay.admin)
         self.assertIsNone(cur.stay.arrival)
-        # A hub before 0.57 sends only the legacy key.
+        # The pre-0.57 key no longer makes an admin stay.
         with mock.patch.object(rpc.client(), "call", return_value={"stay": {"guest": "Family", "owner": True}}):
-            self.assertTrue(stays.current().stay.admin)
+            self.assertFalse(stays.current().stay.admin)
 
         def boom(payload):
             raise FakeBroker.Error("internal", status=500)

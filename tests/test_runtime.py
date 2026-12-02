@@ -97,7 +97,7 @@ def post(path, body, sign_body=True):
 
 out["health"] = c.get("/_bdh/health").json()
 out["unsigned"] = c.get("/demo/").status_code
-out["visitor"] = get("/demo/", {"u": "sam", "staff": True, "mode": "owner"}, Cookie="x=1").json()
+out["visitor"] = get("/demo/", {"u": "sam", "staff": True, "mode": "admin"}, Cookie="x=1").json()
 anon = get("/demo/")
 out["anon"] = anon.json()
 out["referrer_policy"] = anon.headers.get("Referrer-Policy")
@@ -253,7 +253,6 @@ class RuntimeTests(unittest.TestCase):
         out = json.loads(line[len("RESULT"):])
         self.assertEqual(out["health"], {"ok": True, "app": "demo"})
         self.assertEqual(out["unsigned"], 403)
-        # Sent by a hub before 0.57 as "owner".
         self.assertEqual(out["visitor"], {"user": "sam", "staff": True, "mode": "admin", "cookie": "1"})
         self.assertEqual(out["anon"], {"user": "", "staff": False, "mode": "guest", "cookie": ""})
         # Map tile servers (OSM) block requests with no Referer, so cross-origin

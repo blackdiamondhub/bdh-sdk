@@ -20,7 +20,6 @@ from .plugins import (
     valid_permission,
     Action,
     Card,
-    DASHBOARD,
     ENTRY_POINT_GROUP,
     GUEST,
     INFO,
@@ -31,8 +30,6 @@ from .plugins import (
     ADMIN,
     ADMIN_ONLY,
     ROLES,
-    OWNER,
-    OWNER_ONLY,
     SECTIONS,
     STATUS_LEVELS,
     WARN,
@@ -52,7 +49,7 @@ from .provides import (
     Stat,
 )
 
-__version__ = "0.58.0"
+__version__ = "0.59.0"
 
 __all__ = [
     "__version__",
@@ -63,10 +60,6 @@ __all__ = [
     "ROLES",
     "ALL_MODES",
     "ADMIN_ONLY",
-    # Deprecated since 0.57 (use ADMIN / ADMIN_ONLY / GUEST).
-    "DASHBOARD",
-    "OWNER",
-    "OWNER_ONLY",
     "SECTIONS",
     "Tile",
     "INFO",

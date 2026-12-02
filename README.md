@@ -55,14 +55,14 @@ hub may add roles (say a `family` role) without changing that shape, so treat
 stay is in progress is not a mode: ask `stays.current()` (or `request.bdh_stay_key`)
 when something should only happen while guests are staying.
 
-Before 0.57 the admin role was called `"owner"`, and a guest without a stay
-in progress was a separate `"dashboard"` mode. `OWNER`/`OWNER_ONLY` and
-`DASHBOARD` remain as deprecated aliases of `ADMIN`/`ADMIN_ONLY` and `GUEST`
-(the aliases go in a later release). The SDK maps incoming `"owner"` and
-`"dashboard"` (identity header, hook `mode`, `Tile`/`Shortcut`/`Tool` modes)
-to `"admin"` and `"guest"`, and until every hub is on 0.57 it still sends hubs
-the legacy names (guest modes as both `"guest"` and `"dashboard"`), so a new
-app works on an older hub.
+Changelog: before 0.57 the admin role was called `"owner"`, and a guest
+without a stay in progress was a separate `"dashboard"` mode. 0.57 renamed
+them and kept the old names as deprecated aliases; 0.59 removed the aliases
+(`OWNER`, `OWNER_ONLY`, `DASHBOARD`, `Stay.owner`, the `"owner"` stay key and
+the inbound mapping of `"owner"`/`"dashboard"`). A `Tile`, `Shortcut` or
+`Tool` with a mode that isn't a role now raises `ValueError`. Apps on 0.59
+need a hub that sends role names (BlackDiamondHub with the 0.57 roles on
+the wire).
 
 A `status` hook can return live `rows` (`StatusRow`: title, detail,
 image URL, `dimmed`, and `Action` buttons) instead of just a line of text,
@@ -81,8 +81,7 @@ A `stay` hook returns the `Stay` in progress (guest name, arrival, checkout)
 or None. While an app reports a stay the homepage
 welcomes the guest by name. Never put door codes in it: the homepage is a
 kiosk. A stay with `admin=True` is an admin stay: the homepage acts as
-signed in as admin until it ends (which stays those are is the app's call;
-`owner=` is the deprecated pre-0.57 name and still accepted).
+signed in as admin until it ends (which stays those are is the app's call).
 Give each stay a permanent `id` (e.g. a UUID, no
 names in it) so it keeps its key when its guest or arrival is edited; other
 apps would otherwise see the edited stay as new guests.

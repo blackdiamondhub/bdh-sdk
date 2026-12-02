@@ -328,7 +328,7 @@ jobs:
     # rest of the stack pinned by the hub's tests/e2e/stack.lock.json.
     needs: image
     if: ${{ inputs.stack_e2e && inputs.image }}
-    uses: blackdiamondhub/BlackDiamondHub/.github/workflows/stack-e2e.yml@dba0a26f7c2f458a22c1a601fc8646e396a19b6d
+    uses: blackdiamondhub/BlackDiamondHub/.github/workflows/stack-e2e.yml@b106d68367b10e64228bc0573728b9ade58760ef
     with:
       app_artifact: stack-e2e-app
       sdk_ref: ${{ inputs.sdk_ref }}

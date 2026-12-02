@@ -27,12 +27,12 @@ def status_for(mode):
 
 
 def shortcuts():
-    return [Shortcut("movie", "Movie", "fa-film", modes=frozenset({"owner", "guest"})),
+    return [Shortcut("movie", "Movie", "fa-film", modes=frozenset({"admin", "guest"})),
             Shortcut("bad id", "x", "y")]
 
 
 def stay():
-    return Stay("Smith", owner=True)
+    return Stay("Smith", admin=True)
 
 
 def run_shortcut(shortcut_id):
@@ -127,10 +127,9 @@ class RunTests(unittest.TestCase):
     def test_shortcuts_and_stay(self):
         out = hooks.run(spec(shortcuts=f"{HERE}.shortcuts"), "shortcuts")
         self.assertEqual(out, [{"id": "movie", "title": "Movie", "icon": "fa-film",
-                                "order": 100, "modes": ["dashboard", "guest", "owner"]}])
-        # Both stay keys: hubs before 0.57 read the legacy "owner".
+                                "order": 100, "modes": ["admin", "guest"]}])
         self.assertEqual(hooks.run(spec(stay=f"{HERE}.stay"), "stay"),
-                         {"guest": "Smith", "arrival": None, "checkout": None, "admin": True, "owner": True})
+                         {"guest": "Smith", "arrival": None, "checkout": None, "admin": True})
 
     def test_stay_id_is_passed_on_and_checked(self):
         from bdh_sdk.hooks import stay_value
@@ -144,14 +143,15 @@ class RunTests(unittest.TestCase):
     def test_run_shortcut_and_action(self):
         s = spec(run_shortcut=f"{HERE}.run_shortcut", run_action=f"{HERE}.run_action")
         self.assertEqual(hooks.run(s, "run_shortcut", shortcut_id="movie"), "done")
-        self.assertIsNone(hooks.run(s, "run_action", row_id="r", action_id="a", mode="owner"))
+        self.assertIsNone(hooks.run(s, "run_action", row_id="r", action_id="a", mode="admin"))
         self.assertEqual(seen, ["movie", ("r", "a", "admin")])
 
-    def test_legacy_hook_modes_reach_the_app_as_roles(self):
+    def test_hook_modes_reach_the_app_as_sent(self):
         s = spec(status=f"{HERE}.status_for")
-        self.assertEqual(hooks.run(s, "status", mode="owner")["text"], "mode admin")
-        self.assertEqual(hooks.run(s, "status", mode="dashboard")["text"], "mode guest")
         self.assertEqual(hooks.run(s, "status", mode="admin")["text"], "mode admin")
+        self.assertEqual(hooks.run(s, "status", mode="guest")["text"], "mode guest")
+        # No more mapping of the pre-0.57 names.
+        self.assertEqual(hooks.run(s, "status", mode="owner")["text"], "mode owner")
 
     def test_provide(self):
         s = spec(provides={STATS: f"{HERE}.stats", BACKGROUNDS: f"{HERE}.backgrounds",

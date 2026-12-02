@@ -12,7 +12,7 @@ NOW = 1_800_000_000
 
 class SigningTests(unittest.TestCase):
     def test_round_trip(self):
-        who = {"u": "steve", "n": "Steve", "staff": True, "mode": "owner", "o": "http://hub"}
+        who = {"u": "steve", "n": "Steve", "staff": True, "mode": "admin", "o": "http://hub"}
         h = ident.signed_headers(TOKEN, "GET", "/x/?a=1", who, now=NOW)
         self.assertEqual(ident.verify(TOKEN, "GET", "/x/?a=1", h, now=NOW + 30), who)
 
@@ -130,9 +130,10 @@ class MiddlewareTests(unittest.TestCase):
         self.assertEqual((req.bdh_mode, req.bdh_stay_key, req.bdh_hub_origin, req.bdh_internal),
                          ("admin", "s1", "http://hub:8000", False))
 
-    def test_legacy_modes_from_older_hubs_become_roles(self):
+    def test_modes_are_taken_as_sent(self):
         mw = ident.IdentityMiddleware(lambda r: r)
-        for sent, mode in (("owner", "admin"), ("dashboard", "guest"), ("guest", "guest")):
+        # "owner" is no longer mapped to admin, so it gets no admin access.
+        for sent, mode in (("owner", "owner"), ("admin", "admin"), ("guest", "guest")):
             with self.subTest(sent=sent):
                 req = _request("/x/", ident.signed_headers(TOKEN, "GET", "/x/", {"u": "s", "mode": sent}))
                 mw(req)
