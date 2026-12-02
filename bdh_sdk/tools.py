@@ -32,7 +32,7 @@ import json
 import re
 from dataclasses import dataclass, field
 
-from .plugins import ADMIN_ONLY, ALL_MODES, normalize_modes, wire_modes
+from .plugins import ADMIN_ONLY, ALL_MODES
 
 __all__ = [
     "InvalidArgs", "Tool", "ToolError", "ToolResult", "app_path", "call_tool", "check_params",
@@ -198,7 +198,7 @@ class Tool:
             raise ValueError(f"tool {self.id!r}: {exc}") from None
         if isinstance(self.modes, str):
             raise ValueError(f"tool {self.id!r} modes must be a set of modes")
-        modes = normalize_modes(self.modes)
+        modes = frozenset(self.modes)
         if not modes or not modes <= ALL_MODES:
             raise ValueError(f"tool {self.id!r} modes must be a non-empty subset of {sorted(ALL_MODES)}")
         object.__setattr__(self, "params", params)
@@ -213,7 +213,7 @@ class Tool:
 def tool_dict(tool):
     """``tool`` as the JSON the runtime sends the hub."""
     out = {"id": tool.id, "title": tool.title, "description": tool.description,
-           "params": tool.params, "modes": wire_modes(tool.modes), "confirm": tool.confirm,
+           "params": tool.params, "modes": sorted(tool.modes), "confirm": tool.confirm,
            "readonly": tool.readonly}
     if tool.touch:
         # Only when set: hubs before 0.54 refuse tools with keys they don't know.

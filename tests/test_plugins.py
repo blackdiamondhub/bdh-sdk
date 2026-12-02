@@ -57,66 +57,54 @@ class ContractTests(unittest.TestCase):
 
 
 class RoleTests(unittest.TestCase):
-    """0.57 renamed "owner" to "admin" and folded "dashboard" into "guest"."""
+    """0.57 renamed "owner" to "admin" and folded "dashboard" into "guest";
+    0.58 removed the old names."""
 
-    def test_deprecated_aliases(self):
-        self.assertEqual((bdh_sdk.OWNER, bdh_sdk.OWNER_ONLY, bdh_sdk.DASHBOARD), (ADMIN, ADMIN_ONLY, GUEST))
+    def test_old_names_are_gone(self):
+        import bdh_sdk.plugins as plugins
 
-    def test_legacy_modes_are_normalised_everywhere(self):
-        from bdh_sdk.plugins import allows, normalize_mode
+        for name in ("OWNER", "OWNER_ONLY", "DASHBOARD"):
+            self.assertFalse(hasattr(bdh_sdk, name), name)
+        for name in ("normalize_mode", "normalize_modes", "wire_mode", "wire_modes", "LEGACY_STAY_KEY"):
+            self.assertFalse(hasattr(plugins, name), name)
+        with self.assertRaises(TypeError):
+            Stay("A", owner=True)
+
+    def test_modes_must_be_roles(self):
+        from bdh_sdk.plugins import allows
         from bdh_sdk.tools import Tool
 
-        self.assertEqual([normalize_mode(m) for m in ("owner", "dashboard", "guest", "admin", None)],
-                         ["admin", "guest", "guest", "admin", None])
-        legacy = frozenset({"owner", "dashboard"})
-        self.assertEqual(Tile("t", "u", "i", "more", modes=legacy).modes, ALL_MODES)
-        self.assertEqual(Shortcut("s", "t", "i", modes={"dashboard"}).modes, frozenset({GUEST}))
-        self.assertEqual(Tool("t", "T", "d.", modes={"owner"}).modes, ADMIN_ONLY)
-        self.assertTrue(allows({"owner"}, "admin"))
-        self.assertTrue(allows({"guest"}, "dashboard"))
+        for bad in ({"owner"}, {"dashboard"}, {"guest", "owner"}):
+            with self.assertRaises(ValueError):
+                Tile("t", "u", "i", "more", modes=bad)
+            with self.assertRaises(ValueError):
+                Shortcut("s", "t", "i", modes=bad)
+            with self.assertRaises(ValueError):
+                Tool("t", "T", "d.", modes=bad)
+        with self.assertRaises(ValueError):
+            Shortcut("s", "t", "i", modes="admin")
+        self.assertEqual(Tile("t", "u", "i", "more", modes=[GUEST]).modes, frozenset({GUEST}))
+        self.assertTrue(allows(ADMIN_ONLY, "admin"))
         self.assertFalse(allows(ADMIN_ONLY, "guest"))
+        self.assertFalse(allows({"guest"}, "dashboard"))
+        self.assertFalse(allows(ALL_MODES, "owner"))
 
-    def test_wire_keeps_older_hubs_working(self):
-        from bdh_sdk.plugins import wire_mode, wire_modes
-
-        self.assertEqual(wire_modes(ALL_MODES), ["dashboard", "guest", "owner"])
-        self.assertEqual(wire_modes(ADMIN_ONLY), ["owner"])
-        self.assertEqual(wire_modes({GUEST}), ["dashboard", "guest"])
-        self.assertEqual((wire_mode(ADMIN), wire_mode(GUEST), wire_mode(GUEST, stay=False)),
-                         ("owner", "guest", "dashboard"))
-
-    def test_stay_admin_flag_and_legacy_owner(self):
+    def test_stay_admin_flag(self):
         from bdh_sdk.plugins import stay_is_admin
 
-        for stay in (Stay("A", admin=True), Stay("A", owner=True)):
-            self.assertEqual((stay.admin, stay.owner), (True, True))
+        self.assertTrue(Stay("A", admin=True).admin)
         self.assertFalse(Stay("A").admin)
-        self.assertTrue(stay_is_admin({"owner": True}))
         self.assertTrue(stay_is_admin({"admin": True}))
-        self.assertFalse(stay_is_admin({"admin": False, "owner": True}))
+        self.assertFalse(stay_is_admin({"owner": True}))
         self.assertFalse(stay_is_admin(None))
 
     def test_core_never_spells_the_old_mode_names(self):
-        """"owner"/"dashboard" are only legacy wire names, kept in plugins.py.
-        Anywhere else in the package they mean a new spot that should use
-        ADMIN/GUEST (or another word)."""
+        """"owner"/"dashboard" are no longer modes: a new spot that spells
+        them should use ADMIN/GUEST (or another word)."""
         import re
 
-        # (file, a piece of the line): the legacy names and deprecated
-        # aliases themselves, and the unrelated "owner" of a share blob.
-        allowed = {
-            ("plugins.py", 'the old names. ADMIN was'), ("plugins.py", '# "owner"; "dashboard"'),
-            ("plugins.py", "OWNER = ADMIN"), ("plugins.py", "OWNER_ONLY = ADMIN_ONLY"),
-            ("plugins.py", "DASHBOARD = GUEST"), ("plugins.py", "before 0.57 send on the wire"),
-            ("plugins.py", '# "dashboard" for GUEST while'), ("plugins.py", 'LEGACY_ADMIN = "owner"'),
-            ("plugins.py", 'LEGACY_GUEST = "dashboard"'), ("plugins.py", '(``"owner"``, ``"dashboard"``)'),
-            ("plugins.py", 'ADMIN as ``"owner"``'), ("plugins.py", 'GUEST as ``"dashboard"``'),
-            ("plugins.py", '``"owner"`` and GUEST as both'), ("plugins.py", "owner: bool = False"),
-            ("plugins.py", "self.admin or self.owner"), ("plugins.py", '"owner", admin)'),
-            ("plugins.py", 'LEGACY_STAY_KEY = "owner"'),
-            ("__init__.py", "DASHBOARD"), ("__init__.py", "OWNER"),
-            ("testing.py", "assistant_dashboard_control"), ("testing.py", "(owner, sha256)"),
-        }
+        # (file, a piece of the line): the unrelated "owner" of a share blob.
+        allowed = {("testing.py", "(owner, sha256)")}
         root = Path(bdh_sdk.__file__).parent
         bad = []
         for path in sorted(root.rglob("*")):

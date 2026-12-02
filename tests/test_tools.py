@@ -160,10 +160,9 @@ class SpecAndHookTests(unittest.TestCase):
         s = spec(tools=f"{HERE}.demo_tools", run_tool=f"{HERE}.demo_run")
         out = hooks.run(s, "tools", mode="guest")
         self.assertEqual([t["id"] for t in out], ["look", "heat"])
-        # Legacy names on the wire, for hubs before 0.57.
-        self.assertEqual(out[0]["modes"], ["dashboard", "guest", "owner"])
+        self.assertEqual(out[0]["modes"], ["admin", "guest"])
         self.assertEqual(out[1]["params"]["required"], ["celsius"])
-        self.assertEqual(hooks.run(s, "run_tool", tool_id="heat", args={"celsius": 38}, mode="owner"),
+        self.assertEqual(hooks.run(s, "run_tool", tool_id="heat", args={"celsius": 38}, mode="admin"),
                          {"ok": "heat", "args": {"celsius": 38}})
         self.assertIn(("tools", "guest"), seen)
         self.assertIn(("heat", {"celsius": 38}, "admin"), seen)

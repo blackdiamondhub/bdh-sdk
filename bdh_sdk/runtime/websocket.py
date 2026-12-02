@@ -14,7 +14,6 @@ from django.urls import re_path
 from django.utils.encoding import escape_uri_path, iri_to_uri
 
 from ..identity import INTERNAL_PREFIX, user_for, verify
-from ..plugins import normalize_mode
 
 __all__ = ["HubIdentity", "application", "signed_path"]
 
@@ -56,7 +55,7 @@ class HubIdentity:
         if ident is None:
             return await close(receive, send)
         scope = dict(scope, user=user_for(ident),
-                     bdh_mode=normalize_mode(str(ident.get("mode") or "guest")),
+                     bdh_mode=str(ident.get("mode") or "guest"),
                      bdh_stay_key=str(ident.get("stay") or ""),
                      bdh_hub_origin=str(ident.get("o") or ""))
         return await self.inner(scope, receive, send)

@@ -406,15 +406,6 @@ class FakeBroker:
         """
         self.assistant_tools[name or tool.id] = (tool, fn)
 
-    # Deprecated since 0.57: the old name of assistant_between_stays_control.
-    @property
-    def assistant_dashboard_control(self):
-        return self.assistant_between_stays_control
-
-    @assistant_dashboard_control.setter
-    def assistant_dashboard_control(self, value):
-        self.assistant_between_stays_control = value
-
     def session_mode(self, session=None):
         """The mode the hub gives a voice session now: admin on a screen in
         :attr:`staff_screens`, else guest."""
@@ -717,14 +708,13 @@ class FakeBroker:
 
     def _stay(self):
         from . import stays
-        from .plugins import LEGACY_STAY_KEY
         s = self.stay
         if s is None or (s.checkout is not None and s.checkout <= _utcnow()):
             return {"stay": None}
         def iso(t):
             return t.isoformat() if t else None
         return {"stay": {"guest": s.guest, "arrival": iso(s.arrival), "checkout": iso(s.checkout),
-                         "admin": bool(s.admin), LEGACY_STAY_KEY: bool(s.admin),
+                         "admin": bool(s.admin),
                          "key": stays.key_of(s)}}
 
     def _assistant(self, op, p):

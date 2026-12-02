@@ -104,7 +104,7 @@ async def echo(ws):
 async def main():
     out["unsigned"] = await first("/demo/whoami", [])
     out["anon"] = await first("/demo/whoami", signed("/demo/whoami"))
-    admin = signed("/demo/whoami", {"u": "sam", "staff": True, "mode": "owner"})
+    admin = signed("/demo/whoami", {"u": "sam", "staff": True, "mode": "admin"})
     out["admin"] = await first("/demo/whoami", admin)
     out["replayed"] = await first("/demo/whoami", admin)
     out["other_path"] = await first("/demo/whoami", signed("/demo/other"))
@@ -150,7 +150,6 @@ class RuntimeWebsocketTests(unittest.TestCase):
         out = json.loads(line[len("RESULT"):])
         self.assertEqual(out["unsigned"], 4403)
         self.assertEqual(out["anon"], {"user": "", "admin": False, "mode": "guest"})
-        # Sent by a hub before 0.57 as "owner".
         self.assertEqual(out["admin"], {"user": "sam", "admin": True, "mode": "admin"})
         self.assertEqual(out["replayed"], 4403)
         self.assertEqual(out["other_path"], 4403)

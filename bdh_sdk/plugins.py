@@ -104,58 +104,21 @@ ROLES = frozenset({GUEST, ADMIN})
 ALL_MODES = ROLES
 ADMIN_ONLY = frozenset({ADMIN})
 
-# Deprecated since 0.57, removed in a later release: the old names. ADMIN was
-# "owner"; "dashboard" (nobody signed in, no stay) is now plain GUEST.
-OWNER = ADMIN
-OWNER_ONLY = ADMIN_ONLY
-DASHBOARD = GUEST
 
-# What hubs and apps before 0.57 send on the wire: "owner" for ADMIN, and
-# "dashboard" for GUEST while no stay is in progress. Both sides accept them
-# (normalize_mode) and, until every hub and app is on 0.57+, keep sending them
-# where an older peer compares modes (wire_mode / wire_modes).
-LEGACY_ADMIN = "owner"
-LEGACY_GUEST = "dashboard"
-_LEGACY = {LEGACY_ADMIN: ADMIN, LEGACY_GUEST: GUEST}
-
-
-def normalize_mode(mode):
-    """``mode`` with a pre-0.57 name (``"owner"``, ``"dashboard"``) mapped to
-    its role; anything else as is."""
-    return _LEGACY.get(mode, mode)
-
-
-def normalize_modes(modes):
-    """A frozenset of ``modes`` with pre-0.57 names mapped (see :func:`normalize_mode`)."""
-    return frozenset(normalize_mode(m) for m in modes)
+def roles(modes, what="modes"):
+    """``modes`` as a frozenset of roles; ValueError for a string or a name that isn't a role."""
+    if isinstance(modes, str):
+        raise ValueError(f"{what} must be a set of roles, not a string")
+    out = frozenset(modes)
+    unknown = out - ROLES
+    if unknown:
+        raise ValueError(f"{what}: unknown roles {sorted(unknown)} (roles: {sorted(ROLES)})")
+    return out
 
 
 def allows(modes, mode):
     """Whether a ``modes`` set lets a viewer in role ``mode`` see or use the thing."""
-    return normalize_mode(mode) in normalize_modes(modes)
-
-
-def wire_mode(mode, *, stay=True):
-    """``mode`` as sent to a peer that may predate 0.57: ADMIN as ``"owner"``,
-    GUEST as ``"dashboard"`` when no stay is in progress (``stay`` false)."""
-    mode = normalize_mode(mode)
-    if mode == ADMIN:
-        return LEGACY_ADMIN
-    if mode == GUEST and not stay:
-        return LEGACY_GUEST
-    return mode
-
-
-def wire_modes(modes):
-    """Sorted ``modes`` as sent to a peer that may predate 0.57: ADMIN as
-    ``"owner"`` and GUEST as both ``"guest"`` and ``"dashboard"``, so an older
-    hub shows the thing to guests with or without a stay."""
-    out = set()
-    for m in normalize_modes(modes):
-        out.add(wire_mode(m))
-        if m == GUEST:
-            out.add(LEGACY_GUEST)
-    return sorted(out)
+    return mode in modes
 
 # Homepage sections, in display order.
 SECTIONS = {
@@ -185,7 +148,7 @@ class Tile:
     icon_on: str = ""
 
     def __post_init__(self):
-        object.__setattr__(self, "modes", normalize_modes(self.modes))
+        object.__setattr__(self, "modes", roles(self.modes, f"tile {self.title!r} modes"))
 
 
 # Status levels. "on" highlights something that is running (lights on, lifts
@@ -264,7 +227,7 @@ class Shortcut:
     modes: frozenset = ADMIN_ONLY
 
     def __post_init__(self):
-        object.__setattr__(self, "modes", normalize_modes(self.modes))
+        object.__setattr__(self, "modes", roles(self.modes, f"shortcut {self.id!r} modes"))
 
 
 @dataclass(frozen=True)
@@ -285,28 +248,14 @@ class Stay:
     # stay keeps its key when its guest name or arrival is edited. Opaque: no
     # names in it. Without one the key comes from the guest and arrival.
     id: str = ""
-    # Deprecated since 0.57: the old name of ``admin``, still accepted as a
-    # keyword and kept equal to it. Removed in a later release.
-    owner: bool = False
 
     def __post_init__(self):
-        admin = bool(self.admin or self.owner)
-        object.__setattr__(self, "admin", admin)
-        object.__setattr__(self, "owner", admin)
-
-
-# The key hubs and apps before 0.57 use for a stay's ``admin`` flag in JSON.
-LEGACY_STAY_KEY = "owner"
+        object.__setattr__(self, "admin", bool(self.admin))
 
 
 def stay_is_admin(value):
-    """Whether a stay dict (hub or hook JSON) is an admin stay: its ``admin``
-    key, else the legacy key older peers send."""
-    if not isinstance(value, dict):
-        return False
-    if "admin" in value:
-        return bool(value["admin"])
-    return bool(value.get(LEGACY_STAY_KEY))
+    """Whether a stay dict (hub or hook JSON) is an admin stay."""
+    return isinstance(value, dict) and bool(value.get("admin"))
 
 
 @dataclass(frozen=True)
