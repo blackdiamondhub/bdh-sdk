@@ -57,10 +57,10 @@ when something should only happen while guests are staying.
 
 Changelog: before 0.57 the admin role was called `"owner"`, and a guest
 without a stay in progress was a separate `"dashboard"` mode. 0.57 renamed
-them and kept the old names as deprecated aliases; 0.58 removed the aliases
+them and kept the old names as deprecated aliases; 0.59 removed the aliases
 (`OWNER`, `OWNER_ONLY`, `DASHBOARD`, `Stay.owner`, the `"owner"` stay key and
 the inbound mapping of `"owner"`/`"dashboard"`). A `Tile`, `Shortcut` or
-`Tool` with a mode that isn't a role now raises `ValueError`. Apps on 0.58
+`Tool` with a mode that isn't a role now raises `ValueError`. Apps on 0.59
 need a hub that sends role names (BlackDiamondHub with the 0.57 roles on
 the wire).
 

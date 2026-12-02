@@ -58,7 +58,7 @@ class ContractTests(unittest.TestCase):
 
 class RoleTests(unittest.TestCase):
     """0.57 renamed "owner" to "admin" and folded "dashboard" into "guest";
-    0.58 removed the old names."""
+    0.59 removed the old names."""
 
     def test_old_names_are_gone(self):
         import bdh_sdk.plugins as plugins
