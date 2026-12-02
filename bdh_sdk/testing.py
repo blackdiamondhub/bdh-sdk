@@ -628,6 +628,8 @@ class FakeBroker:
             if op == "appliances.report":
                 ap.check_values(p.get("values"))
                 ap._time("observed_at", p.get("observed_at"))
+                if p.get("source") is not None:
+                    ap.check_source(p["source"])
             elif op == "appliances.event":
                 ap.Event.from_dict(p)
             else:
