@@ -20,11 +20,10 @@ _DEFAULTS = {
 
 
 def _conf():
-    try:
-        from django.conf import settings
-    except ImportError:
-        return {}
-    if not settings.configured:
+    from .settings import _django_settings
+
+    settings = _django_settings()
+    if settings is None:
         return {}
     return getattr(settings, "HUB_BRAND", None) or {}
 

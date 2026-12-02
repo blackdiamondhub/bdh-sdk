@@ -22,6 +22,7 @@ from .provides import (
     BACKGROUNDS, LIVE, MAX_SAVER_IMAGES, SAVER, SAVER_TEXT_MAX, SEASON, STATS, Background,
     SaverImage, SeasonHint, Stat,
 )
+from .settings import _django_settings
 
 __all__ = ["HOOKS", "HookNotFound", "run"]
 
@@ -180,7 +181,10 @@ def card_value(result):
     if not isinstance(result, Card):
         raise TypeError(f"card hook returned {type(result).__name__}")
     url = None
-    if result.url_name:
+    if result.url_name and _django_settings() is None:
+        # A headless app has no pages to link to.
+        log.warning("Card links to URL name %r but the app has no URLs", result.url_name)
+    elif result.url_name:
         from django.urls import NoReverseMatch, reverse
         try:
             url = reverse(result.url_name)

@@ -1,0 +1,180 @@
+"""The runtime's ``/_bdh/`` endpoints, without Django.
+
+Each function takes the app's spec (and the parsed JSON body) and returns
+``(status, payload)``. The Django views (:mod:`bdh_sdk.runtime.views`) and
+the headless server (:mod:`bdh_sdk.runtime.headless`) both answer with them,
+so the two serve the hub the same way. The caller has already checked the
+hub's signature.
+"""
+import json
+import logging
+
+log = logging.getLogger(__name__)
+
+HOOK_ARGS = ("mode", "shortcut_id", "row_id", "action_id", "capability", "key", "tool_id", "args",
+             "state", "request_id", "arrival", "prefs")
+FORBIDDEN = (403, {"error": "forbidden"})
+
+
+def json_body(raw):
+    """``raw`` (bytes) as a JSON object, or None."""
+    try:
+        body = json.loads(raw or b"{}")
+    except ValueError:
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def health(spec):
+    return 200, {"ok": True, "app": spec.id}
+
+
+def hook(spec, body):
+    """Run a PluginSpec hook for the hub: ``{"hook": ..., <args>}`` -> ``{"result": ...}``."""
+    from .. import hooks
+    from ..occupancy import BadRequest, OccupancyError
+    from ..tools import ToolError
+
+    if body is None or not isinstance(body.get("hook"), str):
+        return 400, {"error": "bad request"}
+    kwargs = {k: body[k] for k in HOOK_ARGS if body.get(k) is not None}
+    try:
+        result = hooks.run(spec, body["hook"], **kwargs)
+    except hooks.HookNotFound:
+        return 404, {"error": "no such hook"}
+    except ToolError as exc:
+        return 422, {"error": "tool_error", "message": str(exc)[:300]}
+    except OccupancyError as exc:
+        return 422, {"error": "refused", "message": str(exc)[:300]}
+    except BadRequest as exc:
+        return 400, {"error": "bad request", "message": str(exc)[:300]}
+    except Exception:
+        log.exception("hook %s failed", body["hook"])
+        return 500, {"error": "hook failed"}
+    return 200, {"result": result}
+
+
+def push_authorize(spec, request):
+    """What the visitor may hear on ``/_bdh/push``: ``{"patterns": [...]}``; 404 without push."""
+    from .. import push
+
+    try:
+        patterns = push.patterns_for(request, spec.id)
+    except Exception:
+        log.exception("push authorize failed")
+        return 500, {"error": "authorize failed"}
+    if patterns is None:
+        return 404, {"error": "push not used"}
+    return 200, {"patterns": patterns}
+
+
+def _no_url(name):
+    return None
+
+
+def describe(spec, url=_no_url):
+    """What the hub needs to show this app without importing it.
+
+    ``url(name)`` reverses a URL name (None when it doesn't); a headless app
+    has no URLs.
+    """
+    setting_fields = ("key", "label", "type", "default", "help", "minimum", "maximum", "unit")
+    return {
+        **spec.manifest(),
+        "tiles": [
+            {"title": t.title, "url": url(t.url_name), "url_name": t.url_name, "icon": t.icon,
+             "icon_on": t.icon_on, "section": t.section, "subtitle": t.subtitle, "order": t.order,
+             "modes": sorted(t.modes)}
+            for t in spec.tiles
+        ],
+        "hooks": [h for h in ("status", "shortcuts", "run_shortcut", "run_action", "stay", "card",
+                              "tools", "run_tool", "occupancy", "occupancy_status")
+                  if getattr(spec, h)],
+        "settings": [
+            {**{f: getattr(s, f) for f in setting_fields},
+             "choices": [list(c) for c in s.options] if not s.choices_from else None,
+             "dynamic_choices": bool(s.choices_from)}
+            for s in spec.settings
+        ],
+        "settings_pages": [
+            {"title": p.title, "url": url(p.url_name), "subtitle": p.subtitle, "icon": p.icon}
+            for p in spec.settings_pages
+        ],
+        "stat_keys": [list(k) for k in spec.stat_keys],
+        "saver_sources": [
+            {"key": s.key, "title": s.title, "description": s.description, "kind": s.kind}
+            for s in spec.saver_sources
+        ],
+    }
+
+
+def events(body):
+    """Events the hub broker relays to this app: ``{"topic", "data", "time"}``."""
+    from .. import events as bus
+
+    if body is None or not isinstance(body.get("topic"), str):
+        return 400, {"error": "bad request"}
+    try:
+        bus.deliver(body["topic"], body.get("data"), body.get("time"))
+    except ValueError:
+        return 400, {"error": "bad topic"}
+    return 200, {"ok": True}
+
+
+def connector(spec):
+    """The connector module of this app, or None when the app isn't a connector."""
+    from importlib import import_module
+
+    from ..plugins import KIND_CONNECTOR
+
+    if spec.kind != KIND_CONNECTOR or not spec.connector:
+        return None
+    return import_module(spec.connector)
+
+
+def appliances_mapping(spec):
+    """The connector's ``mapping()`` as a ``MappingSpec`` dict, for the hub's mapping page."""
+    from .. import appliances as ap
+
+    try:
+        module = connector(spec)
+        if module is None:
+            return 404, {"error": "not a connector"}
+        mapping = module.mapping()
+        if not isinstance(mapping, ap.MappingSpec):
+            raise TypeError(f"mapping() returned {type(mapping).__name__}, not a MappingSpec")
+    except Exception:
+        log.exception("appliances mapping failed")
+        return 500, {"error": "mapping failed"}
+    return 200, mapping.to_dict()
+
+
+def appliances_decode(spec, body):
+    """``{"appliance": ApplianceRef, "snapshot": Snapshot}`` -> the connector's ``Decoded`` dict."""
+    from .. import appliances as ap
+
+    try:
+        module = connector(spec)
+    except Exception:
+        log.exception("appliances connector failed to load")
+        return 500, {"error": "decode failed"}
+    if module is None:
+        return 404, {"error": "not a connector"}
+    try:
+        if body is None:
+            raise ValueError("body must be a JSON object")
+        appliance = ap.ApplianceRef.from_dict(body.get("appliance"))
+        snapshot = ap.Snapshot.from_dict(body.get("snapshot"))
+        if appliance.type not in spec.appliance_types:
+            raise ValueError(f"this connector doesn't serve {appliance.type!r}")
+    except (TypeError, ValueError) as exc:
+        return 400, {"error": "bad request", "message": str(exc)[:300]}
+    try:
+        decoded = module.decode(appliance, snapshot)
+        if not isinstance(decoded, ap.Decoded):
+            raise TypeError(f"decode() returned {type(decoded).__name__}, not a Decoded")
+        decoded.check(appliance.type)
+    except Exception:
+        log.exception("appliances decode of %s failed", appliance.key)
+        return 500, {"error": "decode failed"}
+    return 200, decoded.to_dict()

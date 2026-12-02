@@ -18,8 +18,6 @@ import logging
 import os
 from urllib.parse import urljoin
 
-import requests
-
 from .settings import _django_settings
 
 __all__ = [
@@ -131,6 +129,8 @@ def get_entity_state(entity_id, instance=None):
     """State dict (``entity_id``, ``state``, ``attributes``) or None on failure."""
     if _backend is not None:
         return _backend.get_entity_state(entity_id, **_kw(instance))
+    import requests
+
     try:
         base, token = _conn(instance)
     except HAError as exc:
@@ -151,6 +151,8 @@ def get_entity_states(entity_ids, instance=None):
     """Dict of entity_id -> state dict for the wanted entities ({} on failure)."""
     if _backend is not None:
         return _backend.get_entity_states(entity_ids, **_kw(instance))
+    import requests
+
     try:
         base, token = _conn(instance)
     except HAError as exc:
@@ -176,6 +178,8 @@ def get_history(entity_ids, start, end=None, instance=None):
     """
     if _backend is not None:
         return _backend.get_history(entity_ids, start, end, **_kw(instance))
+    import requests
+
     try:
         base, token = _conn(instance)
     except HAError as exc:
@@ -217,6 +221,8 @@ def call_service(domain, service, entity_id, extra_data=None, instance=None):
     """
     if _backend is not None:
         return _backend.call_service(domain, service, entity_id, extra_data, **_kw(instance))
+    import requests
+
     try:
         base, token = _conn(instance)
     except HAError as exc:
@@ -246,6 +252,8 @@ def upload_media(folder, filename, data, content_type, instance=None):
     """
     if _backend is not None:
         return _backend.upload_media(folder, filename, data, content_type, **_kw(instance))
+    import requests
+
     base, token = _conn(instance)
     url = urljoin(base, "/api/media_source/local_source/upload")
     target = "media-source://media_source/local/" + folder.strip("/")
@@ -271,6 +279,8 @@ def get_tts(engine_id, message, options=None, instance=None):
     """
     if _backend is not None:
         return _backend.get_tts(engine_id, message, options, **_kw(instance))
+    import requests
+
     base, token = _conn(instance)
     url = urljoin(base, "/api/tts_get_url")
     payload = {"engine_id": engine_id, "message": message}
@@ -293,6 +303,8 @@ def get_all_states(instance=None):
     """Every entity state of one instance as a list. Raises HAError on failure."""
     if _backend is not None:
         return _backend.get_all_states(**_kw(instance))
+    import requests
+
     base, token = _conn(instance)
     url = urljoin(base, "/api/states")
     try:
@@ -308,6 +320,8 @@ def get_static(path, instance=None):
     """Bytes of a static file served by HA (e.g. an integration's card JS)."""
     if _backend is not None:
         return _backend.get_static(path, **_kw(instance))
+    import requests
+
     url = urljoin(_base_url(instance), path)
     try:
         resp = requests.get(url, timeout=TIMEOUT)
@@ -402,3 +416,13 @@ def get_registry(platform=None, instance=None):
            for a in areas or () if a.get("area_id") in area_ids]
     return {"entities": ents, "devices": devs, "areas": ars,
             "unit_system": dict((config or {}).get("unit_system") or {})}
+
+
+def __getattr__(name):
+    # ``requests`` (and charset_normalizer) cost a few MB, and an app in a
+    # container talks to Home Assistant through the broker instead, so it is
+    # imported on first use. ``bdh_sdk.ha.requests`` still works.
+    if name == "requests":
+        import requests
+        return requests
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

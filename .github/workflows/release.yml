@@ -34,6 +34,10 @@ jobs:
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "major=v${version%%.*}" >> "$GITHUB_OUTPUT"
+          # A PEP 440 pre-release (0.61.0b1, 1.0.0rc1) is a beta: a GitHub
+          # pre-release that leaves the major tag on the last stable release.
+          pre=$(python -c "import re, sys; print('true' if re.search(r'(a|b|rc|\.dev)[0-9]+$', sys.argv[1]) else 'false')" "$version")
+          echo "prerelease=${pre}" >> "$GITHUB_OUTPUT"
           if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
             echo "Tag ${tag} already exists; nothing to release."
             echo "exists=true" >> "$GITHUB_OUTPUT"
@@ -60,6 +64,7 @@ jobs:
           TAG: ${{ steps.version.outputs.tag }}
           MAJOR: ${{ steps.version.outputs.major }}
           VERSION: ${{ steps.version.outputs.version }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
         run: |
           set -euo pipefail
           wheel=$(ls dist/*.whl)
@@ -72,9 +77,15 @@ jobs:
           git push origin "refs/tags/$TAG"
 
           # Moving major tag (e.g. v0) so app repos can pin
-          # blackdiamondhub/bdh-sdk/.github/workflows/app-ci.yml@v0.
-          git tag -fa "$MAJOR" -m "bdh-sdk $VERSION" "$TAG^{commit}"
-          git push -f origin "refs/tags/$MAJOR"
+          # blackdiamondhub/bdh-sdk/.github/workflows/app-ci.yml@v0. Betas
+          # don't move it; an app opts in with sdk_ref: v<beta>.
+          prerelease_flag=()
+          if [ "$PRERELEASE" = "true" ]; then
+            prerelease_flag=(--prerelease)
+          else
+            git tag -fa "$MAJOR" -m "bdh-sdk $VERSION" "$TAG^{commit}"
+            git push -f origin "refs/tags/$MAJOR"
+          fi
 
           {
             echo "bdh-sdk $VERSION"
@@ -95,4 +106,4 @@ jobs:
           gh release create "$TAG" "$wheel" "$sdist" \
             --title "bdh-sdk $VERSION" \
             --notes-file release-notes.md \
-            --verify-tag
+            --verify-tag "${prerelease_flag[@]}"
