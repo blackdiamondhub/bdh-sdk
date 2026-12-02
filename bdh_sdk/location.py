@@ -46,9 +46,11 @@ def _number(value, limit):
 
 def _legacy():
     # Hubs older than the Location setting kept it in settings.HUB_LOCATION.
+    from .settings import _django_settings
+
     try:
-        from django.conf import settings
-        return getattr(settings, "HUB_LOCATION", None) if settings.configured else None
+        settings = _django_settings()
+        return getattr(settings, "HUB_LOCATION", None) if settings is not None else None
     except Exception:
         return None
 

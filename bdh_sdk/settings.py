@@ -9,6 +9,7 @@ This module does not import Django at import time.
 """
 import os
 import re
+import sys
 
 __all__ = ["MissingSetting", "app_setting", "as_bool", "set_store", "setting_name"]
 
@@ -56,6 +57,10 @@ def set_store(lookup):
 
 
 def _django_settings():
+    # Settings can only be configured once django.conf is imported; don't
+    # import Django just to find that out (headless apps never load it).
+    if "django.conf" not in sys.modules:
+        return None
     try:
         from django.conf import settings
     except ImportError:

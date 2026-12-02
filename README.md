@@ -435,10 +435,14 @@ mapping; the connector only says what the data means. It declares itself in
 its spec:
 
 ```python
-PluginSpec(id="rheem_hpwh", app="rheem_hpwh", kind="connector",
+PluginSpec(id="rheem_hpwh", app="rheem_hpwh", kind="connector", headless=True,
            appliance_types=("water_heater/1",), connector="rheem_hpwh.connector",
            permissions=("appliances.report",), lifecycle="always")
 ```
+
+A connector has no pages of its own (the hub and its UI apps show appliance
+data from the hub's appliance and history APIs), so it should be
+[headless](#headless-apps-no-django).
 
 `kind` is `"app"` (default) or `"connector"`. A connector needs
 `appliance_types` (known ids from `appliances.TYPES`) and `connector`, a module
@@ -1127,6 +1131,46 @@ states per instance in `.ha_states`.
 `python -m bdh_sdk.runtime.manage <command>` runs Django management commands
 in the container (without starting the app's server or background workers).
 
+### Headless apps (no Django)
+
+An app with no pages, models, templates or websockets (a connector, a
+background worker) can set `headless=True` (SDK 0.61+). `python -m
+bdh_sdk.runtime` then serves it with a small ASGI app on uvicorn
+(`bdh_sdk.runtime.headless`) and never imports Django: no settings, ORM,
+migrations or middleware. The Rheem connector runs in about 35 MB RSS headless
+instead of about 58 MB on Django.
+
+```python
+PluginSpec(id="rheem_hpwh", app="rheem_hpwh", kind="connector", headless=True,
+           startup="rheem_hpwh.connector.start",   # optional, runs once before serving
+           appliance_types=("water_heater/1",), connector="rheem_hpwh.connector",
+           permissions=("appliances.report",), lifecycle="always")
+```
+
+- `app` is the package (a module path, not an `AppConfig`); no `apps.py` is
+  needed. The runtime imports it before serving.
+- `startup` (headless only) is a dotted path to a no-argument callable, the
+  stand-in for `AppConfig.ready()` (start a poller thread, say). A Django app
+  keeps using `ready()`.
+- A headless spec can't set `urls`, `tiles`, `settings_pages` or
+  `websocket_routes`; it may use hooks (`status`, `card` without a link,
+  `tools`, `occupancy`...), settings, state, secrets, events, push, alerts,
+  `ha` and the appliances API, which all go through the broker.
+- It answers exactly what the hub calls, with the same code as the Django
+  runtime (`bdh_sdk.runtime.endpoints`): unsigned `GET|HEAD /_bdh/health`;
+  signed `GET /_bdh/manifest`, `POST /_bdh/hook`, `POST /_bdh/events`,
+  `GET /_bdh/push/authorize`, `GET /_bdh/appliances/mapping` and
+  `POST /_bdh/appliances/decode`.
+- Requests are checked like `IdentityMiddleware` does: hub signature over
+  method, full path and (for `/_bdh/` paths) the body hash, time skew and a
+  single-use nonce; unsigned or replayed requests get 403. Then a wrong method
+  gets 405 and any other path 404. Bodies are capped at 10 MB (413) and
+  handlers run one at a time on one worker thread, as Django runs sync views.
+- Logging follows `BDH_LOG_LEVEL` (default `INFO`) and local time
+  `BDH_TIME_ZONE`, as in the Django runtime.
+- The base image still contains Django (it is shared by every app); a
+  headless app just doesn't load it.
+
 ### Moving an app's rows into its container
 
 An app that used to run in the hub keeps its rows in the hub's database.
@@ -1251,6 +1295,12 @@ Bump `version` in `pyproject.toml` and `bdh_sdk/__init__.py` and merge to
 `main`. `release.yml` tags `v<version>`, moves the major tag (e.g. `v0`),
 and creates a GitHub release with the wheel and sdist attached. If the tag
 already exists the workflow does nothing.
+
+A PEP 440 pre-release (`0.61.0b1`) is published as a GitHub pre-release and
+does not move the major tag, so apps on `@v0` keep the last stable SDK. To try
+it, an app passes `sdk_ref: v0.61.0b1` to `app-ci.yml` / `app-release.yml`
+and the runtime base image (bdh-supervisor `runtime/requirements.in`) must
+pin the beta wheel.
 
 ## License
 

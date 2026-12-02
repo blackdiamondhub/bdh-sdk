@@ -547,6 +547,17 @@ class PluginSpec:
     and names its ``connector`` module, which provides ``mapping() ->
     MappingSpec`` and ``decode(appliance, snapshot) -> Decoded``. Both are
     required for a connector and refused for an app.
+
+    ``headless=True`` runs the app in its container without Django: no pages,
+    models, templates or websockets, just the hub's ``/_bdh/`` endpoints
+    (hooks, events, manifest and, for a connector, decode and mapping) on a
+    small ASGI server (:mod:`bdh_sdk.runtime.headless`). It needs no
+    ``urls``, ``tiles``, ``settings_pages`` or ``websocket_routes``, and
+    ``app`` must be a plain module path (an AppConfig path would import
+    Django). ``startup`` is a dotted path to a zero-argument callable the
+    headless runtime calls once before serving, where a Django app would use
+    ``AppConfig.ready()`` (e.g. to start a background thread); it is only for
+    headless apps.
     """
 
     id: str
@@ -584,9 +595,12 @@ class PluginSpec:
     kind: str = KIND_APP
     appliance_types: tuple[str, ...] = field(default_factory=tuple)
     connector: str | None = None
+    headless: bool = False
+    startup: str | None = None
 
     def __post_init__(self):
         self._check_connector()
+        self._check_headless()
         if bool(self.tools) != bool(self.run_tool):
             raise ValueError(f"plugin {self.id!r} needs both tools and run_tool, or neither")
         if not isinstance(self.assistant, bool):
@@ -675,6 +689,25 @@ class PluginSpec:
                 raise ValueError(f"connector {self.id!r} has unknown appliance type {type_id!r}")
         if len(set(types)) != len(types):
             raise ValueError(f"connector {self.id!r} has duplicate appliance_types")
+
+    def _check_headless(self):
+        if not isinstance(self.headless, bool):
+            raise ValueError(f"plugin {self.id!r} headless must be True or False")
+        if self.startup is not None and (not isinstance(self.startup, str)
+                                         or not _DOTTED_RE.fullmatch(self.startup)):
+            raise ValueError(f"plugin {self.id!r} startup must be a dotted path")
+        if not self.headless:
+            if self.startup:
+                raise ValueError(f"plugin {self.id!r} sets startup but isn't headless "
+                                 "(use AppConfig.ready())")
+            return
+        pages = [name for name in ("urls", "tiles", "settings_pages", "websocket_routes")
+                 if getattr(self, name)]
+        if pages:
+            raise ValueError(f"headless plugin {self.id!r} can't have {', '.join(pages)} (no Django)")
+        if not isinstance(self.app, str) or not _DOTTED_RE.fullmatch(self.app) \
+                or self.app.rpartition(".")[2][:1].isupper():
+            raise ValueError(f"headless plugin {self.id!r} app must be a module path, not an AppConfig")
 
     def _check_shares(self):
         if isinstance(self.shares, (str, bytes, dict)) or isinstance(self.reads, (str, bytes)):

@@ -50,7 +50,16 @@ def setup():
 
 
 def main(argv=None):
-    """Migrate the app's database, then serve it with uvicorn (one worker)."""
+    """Migrate the app's database, then serve it with uvicorn (one worker).
+
+    A headless app (``PluginSpec(headless=True)``) is served without Django
+    by :mod:`bdh_sdk.runtime.headless` instead.
+    """
+    spec = app_spec()
+    if spec.headless:
+        from . import headless
+
+        return headless.main(spec)
     import uvicorn
     from django.core.management import call_command
 

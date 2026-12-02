@@ -70,12 +70,22 @@ if ! docker exec "$name" python -c "$health" "$app"; then
 fi
 
 docker exec "$name" python -c '
+import sys
 from bdh_sdk.runtime import app_spec, setup
+spec = app_spec()
+if getattr(spec, "headless", False):  # SDK 0.61+
+    # Served without Django: load what the server loads, and stay Django-free.
+    from bdh_sdk.runtime import endpoints, headless
+    headless.application(spec)
+    endpoints.connector(spec)
+    assert "django" not in sys.modules, "a headless app imported Django"
+    print("headless: ok", spec.id)
+    sys.exit(0)
 setup()
 import bdh_sdk.runtime.urls  # noqa: F401  (the app URLconf and its views)
 from django.urls import get_resolver
 get_resolver().url_patterns
-print("urls: ok", app_spec().id)
+print("urls: ok", spec.id)
 '
 
 # Unsigned requests must be refused; a few health probes warm the server.

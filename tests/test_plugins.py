@@ -214,6 +214,23 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual((m["kind"], m["appliance_types"]), ("connector", ["water_heater/1"]))
         hash(spec)
 
+    def test_headless(self):
+        spec = PluginSpec(id="rheem", app="rheem", kind="connector", appliance_types=["water_heater/1"],
+                          connector="rheem.connector", headless=True, startup="rheem.start")
+        self.assertTrue(spec.headless)
+        self.assertFalse(PluginSpec(id="a", app="a").headless)
+        bad = [
+            {"headless": 1},
+            {"startup": "rheem.start"},
+            {"headless": True, "startup": "not a path"},
+            {"headless": True, "urls": "a.urls"},
+            {"headless": True, "tiles": (Tile(title="A", url_name="a", icon="a/i.svg", section="more"),)},
+            {"headless": True, "app": "a.apps.AConfig"},
+        ]
+        for kwargs in bad:
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                PluginSpec(**{"id": "a", "app": "a", **kwargs})
+
     def test_rejects_bad_connector(self):
         ok = {"kind": "connector", "appliance_types": ("water_heater/1",), "connector": "rheem.connector"}
         bad = [

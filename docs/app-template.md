@@ -32,6 +32,11 @@ bdh-app-<id>/
 Templates and static files are namespaced under the app id so they never
 collide with the hub's or another app's files.
 
+A headless app (a connector or background worker with no pages) sets
+`headless=True` in its spec and keeps only `__init__.py`, `plugin.py` and its
+own modules: no `apps.py`, `urls.py`, `views.py`, `models.py`, migrations or
+templates. It runs without Django; see "Headless apps" in the SDK README.
+
 Pages extend the hub's `base.html`. The hub navbar already shows the lodge
 brand and centres the app's tile title, so pages must not render their own
 brand header or a visible page title (use `<h1 class="visually-hidden">`).
