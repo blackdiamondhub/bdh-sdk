@@ -220,6 +220,9 @@ PERMISSION_RULES = {
     "assistant.status": _anyone,
     "assistant.set": _require("assistant.control"),
     "notify.phone": _require("notify.phone"),
+    "appliances.report": _require("appliances.report"),
+    "appliances.event": _require("appliances.report"),
+    "appliances.signal": _require("appliances.report"),
     "tools.open": _require("tools"),
     "tools.list": _require("tools"),
     "tools.call": _require("tools"),
@@ -276,7 +279,9 @@ class FakeBroker:
     is true (the hub's default) ``touch`` tools answer ``needs_touch``. It answers ``assistant.status``
     / ``assistant.set`` from :attr:`assistant` (the voice assistant switch;
     ``set`` records ``app:<app_id>`` as the source), and records ``notify.phone`` in
-    :attr:`phone_notifications` (answering ``delivered``). Anything else answers ``None`` unless a
+    :attr:`phone_notifications` (answering ``delivered``) and ``appliances.report`` /
+    ``event`` / ``signal`` in :attr:`appliance_reports` (answering ``accepted``; keys outside
+    :attr:`appliance_keys`, when set, are ``not_found``). Anything else answers ``None`` unless a
     handler is registered with :meth:`on` (``fn(payload) -> result``; raise
     :class:`FakeBroker.Error` to fail the call). With ``permissions`` (a
     list of manifest permission strings) every op is checked first under the
@@ -330,6 +335,8 @@ class FakeBroker:
         self.screen_pages = []
         self.tool_calls = []  # {"sid", "mode", "name", "args", "ok", ...} like the hub's audit events
         self.phone_notifications = []  # notify.phone payloads with the caller's "app"
+        self.appliance_keys = None  # keys this install registered; None = any key
+        self.appliance_reports = []  # appliances.* payloads with "op" and the caller's "app"
         self.handlers = {}
         self._install = install
         self._server = None
@@ -591,6 +598,8 @@ class FakeBroker:
             return self._assistant(op, p)
         elif op == "notify.phone":
             return self._notify(p)
+        elif op in ("appliances.report", "appliances.event", "appliances.signal"):
+            return self._appliances(op, p)
         elif op == "ha.registry":
             return self._registry(p.get("platform"), self._instance(p))
         elif op == "ha.get_all_states":
@@ -618,6 +627,26 @@ class FakeBroker:
             raise FakeBroker.Error("invalid", str(exc)) from None
         self.phone_notifications.append({"app": self.app_id, **note})
         return {"delivered": True}
+
+    def _appliances(self, op, p):
+        """``appliances.*``: checked like the hub does, then kept in :attr:`appliance_reports`."""
+        from . import appliances as ap
+
+        try:
+            key = ap._name("appliance key", p.get("key"), ap._KEY_RE)
+            if op == "appliances.report":
+                ap.check_values(p.get("values"))
+                ap._time("observed_at", p.get("observed_at"))
+            elif op == "appliances.event":
+                ap.Event.from_dict(p)
+            else:
+                ap.Signal.from_dict(p.get("signal"))
+        except ValueError as exc:
+            raise FakeBroker.Error("invalid", str(exc)) from None
+        if self.appliance_keys is not None and key not in self.appliance_keys:
+            raise FakeBroker.Error("not_found", f"no appliance {key!r} for this install", 404)
+        self.appliance_reports.append({"op": op.split(".", 1)[1], "app": self.app_id, **p})
+        return {"accepted": True}
 
     def _states(self, p):
         """The instance's :attr:`ha_states`, or None when the test set none."""

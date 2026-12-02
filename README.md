@@ -427,6 +427,99 @@ never raises for those, so it is safe in an `except` block. Bad arguments raise
 `ValueError`. Without a backend (unit tests) notifications are recorded in
 memory: `notify.sent()`. `FakeBroker` keeps them in `broker.phone_notifications`.
 
+## Appliances (connectors)
+
+A *connector* is an app that knows one vendor or model family of appliances
+(a heat pump water heater, a freezer). The hub owns the device connection
+(ESPHome native API first, Home Assistant as fallback) and the owner-approved
+mapping; the connector only says what the data means. It declares itself in
+its spec:
+
+```python
+PluginSpec(id="rheem_hpwh", app="rheem_hpwh", kind="connector",
+           appliance_types=("water_heater/1",), connector="rheem_hpwh.connector",
+           permissions=("appliances.report",), lifecycle="always")
+```
+
+`kind` is `"app"` (default) or `"connector"`. A connector needs
+`appliance_types` (known ids from `appliances.TYPES`) and `connector`, a module
+with two functions; an app may set neither.
+
+```python
+from bdh_sdk import appliances as ap
+
+def mapping():
+    """What the owner's mapping page must bind for each appliance."""
+    return ap.MappingSpec("esphome", "econet", roles={
+        "upper": ap.Role("sensor", "upper_tank_temperature"),
+        "alarm": ap.Role("text_sensor", "alarm_1", required=False),
+    }, freshness={"upper": 300}, default_freshness=600)
+
+def decode(appliance, snapshot):
+    """appliance: ap.ApplianceRef(key, type, name); snapshot: ap.Snapshot."""
+    upper = snapshot.states["upper"]           # ap.RoleState(state, attributes, observed_at)
+    signals = ()
+    if snapshot.states.get("alarm") and snapshot.states["alarm"].state == "S131":
+        signals = (ap.Signal("S131", ap.MAINTENANCE, ap.MAINTENANCE, True,
+                             "Routine maintenance: the air filter is due for a rinse.",
+                             howto=ap.HowTo("Clean the air filter",
+                                            ("Pull the filter out", "Rinse and dry it", "Slide it back"),
+                                            "https://example.com/manual")),)
+    return ap.Decoded(values={"upper_tank_temp": float(upper.state)}, signals=signals,
+                      observed_at=upper.observed_at)
+```
+
+- A `Role(domain, match, required=True, help="")` matches `<domain>.<match>`
+  or `<domain>.<anything>_<match>` (`role.matches(entity_id)`). `freshness`
+  is seconds per role (others get `default_freshness`); a stale required role
+  makes the verdict `unknown`.
+- An `ApplianceType` lists its sensors (`SensorDef(kind, unit, required)`,
+  kinds `bool`, `num`, `str`, `list` of strings). `water_heater/1` requires
+  `online`, `mode`, `hot_water_pct` and `upper_tank_temp`. `Decoded.values`
+  may only use the type's sensor ids, with values of their kind or `None`
+  (unavailable).
+- `Event(kind, observed_at, data={})`: something that happened (`alarm`,
+  `element_on`, `draw`...).
+- `Signal(code, family, severity, active, text, guest_text="", howto=None,
+  facts={}, explains=())`: a finding; `code` is unique per appliance and
+  `active=False` clears it. Severities, least first: `MAINTENANCE`, `CHECK`,
+  `PROBLEM`, `CRITICAL`. Families: `OFFLINE`, `VENDOR_ALARM`, `MAINTENANCE`,
+  `NOT_HEATING`, `READINESS`, `STALE` or your own (`[a-z][a-z0-9_]{0,39}`).
+  `explains` lists the families this signal is the root cause of; the hub
+  hides those behind it. Maintenance never raises the verdict above `good`
+  (`verdict_for(severity)`).
+- `HowTo(title, steps, url="")`: 1-12 steps; `url` must be `https://`.
+- Times are epoch seconds from the source, not the arrival.
+
+Every type is a frozen dataclass that validates itself (`ValueError`) and
+round-trips with `to_dict()` / `from_dict()`. `Decoded.check(type_id)` (or
+`Decoded.from_dict(d, type_id)`) checks values against a type.
+
+The hub posts each changed snapshot (debounced) to the signed
+`POST /_bdh/appliances/decode` with `{"appliance": ApplianceRef, "snapshot": Snapshot}`
+(as dicts) and gets the `Decoded` dict back: 404 when the app isn't a connector,
+400 for a bad body or a type the connector doesn't serve, 500 (traceback in the
+app's log) when `decode` raises or returns values that don't fit the type.
+`GET /_bdh/appliances/mapping` returns `mapping()` as a dict.
+
+A connector can also push on its own, e.g. from a periodic job, for appliances
+its own install registered (permission `appliances.report`):
+
+```python
+ap.report("hpwh", {"hot_water_pct": 62.0}, observed_at=ts)
+ap.event("hpwh", "draw", observed_at=ts, litres=40)
+ap.signal("hpwh", ap.Signal("T132", ap.VENDOR_ALARM, ap.PROBLEM, True,
+                            "The heating element isn't heating.", explains=(ap.NOT_HEATING,)))
+```
+
+Like `notify.phone` they return `True` when the hub took the data and `False`
+otherwise, never raising except `ValueError` for bad arguments. In a container
+they are the broker ops `appliances.report` (`{key, values, observed_at}`),
+`appliances.event` (`{key, kind, observed_at, data}`) and `appliances.signal`
+(`{key, signal}`), each answering `{"accepted": bool}`. Without a backend they
+are recorded in memory (`ap.sent()`); `FakeBroker` keeps them in
+`broker.appliance_reports` (set `broker.appliance_keys` to refuse other keys).
+
 ## Events
 
 `bdh_sdk.events` lets apps react to things happening elsewhere without talking
@@ -986,7 +1079,9 @@ and the hub proxies to it inside an iframe.
   accepted visitor to a local service (e.g. a companion bound to loopback)
   after the app has checked who may use it.
 - The hub reads tiles, status and shortcuts through `POST /_bdh/hook` and
-  relays events through `POST /_bdh/events`; `GET /_bdh/health` is unsigned.
+  relays events through `POST /_bdh/events`; a connector also answers
+  `POST /_bdh/appliances/decode` and `GET /_bdh/appliances/mapping`
+  (see [Appliances](#appliances-connectors)). `GET /_bdh/health` is unsigned.
 - `bdh/embed.js` talks to the hub shell with `postMessage` (title, resize,
   activity, navigate, toast, theme, open-overlay). `theme` sends the page's
   background colour so the hub paints it behind the frame (no white flash).

@@ -24,6 +24,9 @@ from .plugins import (
     ENTRY_POINT_GROUP,
     GUEST,
     INFO,
+    KIND_APP,
+    KIND_CONNECTOR,
+    KINDS,
     ON,
     ADMIN,
     ADMIN_ONLY,
@@ -49,7 +52,7 @@ from .provides import (
     Stat,
 )
 
-__version__ = "0.57.0"
+__version__ = "0.58.0"
 
 __all__ = [
     "__version__",
@@ -91,6 +94,9 @@ __all__ = [
     "MIN_MEMORY_MB",
     "MAX_MEMORY_MB",
     "COMPANIONS",
+    "KIND_APP",
+    "KIND_CONNECTOR",
+    "KINDS",
     "valid_permission",
     "is_admin",
     "STATS",
