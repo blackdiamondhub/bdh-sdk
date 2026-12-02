@@ -488,6 +488,12 @@ def decode(appliance, snapshot):
   hides those behind it. Maintenance never raises the verdict above `good`
   (`verdict_for(severity)`).
 - `HowTo(title, steps, url="")`: 1-12 steps; `url` must be `https://`.
+- Identity: `Decoded(identity={...})` is what the device reports about itself
+  and `MappingSpec(identity={...})` what the connector knows of every device it
+  serves (say the brand). Fields: `IDENTITY_FIELDS` = `brand`, `model`,
+  `serial`, `size`, `firmware`, each a string; blank means unknown. Report only
+  what you know; don't guess. The device's reports win over the connector's;
+  staff can edit any field on the hub. The hub shows identity to staff only.
 - Times are epoch seconds from the source, not the arrival.
 
 Every type is a frozen dataclass that validates itself (`ValueError`) and

@@ -60,6 +60,7 @@ __all__ = [
     "FAMILIES",
     "GOOD",
     "HA",
+    "IDENTITY_FIELDS",
     "LIST",
     "MAINTENANCE",
     "NOT_HEATING",
@@ -88,6 +89,7 @@ __all__ = [
     "SensorDef",
     "Signal",
     "Snapshot",
+    "check_identity",
     "check_values",
     "event",
     "get_type",
@@ -133,6 +135,9 @@ SENSOR_KINDS = (BOOL, NUM, STR, LIST)
 ESPHOME = "esphome"
 HA = "ha"
 SOURCES = (ESPHOME, HA)
+
+# What an appliance says about itself (the hub shows them to staff, never to guests).
+IDENTITY_FIELDS = ("brand", "model", "serial", "size", "firmware")
 
 MAX_TEXT = 300
 MAX_TITLE = 80
@@ -254,6 +259,25 @@ def _value(sensor, value, kind=None):
     if kind is not None and actual != kind:
         raise ValueError(f"sensor {sensor!r} must be {kind}, got {actual}")
     return value
+
+
+def check_identity(identity):
+    """``identity`` (``{field: str | None}``, fields from :data:`IDENTITY_FIELDS`) checked; a stripped copy.
+
+    Blank strings become None (unknown): say nothing rather than guess.
+    """
+    _dict("identity", identity)
+    out = {}
+    for name, value in identity.items():
+        if name not in IDENTITY_FIELDS:
+            raise ValueError(f"identity field must be one of {', '.join(IDENTITY_FIELDS)}, got {name!r}")
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"identity {name!r} must be a string or None")
+        value = (value or "").strip()
+        if len(value) > MAX_STR_VALUE:
+            raise ValueError(f"identity {name!r} is at most {MAX_STR_VALUE} characters")
+        out[name] = value or None
+    return out
 
 
 def check_values(values, type_id=None):
@@ -396,8 +420,12 @@ class MappingSpec:
     roles: dict = field(default_factory=dict, hash=False)
     freshness: dict = field(default_factory=dict, hash=False)  # role -> seconds
     default_freshness: int = 600
+    # What the connector itself knows of every device it serves (e.g. the brand); the device's own
+    # reports (Decoded.identity) win over it.
+    identity: dict = field(default_factory=dict, hash=False)
 
     def __post_init__(self):
+        object.__setattr__(self, "identity", check_identity(self.identity))
         _name("integration", self.integration)
         _text("device_model", self.device_model, MAX_TITLE)
         _dict("roles", self.roles)
@@ -425,14 +453,15 @@ class MappingSpec:
     def to_dict(self):
         return {"integration": self.integration, "device_model": self.device_model,
                 "roles": {r: s.to_dict() for r, s in self.roles.items()},
-                "freshness": dict(self.freshness), "default_freshness": self.default_freshness}
+                "freshness": dict(self.freshness), "default_freshness": self.default_freshness,
+                "identity": dict(self.identity)}
 
     @classmethod
     def from_dict(cls, d):
         _dict("mapping", d)
         roles = {r: Role.from_dict(s) for r, s in _dict("roles", _opt(d, "roles", {})).items()}
         return cls(d.get("integration"), d.get("device_model"), roles, _opt(d, "freshness", {}),
-                   d.get("default_freshness", 600))
+                   d.get("default_freshness", 600), _opt(d, "identity", {}))
 
 
 # -- what the hub sends ---------------------------------------------------------------------------
@@ -631,16 +660,20 @@ class Decoded:
 
     ``values`` uses the appliance type's sensor ids (only the ones it knows;
     None = unavailable). ``observed_at`` is when the values were true (None:
-    the newest state in the snapshot). Check against a type with :meth:`check`.
+    the newest state in the snapshot). ``identity`` is what the device reports
+    about itself (:data:`IDENTITY_FIELDS`; leave out what it doesn't say).
+    Check against a type with :meth:`check`.
     """
 
     values: dict = field(default_factory=dict, hash=False)
     events: tuple = ()
     signals: tuple = ()
     observed_at: float | None = None
+    identity: dict = field(default_factory=dict, hash=False)
 
     def __post_init__(self):
         object.__setattr__(self, "values", check_values(self.values))
+        object.__setattr__(self, "identity", check_identity(self.identity))
         events = _tuple("events", self.events)
         if not all(isinstance(e, Event) for e in events):
             raise ValueError("events must be Event objects")
@@ -661,7 +694,8 @@ class Decoded:
 
     def to_dict(self):
         return {"values": dict(self.values), "events": [e.to_dict() for e in self.events],
-                "signals": [s.to_dict() for s in self.signals], "observed_at": self.observed_at}
+                "signals": [s.to_dict() for s in self.signals], "observed_at": self.observed_at,
+                "identity": dict(self.identity)}
 
     @classmethod
     def from_dict(cls, d, type_id=None):
@@ -669,7 +703,7 @@ class Decoded:
         decoded = cls(_opt(d, "values", {}),
                       tuple(Event.from_dict(e) for e in _tuple("events", _opt(d, "events", ()))),
                       tuple(Signal.from_dict(s) for s in _tuple("signals", _opt(d, "signals", ()))),
-                      d.get("observed_at"))
+                      d.get("observed_at"), _opt(d, "identity", {}))
         return decoded.check(type_id) if type_id is not None else decoded
 
 
