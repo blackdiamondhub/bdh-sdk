@@ -68,6 +68,7 @@ __all__ = [
     "OFFLINE",
     "PROBLEM",
     "READINESS",
+    "RESERVED_SOURCES",
     "SENSOR_KINDS",
     "SEVERITIES",
     "SOURCES",
@@ -90,6 +91,7 @@ __all__ = [
     "Signal",
     "Snapshot",
     "check_identity",
+    "check_source",
     "check_values",
     "event",
     "get_type",
@@ -150,6 +152,10 @@ MAX_LIST_VALUE = 32
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
 _CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,39}")
 _TYPE_RE = re.compile(r"[a-z][a-z0-9_]{0,39}/[1-9][0-9]{0,3}")
+# A vendor source a connector reports from (``arctic``). The hub's own sources
+# and its default label for connector reports are reserved.
+_SOURCE_RE = re.compile(r"[a-z][a-z0-9_]{0,11}")
+RESERVED_SOURCES = (ESPHOME, HA, "connector")
 _KEY_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _DOMAIN_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
 _MATCH_RE = re.compile(r"[a-z0-9][a-z0-9_]{0,99}")
@@ -361,6 +367,30 @@ TYPES = _types(
         "element_on": SensorDef(BOOL),
         "setpoint": SensorDef(NUM, _C),
         "alarm_codes": SensorDef(LIST),
+    }),
+    ApplianceType("heat_pump/1", "Heat pump", {
+        "online": SensorDef(BOOL, required=True),
+        "working_mode": SensorDef(STR, required=True),
+        "operation": SensorDef(STR, required=True),
+        "compressor_on": SensorDef(BOOL),
+        "compressor_hz": SensorDef(NUM, "Hz"),
+        "supply_temp": SensorDef(NUM, _C),
+        "return_temp": SensorDef(NUM, _C),
+        "delta_t": SensorDef(NUM, "K"),
+        "inlet_temp": SensorDef(NUM, _C),
+        "outlet_temp": SensorDef(NUM, _C),
+        "tank_temp": SensorDef(NUM, _C),
+        "outdoor_temp": SensorDef(NUM, _C),
+        "setpoint": SensorDef(NUM, _C),
+        "power_w": SensorDef(NUM, "W"),
+        "heat_out_w": SensorDef(NUM, "W"),
+        "cop": SensorDef(NUM),
+        "cop_source": SensorDef(STR),
+        "flow_lpm": SensorDef(NUM, "L/min"),
+        "fan_rpm": SensorDef(NUM, "rpm"),
+        "eev_steps": SensorDef(NUM),
+        "defrost_on": SensorDef(BOOL),
+        "fault_codes": SensorDef(LIST),
     }),
 )
 
@@ -759,16 +789,31 @@ def _send(op, payload):
         return False
 
 
-def report(key, values, observed_at=None):
+def report(key, values, observed_at=None, source=None):
     """Current sensor values for appliance ``key``; True when the hub took them.
 
     ``observed_at`` defaults to now. The hub checks the values against the
-    appliance's type.
+    appliance's type. ``source`` names the connector's own vendor connection
+    (``"arctic"``) when it read the values directly; the hub records it.
     """
     _name("appliance key", key, _KEY_RE)
     payload = {"key": key, "values": check_values(values),
                "observed_at": _time("observed_at", time.time() if observed_at is None else observed_at)}
+    if source is not None:
+        payload["source"] = check_source(source)
     return _send("report", payload)
+
+
+def check_source(source):
+    """``source`` if it names a vendor connection; ``ValueError`` otherwise.
+
+    ``[a-z][a-z0-9_]{0,11}``, and not one of the hub's own sources
+    (``RESERVED_SOURCES``).
+    """
+    _name("source", source, _SOURCE_RE)
+    if source in RESERVED_SOURCES:
+        raise ValueError(f"source {source!r} is reserved")
+    return source
 
 
 def event(key, kind, observed_at=None, **data):

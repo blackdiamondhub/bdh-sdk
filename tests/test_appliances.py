@@ -153,6 +153,23 @@ class MemoryBackendTests(unittest.TestCase):
             {"op": "signal", "app": "rheem", "key": "hpwh", "signal": SIGNAL.to_dict()},
         ])
 
+    def test_report_names_its_vendor_source(self):
+        self.assertTrue(ap.report("hp1", {"operation": "defrost"}, observed_at=5, source="arctic"))
+        self.assertEqual(ap.sent()[-1]["source"], "arctic")
+        ap.report("hp1", {"online": True})
+        self.assertNotIn("source", ap.sent()[-1])
+        for bad in ("ha", "esphome", "connector", "Arctic", "a" * 13, ""):
+            with self.assertRaises(ValueError):
+                ap.report("hp1", {"online": True}, source=bad)
+
+    def test_heat_pump_type(self):
+        hp = ap.get_type("heat_pump/1")
+        self.assertEqual(hp.required, ("online", "working_mode", "operation"))
+        ap.Decoded({"online": True, "working_mode": "auto", "operation": "heating", "cop": 3.1,
+                    "fault_codes": ["E01"]}).check("heat_pump/1")
+        with self.assertRaises(ValueError):
+            ap.Decoded({"hot_water_pct": 50.0}).check("heat_pump/1")
+
     def test_bad_arguments_raise(self):
         for call in (lambda: ap.report("HP WH", {}), lambda: ap.report("hpwh", {"x": object()}),
                      lambda: ap.report("hpwh", [1]), lambda: ap.event("hpwh", "Draw"),

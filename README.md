@@ -478,7 +478,10 @@ def decode(appliance, snapshot):
   makes the verdict `unknown`.
 - An `ApplianceType` lists its sensors (`SensorDef(kind, unit, required)`,
   kinds `bool`, `num`, `str`, `list` of strings). `water_heater/1` requires
-  `online`, `mode`, `hot_water_pct` and `upper_tank_temp`. `Decoded.values`
+  `online`, `mode`, `hot_water_pct` and `upper_tank_temp`; `heat_pump/1`
+  requires `online`, `working_mode` and `operation` (plus compressor, water
+  temperatures, setpoint, power, heat out, COP, flow, fan, EEV, defrost and
+  `fault_codes`). `Decoded.values`
   may only use the type's sensor ids, with values of their kind or `None`
   (unavailable).
 - `Event(kind, observed_at, data={})`: something that happened (`alarm`,
@@ -521,9 +524,15 @@ ap.signal("hpwh", ap.Signal("T132", ap.VENDOR_ALARM, ap.PROBLEM, True,
                             "The heating element isn't heating.", explains=(ap.NOT_HEATING,)))
 ```
 
+A connector that holds its own vendor connection (design §5.2, say the Arctic
+controller's WebSocket) names it: `ap.report("hp1", values, source="arctic")`.
+The hub records it as the observation's source; `ap.check_source(name)` checks
+a name (`[a-z][a-z0-9_]{0,11}`; `esphome`, `ha` and `connector` are reserved).
+Without `source` the hub records `connector`.
+
 Like `notify.phone` they return `True` when the hub took the data and `False`
 otherwise, never raising except `ValueError` for bad arguments. In a container
-they are the broker ops `appliances.report` (`{key, values, observed_at}`),
+they are the broker ops `appliances.report` (`{key, values, observed_at, source?}`),
 `appliances.event` (`{key, kind, observed_at, data}`) and `appliances.signal`
 (`{key, signal}`), each answering `{"accepted": bool}`. Without a backend they
 are recorded in memory (`ap.sent()`); `FakeBroker` keeps them in
