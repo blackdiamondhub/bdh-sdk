@@ -430,7 +430,7 @@ memory: `notify.sent()`. `FakeBroker` keeps them in `broker.phone_notifications`
 
 A *connector* is an app that knows one vendor or model family of appliances
 (a heat pump water heater, a freezer). The hub owns the device connection
-(ESPHome native API first, Home Assistant as fallback) and the owner-approved
+(ESPHome native API first, Home Assistant as fallback) and the admin-approved
 mapping; the connector only says what the data means. It declares itself in
 its spec:
 
@@ -448,7 +448,7 @@ with two functions; an app may set neither.
 from bdh_sdk import appliances as ap
 
 def mapping():
-    """What the owner's mapping page must bind for each appliance."""
+    """What the admin's mapping page must bind for each appliance."""
     return ap.MappingSpec("esphome", "econet", roles={
         "upper": ap.Role("sensor", "upper_tank_temperature"),
         "alarm": ap.Role("text_sensor", "alarm_1", required=False),
