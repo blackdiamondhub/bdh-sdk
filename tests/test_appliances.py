@@ -117,6 +117,22 @@ class TypesTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     cls.from_dict(d)
 
+    def test_identity(self):
+        decoded = ap.Decoded({"online": True}, identity={"model": " CPROPH80 T2 ", "serial": "", "size": None})
+        self.assertEqual(decoded.identity, {"model": "CPROPH80 T2", "serial": None, "size": None})
+        spec = ap.MappingSpec("esphome", "econet", {"u": ap.Role("sensor", "u")}, identity={"brand": "Rheem"})
+        for obj in (decoded, spec):
+            with self.subTest(type(obj).__name__):
+                self.assertEqual(_roundtrip(obj), obj)
+        # Older peers send no identity at all.
+        self.assertEqual(ap.Decoded.from_dict({"values": {}}).identity, {})
+        self.assertEqual(ap.MappingSpec.from_dict({"integration": "esphome", "device_model": "x",
+                                                   "roles": {"u": {"domain": "sensor", "match": "u"}}}).identity, {})
+        for identity in ({"colour": "white"}, {"model": 80}, {"model": "x" * (ap.MAX_STR_VALUE + 1)}, ["model"]):
+            with self.subTest(identity=identity), self.assertRaises(ValueError):
+                ap.Decoded(identity=identity)
+            with self.subTest(spec=identity), self.assertRaises(ValueError):
+                ap.MappingSpec("esphome", "econet", {"u": ap.Role("sensor", "u")}, identity=identity)
 
 class MemoryBackendTests(unittest.TestCase):
     def setUp(self):
