@@ -1,0 +1,40 @@
+"""Opt-in example policy; real device work belongs in a durable background queue."""
+
+from datetime import datetime, timezone
+
+from bdh_sdk.occupancy import (
+    AWAY, DONE, HOME, OccupancyStatus, check_request, parse_arrival,
+)
+
+from . import service
+
+
+def apply(state, request_id, arrival=None):
+    check_request(state, request_id)
+    parse_arrival(arrival)
+    with service.lock:
+        saved = service.state.get("device", {})
+        handled = saved.get("occupancy_handled", [])
+        if request_id in handled:
+            return
+        # This local example needs no network I/O; one durable write is the whole action.
+        saved.update({
+            "enabled": state != AWAY,
+            "occupancy": {
+                "state": state, "request_id": request_id,
+                "updated": datetime.now(timezone.utc).isoformat(),
+            },
+            "occupancy_handled": [*handled, request_id][-100:],
+        })
+        service.state.set("device", saved)
+
+
+def status():
+    saved = service.state.get("device", {}).get("occupancy")
+    if not saved:
+        return OccupancyStatus(state=HOME, phase=DONE, detail="No occupancy request received.")
+    return OccupancyStatus(
+        state=saved["state"], request_id=saved["request_id"], phase=DONE,
+        detail="Example switch updated; no real devices connected.",
+        updated=datetime.fromisoformat(saved["updated"]),
+    )

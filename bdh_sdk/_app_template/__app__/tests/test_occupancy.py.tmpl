@@ -1,0 +1,35 @@
+from datetime import datetime
+
+from bdh_sdk.occupancy import BadRequest
+from bdh_sdk.testing import FakeBroker
+from django.test import SimpleTestCase
+
+from @@APP_ID@@ import occupancy, service
+from @@APP_ID@@.plugin import spec
+
+
+class OccupancyTests(SimpleTestCase):
+    def setUp(self):
+        self.broker = FakeBroker.for_plugin(spec, install=True).start()
+        self.addCleanup(self.broker.stop)
+
+    def test_away_home_preparing_and_duplicate_delivery(self):
+        occupancy.apply("away", "request-a")
+        self.assertFalse(service.snapshot()["enabled"])
+        occupancy.apply("home", "request-b")
+        self.assertTrue(service.snapshot()["enabled"])
+        occupancy.apply("away", "request-a")
+        self.assertTrue(service.snapshot()["enabled"])
+        self.assertEqual(occupancy.status().request_id, "request-b")
+        occupancy.apply("preparing", "request-c", "2027-01-01T10:00:00-08:00")
+        self.assertEqual(occupancy.status().state, "preparing")
+        self.assertEqual(occupancy.status().phase, "done")
+
+    def test_rejects_bad_request_and_naive_arrival_without_mutating(self):
+        for state, request_id, arrival in (
+            ("invalid", "a", None), ("home", "", None),
+            ("preparing", "b", datetime(2027, 1, 1)),
+        ):
+            with self.assertRaises(BadRequest):
+                occupancy.apply(state, request_id, arrival)
+        self.assertIsNone(occupancy.status().request_id)

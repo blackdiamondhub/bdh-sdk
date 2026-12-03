@@ -1,5 +1,62 @@
 # Hub app repo template
 
+## Generate a runnable starter
+
+With the SDK installed (or from its checkout):
+
+```sh
+python -m bdh_sdk.scaffold petkit ../bdh-app-petkit --title Petkit
+```
+
+The destination must not exist; the generator never merges into an existing
+repo. App ids are permanent, lowercase Python package names (underscores,
+not hyphens). The starter includes a harmless local example switch, a
+shared HTTP/voice service, admin-only control by default, declarative hub
+settings/secrets, homepage status, responsive UI, regression tests and
+standard CI/beta-release workflows. It is included in the SDK wheel, not
+downloaded from an independently drifting template repository.
+
+Its README is the app's acceptance checklist: explicitly review permissions,
+device discovery/capabilities, stale/offline states, uncertain actions,
+voice confirmation, occupancy, optional platform features and the complete
+release-to-catalog path. Run the generated tests before replacing the
+example. SDK CI generates and tests both variants, so the starter is
+maintained against the runtime rather than merely documented.
+
+### Home / away is optional, not forgotten
+
+Pass `--occupancy` to include the hub's home/away/preparing participation:
+
+```sh
+python -m bdh_sdk.scaffold example ../bdh-app-example --title Example --occupancy
+```
+
+This registers **both** hooks and a label, selects `lifecycle="always"`,
+and adds replay/arrival tests. The example changes only its own local state.
+For real devices, acknowledge durably, execute in a background worker,
+supersede older work, recover after restart, and report actual completion
+or partial failure. See [the occupancy contract](../README.md#home--away--preparing-occupancy).
+Do not blindly apply it to every app: pet feeding should continue while
+people are away, so Petkit intentionally omits the hooks.
+
+### Voice and admin setup are part of the baseline
+
+Every generated app offers a read-only status tool and an admin-only
+confirmed action, routed through the **same operation** as the page. Guest
+control is an explicit hub setting and is enforced on both paths. For
+physical/irreversible operations, replace verbal-only confirmation with
+the SDK's prepare-tool/single-use-draft/screen-confirmation pattern, and
+test duplicate and uncertain delivery. Do not retry non-idempotent actions.
+
+Accounts, tokens, region and device selection belong in the hub's admin
+settings; the app's normal page is for daily use. The starter declares
+`Setting`s rather than drawing a guest-accessible Settings tab. Optional
+capabilities such as speakers, push, alerts, screensaver providers or
+appliance integration require deliberate choices and minimal grants, not
+blanket enabling.
+
+## Reference layout
+
 Each hub app lives in its own repo under `blackdiamondhub` (e.g.
 `bdh-app-wifi`) and is installed into the hub as an ordinary Python package.
 The hub finds it through the `blackdiamondhub.plugins` entry point.

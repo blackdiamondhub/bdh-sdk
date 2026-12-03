@@ -1,0 +1,9 @@
+from django.urls import path
+
+from . import views
+
+urlpatterns = [
+    path("", views.index, name="@@APP_ID@@_index"),
+    path("state/", views.state, name="@@APP_ID@@_state"),
+    path("control/", views.control, name="@@APP_ID@@_control"),
+]

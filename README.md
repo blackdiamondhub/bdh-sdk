@@ -9,7 +9,11 @@ and register a `blackdiamondhub.plugins` entry point that resolves to a
 configures Django on import, so app `plugin.py` modules can use it while the
 hub's settings are still being built.
 
-See [docs/app-template.md](docs/app-template.md) for the layout of an app repo.
+Start a runnable app with `python -m bdh_sdk.scaffold petkit ../bdh-app-petkit --title Petkit`.
+The generated repo includes permission/voice tests, hub settings, responsive
+UI and beta CI/release workflows. Add `--occupancy` only when the app should
+react to home/away/preparing. See [docs/app-template.md](docs/app-template.md)
+for the starter and feature decisions.
 
 ## Install
 
@@ -850,6 +854,31 @@ with FakeBroker(permissions=["stays.read"], install=True) as broker:
     broker.stay = Stay("The Smiths", arrival, checkout)
     assert stays.current().stay.guest == "The Smiths"
 ```
+
+## Home / away / preparing (occupancy)
+
+An app can opt into the hub's occupancy orchestration by declaring
+`occupancy`, `occupancy_status` and `occupancy_label` in its `PluginSpec`.
+It must run with `lifecycle="always"`. This is separate from admin/guest
+roles, reporting a `Stay`, and acting as the vacation orchestrator.
+
+The request hook is `(state, request_id, arrival=None)`. `state` is `away`,
+`preparing` or `home`; `arrival` is an aware datetime when preparing for an
+arrival. Accept requests durably and quickly, do slow device work in a
+background worker, and make duplicate request ids harmless. New requests
+must supersede old pending work; recover pending work after restart.
+
+The status hook returns `bdh_sdk.occupancy.OccupancyStatus` from stored
+results: `state`, `request_id`, `phase` (`working`, `done`, `partial`,
+`failed`), human-readable `detail`, and an aware `updated` timestamp.
+An accepted cloud command is not proof that the devices reached the state.
+Raise `OccupancyError` to refuse a request (for example, not configured).
+
+`python -m bdh_sdk.scaffold example ../bdh-app-example --occupancy` includes
+a tested local-only example of the two hooks. Replace its policy before
+using real equipment. Decide this **explicitly** for every app: a fireplace
+may turn off while away; pet feeding normally must continue unchanged, so
+a feeder should leave the hooks out.
 
 ## Voice assistant switch
 
