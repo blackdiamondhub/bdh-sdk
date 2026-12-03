@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bdh-sdk"
-version = "0.61.0b2"
+version = "0.61.0b3"
 description = "Black Diamond Hub SDK: the plugin contract hub apps import to describe themselves to the hub."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -35,5 +35,6 @@ Homepage = "https://github.com/blackdiamondhub/bdh-sdk"
 packages = ["bdh_sdk", "bdh_sdk.runtime", "bdh_sdk.runtime.management", "bdh_sdk.runtime.management.commands"]
 
 [tool.setuptools.package-data]
-bdh_sdk = ["*.svg", "chimes/*.wav"]
+bdh_sdk = ["*.svg", "chimes/*.wav", "_app_template/**/*.tmpl",
+           "_app_template/.github/workflows/*.tmpl", "_app_template/.gitignore.tmpl"]
 "bdh_sdk.runtime" = ["templates/*.html", "templates/*/*.html", "static/bdh/*"]

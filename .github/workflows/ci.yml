@@ -28,6 +28,17 @@ jobs:
           python -m pip install --upgrade pip build
           python -m build
 
+      - name: Test starter from installed wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/starter-venv"
+          python="$RUNNER_TEMP/starter-venv/bin/python"
+          "$python" -m pip install "$(echo dist/*.whl)[runtime]"
+          cd "$RUNNER_TEMP"
+          "$python" -m bdh_sdk.scaffold sample_app generated-app --occupancy
+          cd generated-app
+          "$python" -m django test sample_app --settings=tests_settings -v 2
+          "$python" -m bdh_sdk.lint .
+
       - uses: actions/upload-artifact@v4
         with:
           name: dist
