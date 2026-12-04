@@ -4,42 +4,50 @@
  *
  *   <button type="button" class="bdh-hold" data-bdh-hold
  *           data-hold-variant="bar|round|compact"   (default bar)
- *           data-hold-ms="3000"                     (default 3000; 1500 for admin removals)
+ *           data-hold-ms="3000"                     (default 3000; compact 1500)
  *           data-hold-pending="Sending"             (label while the app works)
- *           aria-label="Press and hold to feed 2 portions">
- *       <span class="lbl">Feed 2 portions</span><span class="sub">1/4 cup</span>
+ *           data-hold-tone="danger"                 (removals)
+ *           data-hold-submit>                       (submit the button's form once on a completed hold)
+ *       <span class="lbl">Feed 2 portions</span><span class="sub">0.2 cup</span>
  *   </button>
  *
- * Round: <div class="bdh-hold-round"><button ... data-hold-variant="round">
+ * Round: <div class="bdh-hold-round"><button ... data-hold-variant="round" aria-label="Unlock front door">
  *        <svg>glyph</svg></button><span class="lbl">Front door</span></div>
  *
- * Holding the primary pointer (touch, mouse, pen) or Space/Enter for the
- * duration fires `bdh:hold` once and puts the button in `data-hold="pending"`
- * until the app reports a result with bdh.hold.state(). Letting go early,
- * sliding off (16 px slop), the page hiding or the window losing focus
- * cancels (`bdh:holdcancel`, detail.reason release|tap|slide|hidden|blur|api)
- * and the fill drains back; a quick tap also nudges the button. There is no
- * click action and no visible instruction: the fill is the affordance.
+ * Only <button> elements hold; type is forced to "button" so a tap or Enter
+ * can never submit a form. Holding the primary pointer (touch, mouse, pen) or
+ * Space/Enter for the duration fires `bdh:hold` once and puts the button in
+ * data-hold="pending" until the app reports a result. Letting go early,
+ * sliding off (16 px slop), losing the pointer, the button being removed,
+ * hidden or disabled, the page hiding or the window losing focus cancels
+ * (`bdh:holdcancel`) and the fill drains back; a quick tap also nudges the
+ * button. There is no click action and no visible instruction.
  *
- * window.bdh.hold(el, fn)                 fn(el, detail) on a completed hold; may return
- *                                         'ok'|'maybe'|'err', {state, label, sub, ...} or a
- *                                         Promise of either (a rejection shows err)
+ * window.bdh.hold(el, fn)                 bind fn(el, detail) as the button's action (one per
+ *                                         button; a second call replaces it, null unbinds).
+ *                                         fn returns 'ok'|'maybe'|'err'|'idle',
+ *                                         {state, label, sub, ...} or a Promise of either.
+ *                                         A throw/rejection or no valid result shows 'maybe'.
  * window.bdh.hold.state(el, state, opts)  state: idle|pending|ok|maybe|err;
  *                                         opts: label, sub, reset (ms, 0 = stay), toast
+ * window.bdh.hold.label(el, label, sub)   change the idle label (kept through pending/results;
+ *                                         cancels a hold in progress)
+ * window.bdh.hold.submit(el)              submit el's form once, with el as the submitter
  * window.bdh.hold.cancel([el])            cancel a hold in progress (all when no el)
  *
- * Plain ES5-ish code and CSS: the kiosk is an Android 9 WebView.
+ * ES5 and conservative CSS: the kiosk is an Android 9 WebView.
  */
 (function () {
     'use strict';
     var bdh = window.bdh = window.bdh || {};
     if (bdh.hold) return;
 
-    var SLOP_PX = 16, TAP_MS = 600, TAP_MIN = 0.12, NUDGE_MS = 400, OK_RESET_MS = 5000;
-    var DEFAULT_MS = 3000, MIN_MS = 300;
+    var SLOP_PX = 16, TAP_MS = 600, TAP_MIN = 0.12, NUDGE_MS = 400, OK_RESET_MS = 5000, LIVE_MS = 50;
+    var DEFAULT_MS = 3000, COMPACT_MS = 1500, MIN_MS = 300;
     var RING_C = 289.03; // 2 * PI * 46, the ring circle's circumference in its viewBox
     var STATES = {idle: 1, holding: 1, pending: 1, ok: 1, maybe: 1, err: 1};
     var RESULTS = {ok: 1, maybe: 1, err: 1};
+    var OUTCOMES = {idle: 1, ok: 1, maybe: 1, err: 1};
     var LABELS = {pending: 'Sending', ok: 'Done', maybe: 'No reply', err: 'Failed'};
     var TOAST_LEVEL = {ok: 'success', maybe: 'warning', err: 'error', pending: 'info'};
     var ICONS = {
@@ -48,9 +56,13 @@
         maybe: '<path d="M12 5v9.5"/><path d="M12 19v.01"/>',
         err: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>'
     };
+    var HINT_ID = 'bdh-hold-hint';
     var active = [];
 
     function now() { return window.performance && performance.now ? performance.now() : Date.now(); }
+    function warn(msg) { if (window.console && console.warn) console.warn('bdh.hold: ' + msg); }
+    function esc(s) { var d = document.createElement('span'); d.textContent = s; return d.innerHTML; }
+    function byRef(el) { return typeof el === 'string' ? document.querySelector(el) : el; }
 
     function iconHTML(state) {
         return '<svg class="bdh-hold-ico bdh-hold-ico-' + state + '" viewBox="0 0 24 24" aria-hidden="true" ' +
@@ -65,12 +77,54 @@
 
     function holdMs(el) {
         var ms = parseInt(el.getAttribute('data-hold-ms'), 10);
-        return isNaN(ms) ? DEFAULT_MS : Math.max(MIN_MS, ms);
+        if (isNaN(ms)) return variant(el) === 'compact' ? COMPACT_MS : DEFAULT_MS;
+        return Math.max(MIN_MS, ms);
     }
 
-    function setup(el) {
-        if (!el.getAttribute('data-hold') || !STATES[el.getAttribute('data-hold')]) el.setAttribute('data-hold', 'idle');
+    // One polite status line for results and a shared, hidden "Press and hold"
+    // description, both created up front so the first update is announced.
+    var live = null, liveTimer = 0;
+    function ensureLive() {
+        if (live || !document.body) return live;
+        var box = document.createElement('div');
+        box.className = 'bdh-hold-live';
+        box.innerHTML = '<span id="' + HINT_ID + '">Press and hold</span>';
+        live = document.createElement('span');
+        live.setAttribute('role', 'status');
+        live.setAttribute('aria-live', 'polite');
+        box.appendChild(live);
+        document.body.appendChild(box);
+        return live;
+    }
+    // The latest call wins: a vetoed or quickly replaced state is never read out.
+    function announce(text) {
+        clearTimeout(liveTimer);
+        liveTimer = 0;
+        if (!text || !ensureLive()) return;
+        live.textContent = '';
+        liveTimer = setTimeout(function () { liveTimer = 0; live.textContent = text; }, LIVE_MS);
+    }
+
+    function setup(el, r) {
+        if (el.tagName !== 'BUTTON') {
+            r.bad = true;
+            warn('data-bdh-hold needs a <button>; this ' + el.tagName.toLowerCase() + ' will not hold');
+            return;
+        }
+        if ((el.getAttribute('type') || '').toLowerCase() !== 'button') {
+            if (el.form) warn('hold button set to type="button"; use data-hold-submit to submit its form');
+            el.setAttribute('type', 'button');
+        }
+        // A fresh record starts idle, even if the markup was cloned from a live button.
+        el.setAttribute('data-hold', 'idle');
+        el.removeAttribute('aria-busy');
+        el.classList.remove('bdh-hold-nudge');
         if (!el.classList.contains('bdh-hold')) el.classList.add('bdh-hold');
+        ensureLive();
+        var desc = el.getAttribute('aria-describedby') || '';
+        if ((' ' + desc + ' ').indexOf(' ' + HINT_ID + ' ') < 0) {
+            el.setAttribute('aria-describedby', desc ? desc + ' ' + HINT_ID : HINT_ID);
+        }
         if (variant(el) === 'round') {
             if (!el.querySelector('.bdh-hold-ring')) {
                 el.insertAdjacentHTML('afterbegin',
@@ -85,9 +139,10 @@
 
     function rec(el) {
         if (!el._bdhHold) {
-            el._bdhHold = {el: el, timer: 0, t0: 0, ms: DEFAULT_MS, source: '', pointer: null, key: false,
-                           saved: null, resetTimer: 0, nudgeTimer: 0};
-            setup(el);
+            el._bdhHold = {el: el, timer: 0, t0: 0, ms: DEFAULT_MS, source: '', pointer: null, key: null,
+                           saved: null, resetTimer: 0, nudgeTimer: 0, gen: 0, op: 0, fn: null,
+                           bad: false, submitted: false, allowClick: false};
+            setup(el, el._bdhHold);
         }
         return el._bdhHold;
     }
@@ -110,6 +165,17 @@
         return p && p.classList && p.classList.contains('bdh-hold-round') ? p : null;
     }
 
+    // Can this button act right now? Checked before a hold starts, while it
+    // runs (DOM changes) and again at the moment it completes.
+    function eligible(el) {
+        if (!document.documentElement.contains(el)) return false;
+        if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+        if (el.matches(':disabled')) return false; // a disabled <fieldset> ancestor
+        if (el.closest('[hidden],[inert],[aria-disabled="true"]')) return false;
+        if (!el.getClientRects().length) return false; // display:none here or above
+        return !document.hidden;
+    }
+
     function fire(el, type, detail) {
         var ev;
         try {
@@ -119,20 +185,6 @@
             ev.initCustomEvent(type, true, true, detail || {});
         }
         return el.dispatchEvent(ev);
-    }
-
-    var live = null;
-    function announce(text) {
-        if (!text || !document.body) return;
-        if (!live) {
-            live = document.createElement('div');
-            live.className = 'bdh-hold-live';
-            live.setAttribute('role', 'status');
-            live.setAttribute('aria-live', 'polite');
-            document.body.appendChild(live);
-        }
-        live.textContent = '';
-        setTimeout(function () { live.textContent = text; }, 50);
     }
 
     // Progress shown without animation (p 0..1), then handed back to the CSS,
@@ -152,18 +204,13 @@
         if (prg) { prg.style.transition = ''; prg.style.strokeDashoffset = ''; }
     }
 
+    // Only aria-busy is ours; aria-disabled always belongs to the app.
     function mark(el, state) {
         el.setAttribute('data-hold', state);
         var h = host(el);
         if (h && h !== el) h.setAttribute('data-hold', state);
-        if (state === 'pending') {
-            el.setAttribute('aria-busy', 'true');
-            el.setAttribute('aria-disabled', 'true');
-            el._bdhHoldAriaDisabled = true;
-        } else {
-            el.removeAttribute('aria-busy');
-            if (el._bdhHoldAriaDisabled) { el.removeAttribute('aria-disabled'); el._bdhHoldAriaDisabled = false; }
-        }
+        if (state === 'pending') el.setAttribute('aria-busy', 'true');
+        else el.removeAttribute('aria-busy');
     }
 
     function untrack(r) {
@@ -194,6 +241,8 @@
             if (sub) {
                 if (r.saved.sub === null) sub.parentNode.removeChild(sub);
                 else sub.innerHTML = r.saved.sub;
+            } else if (r.saved.sub) {
+                setText(h, 'sub', '').innerHTML = r.saved.sub;
             }
         }
         r.saved = null;
@@ -202,7 +251,7 @@
     function setText(h, cls, text) {
         if (!h) return null;
         var node = h.querySelector('.' + cls);
-        if (!node && text) {
+        if (!node && text != null) {
             node = document.createElement('span');
             node.className = cls;
             var lbl = h.querySelector('.lbl');
@@ -213,12 +262,26 @@
         return node;
     }
 
-    function setState(el, state, opts) {
-        if (typeof el === 'string') el = document.querySelector(el);
-        if (!el || !STATES[state] || state === 'holding') return el;
+    function releasePointer(r) {
+        var id = r.pointer;
+        r.pointer = null;
+        if (id === null) return;
+        try { if (r.el.hasPointerCapture(id)) r.el.releasePointerCapture(id); } catch (e) { /* gone */ }
+    }
+
+    function stopTimer(r) {
+        clearTimeout(r.timer);
+        r.timer = 0;
+        releasePointer(r);
+        r.key = null;
+        untrack(r);
+    }
+
+    function apply(el, state, opts) {
         opts = opts || {};
         var r = rec(el);
-        if (r.timer) { clearTimeout(r.timer); r.timer = 0; r.pointer = null; r.key = false; untrack(r); }
+        r.gen++;
+        if (r.timer) stopTimer(r);
         clearTimeout(r.resetTimer);
         r.resetTimer = 0;
         var h = host(el);
@@ -231,6 +294,8 @@
             freeze(el, 0);
             mark(el, 'idle');
             unfreeze(el);
+            r.submitted = false;
+            announce(null);
             return el;
         }
 
@@ -250,25 +315,45 @@
             var lbl = setText(h, 'lbl', label);
             if (lbl) lbl.insertAdjacentHTML('afterbegin', iconHTML(state));
         }
-        setText(h, 'sub', sub);
+        if (subNode || sub) setText(h, 'sub', sub);
         mark(el, state);
-        announce(sub ? label + '. ' + sub : label);
+        var spoken = sub ? label + '. ' + sub : label;
+        if (opts.silent) announce(null); else announce(spoken);
 
-        if (opts.toast && bdh.toast) bdh.toast(opts.toast, opts.toastLevel || TOAST_LEVEL[state]);
+        if (opts.toast && bdh.toast) {
+            bdh.toast(opts.toast === true ? spoken : String(opts.toast), opts.toastLevel || TOAST_LEVEL[state]);
+        }
         var reset = opts.reset != null ? Number(opts.reset) : state === 'ok' ? OK_RESET_MS : 0;
-        if (RESULTS[state] && reset > 0) r.resetTimer = setTimeout(function () { setState(el, 'idle'); }, reset);
+        if (RESULTS[state] && reset > 0) {
+            var g = r.gen;
+            r.resetTimer = setTimeout(function () { if (r.gen === g) apply(el, 'idle'); }, reset);
+        }
         return el;
     }
 
+    // Public: an app-set state supersedes any action still running for this
+    // button, so its late result can't overwrite it.
+    function setState(el, state, opts) {
+        el = byRef(el);
+        if (!el || !STATES[state] || state === 'holding') return el;
+        var r = rec(el);
+        if (r.bad) return el;
+        r.op++;
+        return apply(el, state, opts);
+    }
+
     function start(el, source) {
-        var r = rec(el), s = el.getAttribute('data-hold');
-        if (r.timer || s === 'pending') return false;
-        if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+        var r = rec(el);
+        if (r.bad || r.timer || el.getAttribute('data-hold') === 'pending' || !eligible(el)) return false;
+        var g = ++r.gen;
         if (!fire(el, 'bdh:holdstart', {source: source})) return false;
-        if (RESULTS[s]) setState(el, 'idle');
+        // A holdstart listener may have disabled, removed, cancelled or set a state.
+        if (r.gen !== g || r.timer || el.getAttribute('data-hold') === 'pending' || !eligible(el)) return false;
+        if (RESULTS[el.getAttribute('data-hold')]) apply(el, 'idle');
         r.ms = holdMs(el);
         r.source = source;
         r.t0 = now();
+        r.gen++;
         el.style.setProperty('--bdh-hold-ms', r.ms + 'ms');
         clearTimeout(r.nudgeTimer);
         el.classList.remove('bdh-hold-nudge');
@@ -283,9 +368,8 @@
     function cancel(el, reason) {
         var r = el && el._bdhHold;
         if (!r || !r.timer) return;
-        clearTimeout(r.timer);
-        r.timer = 0; r.pointer = null; r.key = false;
-        untrack(r);
+        stopTimer(r);
+        r.gen++;
         var elapsed = now() - r.t0;
         var tap = reason === 'release' && elapsed < TAP_MS;
         var p = Math.min(1, Math.max(0, elapsed / r.ms));
@@ -303,10 +387,40 @@
         // Timers can fire early (touch, throttling); only a full hold counts.
         var left = r.ms - (now() - r.t0);
         if (left > 0) { r.timer = setTimeout(function () { due(el); }, left); return; }
-        r.timer = 0; r.pointer = null; r.key = false;
-        untrack(r);
-        setState(el, 'pending');
-        if (!fire(el, 'bdh:hold', {source: r.source, ms: r.ms})) setState(el, 'idle');
+        if (!eligible(el)) { cancel(el, 'invalid'); return; }
+        stopTimer(r);
+        var op = ++r.op;
+        var detail = {source: r.source, ms: r.ms};
+        apply(el, 'pending', {silent: true});
+        var go = fire(el, 'bdh:hold', detail);
+        // A bdh:hold listener that set a state (or removed the button) owns the result.
+        if (r.op !== op || el.getAttribute('data-hold') !== 'pending') return;
+        if (!go || !document.documentElement.contains(el)) { apply(el, 'idle'); return; }
+        announce(el.getAttribute('data-hold-pending') || LABELS.pending);
+        if (el.hasAttribute('data-hold-submit')) submit(el);
+        if (r.fn) invoke(el, r, op, detail);
+    }
+
+    function invoke(el, r, op, detail) {
+        var out;
+        try { out = r.fn(el, detail); } catch (e) { finish(el, op, e, true); return; }
+        if (out && typeof out.then === 'function') {
+            out.then(function (v) { finish(el, op, v); }, function (e) { finish(el, op, e, true); });
+        } else {
+            finish(el, op, out);
+        }
+    }
+
+    // Apply a managed action's result, unless something newer owns the button.
+    // A failure or an unusable result can still mean the action happened, so
+    // it shows 'maybe' ("No reply"), never a definite failure.
+    function finish(el, op, value, failed) {
+        var r = el._bdhHold;
+        if (!r || r.op !== op || el.getAttribute('data-hold') !== 'pending') return;
+        if (typeof value === 'string' && OUTCOMES[value]) { apply(el, value); return; }
+        if (value && typeof value === 'object' && OUTCOMES[value.state]) { apply(el, value.state, value); return; }
+        warn(failed ? 'action failed; showing "maybe"' : 'action returned no result; showing "maybe"');
+        apply(el, 'maybe');
     }
 
     function cancelAll(reason) {
@@ -314,38 +428,70 @@
         for (var i = 0; i < list.length; i++) cancel(list[i].el, reason);
     }
 
-    function finish(el, value, failed) {
-        if (failed) {
-            if (window.console) console.error(value);
-            setState(el, 'err', value && value.label ? value : {});
-            return;
+    function checkActive() {
+        var list = active.slice();
+        for (var i = 0; i < list.length; i++) if (!eligible(list[i].el)) cancel(list[i].el, 'invalid');
+    }
+
+    // Submit the button's form once (name/value included, submit listeners and
+    // validation run), with the button briefly a real submit button.
+    function submit(el) {
+        el = byRef(el);
+        if (!el || el.tagName !== 'BUTTON' || !el.form) return false;
+        var r = rec(el);
+        if (r.submitted) return false;
+        r.submitted = true;
+        r.allowClick = true;
+        el.setAttribute('type', 'submit');
+        try { el.click(); } finally {
+            el.setAttribute('type', 'button');
+            r.allowClick = false;
         }
-        if (typeof value === 'string') setState(el, value);
-        else if (value && value.state) setState(el, value.state, value);
+        return true;
     }
 
     function hold(el, fn) {
-        if (typeof el === 'string') el = document.querySelector(el);
+        el = byRef(el);
         if (!el) return el;
-        rec(el);
-        if (typeof fn === 'function') {
-            el.addEventListener('bdh:hold', function (e) {
-                var out;
-                try { out = fn(el, e.detail); } catch (err) { finish(el, err, true); return; }
-                if (out && typeof out.then === 'function') {
-                    out.then(function (v) { finish(el, v); }, function (err) { finish(el, err, true); });
-                } else if (out !== undefined) {
-                    finish(el, out);
-                }
-            });
-        }
+        var r = rec(el);
+        if (fn === null) r.fn = null;
+        else if (typeof fn === 'function') r.fn = fn;
         return el;
     }
     hold.state = setState;
     hold.cancel = function (el) {
-        if (typeof el === 'string') el = document.querySelector(el);
-        if (el) cancel(el, 'api'); else cancelAll('api');
+        el = byRef(el);
+        if (el) {
+            var r = rec(el);
+            r.gen++; // also stops a hold that a holdstart listener is about to start
+            cancel(el, 'api');
+        } else {
+            cancelAll('api');
+        }
     };
+    hold.label = function (el, label, sub) {
+        el = byRef(el);
+        if (!el) return el;
+        var r = rec(el);
+        if (r.timer) cancel(el, 'changed');
+        if (r.saved) {
+            if (label != null) r.saved.lbl = esc(String(label));
+            if (sub !== undefined) r.saved.sub = sub === null ? null : esc(String(sub));
+        } else {
+            var h = host(el);
+            if (label != null) setText(h, 'lbl', String(label));
+            if (sub !== undefined) {
+                if (sub === null) {
+                    var s = h && h.querySelector('.sub');
+                    if (s) s.parentNode.removeChild(s);
+                } else {
+                    setText(h, 'sub', String(sub));
+                }
+            }
+        }
+        return el;
+    };
+    hold.submit = submit;
     hold.upgrade = upgrade;
     bdh.hold = hold;
 
@@ -356,37 +502,50 @@
         if (!el) return;
         var r = rec(el);
         e.preventDefault(); // no focus steal, text selection or compat mouse events
-        if (e.button !== 0 || !e.isPrimary || r.pointer !== null || r.key) return;
+        // Only one primary pointer drives a hold; extra fingers and buttons are ignored.
+        if (r.bad || e.button !== 0 || !e.isPrimary || r.pointer !== null || r.key) return;
         if (!start(el, 'pointer')) return;
         r.pointer = e.pointerId;
-        try { el.setPointerCapture(e.pointerId); } catch (err) { /* synthetic or gone */ }
+        try { el.setPointerCapture(e.pointerId); } catch (err) { /* synthetic: pointerout covers it */ }
     }, true);
 
-    // Touch captures the pointer, so pointerleave never fires: check the
-    // pointer is still over the button.
-    document.addEventListener('pointermove', function (e) {
-        var list = active.slice();
-        for (var i = 0; i < list.length; i++) {
-            var r = list[i];
-            if (r.pointer === null || e.pointerId !== r.pointer) continue;
-            var b = r.el.getBoundingClientRect();
-            if (e.clientX < b.left - SLOP_PX || e.clientX > b.right + SLOP_PX ||
-                e.clientY < b.top - SLOP_PX || e.clientY > b.bottom + SLOP_PX) cancel(r.el, 'slide');
-        }
-    }, true);
-
-    function released(e) {
-        var list = active.slice();
-        for (var i = 0; i < list.length; i++) {
-            if (list[i].pointer !== null && list[i].pointer === e.pointerId) cancel(list[i].el, 'release');
-        }
+    function holdOf(e) {
+        for (var i = 0; i < active.length; i++) if (active[i].pointer === e.pointerId) return active[i];
+        return null;
     }
-    document.addEventListener('pointerup', released, true);
-    document.addEventListener('pointercancel', released, true);
-    document.addEventListener('lostpointercapture', released, true);
+
+    // With capture (touch, mouse) the pointer never "leaves", so check it is
+    // still over the button, with some slop for a wobbly finger.
+    document.addEventListener('pointermove', function (e) {
+        var r = holdOf(e);
+        if (!r) return;
+        var b = r.el.getBoundingClientRect();
+        if (e.clientX < b.left - SLOP_PX || e.clientX > b.right + SLOP_PX ||
+            e.clientY < b.top - SLOP_PX || e.clientY > b.bottom + SLOP_PX) cancel(r.el, 'slide');
+    }, true);
+    // Without capture: leaving the button, or the page/frame altogether.
+    document.addEventListener('pointerout', function (e) {
+        var r = holdOf(e);
+        if (!r) return;
+        var to = e.relatedTarget;
+        if (to && to.nodeType === 1 && r.el.contains(to)) return;
+        if (r.el.hasPointerCapture && r.el.hasPointerCapture(e.pointerId)) return;
+        cancel(r.el, 'slide');
+    }, true);
+    document.addEventListener('pointerup', function (e) {
+        var r = holdOf(e);
+        if (r) cancel(r.el, 'release');
+    }, true);
+    function interrupted(e) {
+        var r = holdOf(e);
+        if (r) cancel(r.el, 'cancel');
+    }
+    document.addEventListener('pointercancel', interrupted, true);
+    document.addEventListener('lostpointercapture', interrupted, true);
 
     document.addEventListener('click', function (e) {
-        if (!holdFrom(e.target)) return;
+        var el = holdFrom(e.target);
+        if (!el || (el._bdhHold && el._bdhHold.allowClick)) return;
         e.preventDefault();
         e.stopPropagation();
     }, true);
@@ -394,22 +553,27 @@
         if (holdFrom(e.target)) e.preventDefault();
     }, true);
 
-    function isHoldKey(e) { return e.key === ' ' || e.key === 'Enter' || e.key === 'Spacebar'; }
+    function holdKey(e) {
+        if (e.key === ' ' || e.key === 'Spacebar') return ' ';
+        return e.key === 'Enter' ? 'Enter' : null;
+    }
     document.addEventListener('keydown', function (e) {
-        if (!isHoldKey(e)) return;
+        var k = holdKey(e);
+        if (!k) return;
         var el = holdFrom(e.target);
         if (!el) return;
         e.preventDefault();
         var r = rec(el);
         if (e.repeat || r.key || r.pointer !== null) return;
-        if (start(el, 'key')) r.key = true;
+        if (start(el, 'key')) r.key = k;
     }, true);
     document.addEventListener('keyup', function (e) {
-        if (!isHoldKey(e)) return;
+        var k = holdKey(e);
+        if (!k) return;
         var el = holdFrom(e.target);
         if (!el) return;
         e.preventDefault();
-        if (el._bdhHold && el._bdhHold.key) cancel(el, 'release');
+        if (el._bdhHold && el._bdhHold.key === k) cancel(el, 'release');
     }, true);
     document.addEventListener('focusout', function (e) {
         var el = holdFrom(e.target);
@@ -421,6 +585,7 @@
     window.addEventListener('blur', function () { cancelAll('blur'); });
 
     function ready() {
+        ensureLive();
         upgrade(document);
         if (window.MutationObserver && document.body) {
             new MutationObserver(function (records) {
@@ -428,7 +593,12 @@
                     var added = records[i].addedNodes;
                     for (var j = 0; j < added.length; j++) if (added[j].nodeType === 1) upgrade(added[j]);
                 }
-            }).observe(document.body, {childList: true, subtree: true});
+                // A button removed, hidden or disabled mid-hold stops at once.
+                if (active.length) checkActive();
+            }).observe(document.documentElement, {
+                childList: true, subtree: true, attributes: true,
+                attributeFilter: ['disabled', 'aria-disabled', 'hidden', 'inert', 'style', 'class']
+            });
         }
     }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ready);
