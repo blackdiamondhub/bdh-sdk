@@ -323,6 +323,44 @@ class InstalledTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             assistant.set_enabled("off")
 
+    def test_lifecycle_holds_and_wakes(self):
+        from datetime import datetime, timedelta, timezone
+
+        from bdh_sdk import lifecycle
+
+        self.broker.permissions = []  # no permission needed
+        soon = datetime.now(timezone.utc) + timedelta(minutes=5)
+        lifecycle.hold("timer:1", soon, "x" * 500)
+        self.assertEqual(self.broker.holds["timer:1"], {"until": soon, "reason": "x" * lifecycle.MAX_REASON})
+        lifecycle.hold("timer:1", soon - timedelta(hours=1))  # a past time clears it
+        self.assertEqual(self.broker.holds, {})
+        lifecycle.hold("timer:2", soon)
+        lifecycle.release("timer:2")
+        lifecycle.release("timer:2")
+        self.assertEqual(self.broker.holds, {})
+
+        lifecycle.wake_at("flight:AC1", soon, "boarding")
+        self.assertEqual(self.broker.wakes["flight:AC1"]["at"], soon)
+        lifecycle.cancel_wake("flight:AC1")
+        self.assertEqual(self.broker.wakes, {})
+
+        with self.assertRaises(TypeError):
+            lifecycle.hold("k", soon.replace(tzinfo=None))
+        with self.assertRaises(TypeError):
+            lifecycle.wake_at("k", "2030-01-01T00:00:00Z")
+        with self.assertRaises(rpc.BrokerError):
+            lifecycle.hold("../x", soon)
+
+    def test_lifecycle_without_a_broker_does_nothing(self):
+        from datetime import datetime, timezone
+
+        from bdh_sdk import lifecycle
+
+        rpc.uninstall()
+        lifecycle.hold("k", datetime(2030, 1, 1, tzinfo=timezone.utc))
+        lifecycle.release("k")
+        self.assertEqual(self.broker.holds, {})
+
     def test_assistant_status_on_old_hub(self):
         from bdh_sdk import assistant, testing
 
