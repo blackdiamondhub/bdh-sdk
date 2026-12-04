@@ -4,7 +4,8 @@ Grants use the manifest permission grammar (``bdh_sdk.plugins.valid_permission``
 ``ha.read:<entity glob>``, ``ha.call:<domain>.<service|*>``,
 ``events.publish:<topic pattern>``, ``events.subscribe:<topic pattern>``,
 ``alerts``, ``speakers``, ``media``, ``displays.read``, ``stays.read``, ``tools``, ``assistant.control``,
-``notify.phone``, ``prefs.read``, ``appliances.report``, plus the admin-only ``ha.ws``.
+``notify.phone``, ``prefs.read``, ``appliances.report``, ``reads:<contract id>``
+(read a typed dataset, see ``bdh_sdk.contracts``), plus the admin-only ``ha.ws``.
 
 The hub broker and :class:`bdh_sdk.testing.FakeBroker` both use these, so an
 app's tests refuse exactly what the hub would.

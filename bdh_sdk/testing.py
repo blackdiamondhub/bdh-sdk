@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 __all__ = ["FakeBroker", "PluginImportError", "assert_plugin_importable", "probe_plugin_import"]
 
@@ -267,7 +268,13 @@ class FakeBroker:
     :attr:`app_id` as the caller (set it to act as another app): declare
     shares with :meth:`set_manifest_shares`, grant them with
     :meth:`grant_share` / :meth:`revoke_share`; notifications land in
-    :attr:`share_events` as ``(recipient, topic, payload)``. It answers
+    :attr:`share_events` as ``(recipient, topic, payload)``. Contract shares
+    (:mod:`bdh_sdk.contracts`) follow the hub too: only the contract's
+    allowed providers (or :attr:`contract_providers`) may publish, data is
+    validated, a second publish within :attr:`contract_publish_interval`
+    seconds is ``rate_limited``, and consumers read them by their
+    ``reads:<contract>`` permission (seeded from ``permissions``; change with
+    :meth:`grant_read` / :meth:`revoke_read`), never by :meth:`grant_share`. It answers
     ``speakers.list`` / ``devices`` / ``announce`` / ``play`` from
     :attr:`speakers` (``speakers.devices`` dicts: ``id``, ``legacy_id``,
     ``name``, ``kind``, ``caps``, ``online``) with the hub's per-speaker
@@ -319,6 +326,13 @@ class FakeBroker:
         self.share_blobs = {}  # (owner, sha256) -> {"mime", "size", "data"}
         self.share_revisions = {}  # (provider, name) -> [{"revision", "main", "attachments", "updated"}]
         self.share_grants = set()  # (consumer, provider, name)
+        # app_id -> contract ids it holds reads:<contract> for
+        self.contract_reads = {app_id: {perm[len("reads:"):] for perm in self.permissions or ()
+                                        if perm.startswith("reads:")}}
+        self.contract_providers = {}  # contract id -> allowed provider app ids (default: bdh_sdk.contracts)
+        self.contract_publish_interval = 60.0
+        self.app_titles = {}  # app_id -> title shown as a share's provider_title
+        self._share_rev_seq = 0
         self.share_events = []  # (recipient app_id, topic, payload)
         self.heartbeats = {}  # ip -> aware datetime of its last heartbeat (displays.status)
         self.ready_since = None  # aware datetime; None means "when the FakeBroker was made"
@@ -393,7 +407,8 @@ class FakeBroker:
     def set_manifest_shares(self, app_id, shares):
         """Declare ``app_id``'s shares, as its ``PluginSpec.shares`` would."""
         self.share_manifests[app_id] = [
-            {"name": s["name"], "type": s["type"], "title": s.get("title", s["name"])}
+            {"name": s["name"], "type": s["type"], "title": s.get("title", s["name"]),
+             "contract": s.get("contract")}
             for s in shares
         ]
 
@@ -403,6 +418,28 @@ class FakeBroker:
 
     def revoke_share(self, consumer, provider, name):
         self.share_grants.discard((consumer, provider, name))
+
+    def grant_read(self, consumer, contract):
+        """Give ``consumer`` the ``reads:<contract>`` permission."""
+        self.contract_reads.setdefault(consumer, set()).add(contract)
+
+    def revoke_read(self, consumer, contract):
+        self.contract_reads.get(consumer, set()).discard(contract)
+
+    def _contract_allowed(self, contract, provider):
+        from . import contracts
+        if contract in self.contract_providers:
+            return provider in self.contract_providers[contract]
+        known = contracts.CONTRACTS.get(contract)
+        return known is not None and provider in known.providers
+
+    def _may_open(self, consumer, provider, decl):
+        if provider == consumer:
+            return True
+        if decl is not None and decl.get("contract"):
+            return (decl["contract"] in self.contract_reads.get(consumer, ())
+                    and self._contract_allowed(decl["contract"], provider))
+        return (consumer, provider, decl["name"] if decl else None) in self.share_grants
 
     def add_tool(self, tool, fn, *, name=None):
         """Offer ``tool`` (a :class:`bdh_sdk.tools.Tool`) to assistant sessions.
@@ -789,8 +826,8 @@ class FakeBroker:
 
     # Shares: the hub's rules (bdh_sdk.shares), kept in memory. The caller is
     # always this broker's app_id; change it to act as another app.
-    SHARE_TYPES = {"text/calendar": 2 * 1024 * 1024, "image/jpeg": None,
-                   "image/png": None, "image/webp": None}
+    SHARE_TYPES = {"text/calendar": 2 * 1024 * 1024, "application/json": 1024 * 1024,
+                   "image/jpeg": None, "image/png": None, "image/webp": None}
     SHARE_MAX_BLOB = 6 * 1024 * 1024
     SHARE_QUOTA = 50 * 1024 * 1024
     SHARE_MAX_ATTACHMENTS = 200
@@ -822,11 +859,11 @@ class FakeBroker:
             limit = self.SHARE_TYPES[mime] or self.SHARE_MAX_BLOB
             if len(data) > min(limit, self.SHARE_MAX_BLOB):
                 raise FakeBroker.Error("too_large", "blob too large")
-            if mime == "text/calendar":
+            if mime in ("text/calendar", "application/json"):
                 try:
                     data.decode("utf-8")
                 except UnicodeDecodeError:
-                    raise FakeBroker.Error("invalid", "text/calendar must be UTF-8") from None
+                    raise FakeBroker.Error("invalid", f"{mime} must be UTF-8") from None
             sha = hashlib.sha256(data).hexdigest()
             if (me, sha) not in self.share_blobs:
                 used = sum(b["size"] for (o, _), b in self.share_blobs.items() if o == me)
@@ -853,16 +890,25 @@ class FakeBroker:
                 if blob is None or not blob["mime"].startswith("image/"):
                     raise FakeBroker.Error("invalid", f"attachment {key!r} must be your own image blob")
             revs = self.share_revisions.setdefault((me, name), [])
+            contract = decl.get("contract")
+            if contract:
+                self._check_contract_publish(me, contract, main["data"], atts, revs)
             current = revs[-1]["revision"] if revs else 0
             expected = p.get("expected_revision")
             if expected is not None and expected != current:
                 raise FakeBroker.Error("invalid", f"conflict: revision is {current}, not {expected}")
-            revs.append({"revision": current + 1, "main": p["main"], "attachments": dict(atts),
-                         "updated": datetime.now(timezone.utc).isoformat()})
+            self._share_rev_seq += 1
+            revs.append({"revision": current + 1, "rev": self._share_rev_seq, "main": p["main"],
+                         "attachments": dict(atts), "updated": datetime.now(timezone.utc).isoformat(),
+                         "at": time.monotonic()})
             del revs[:-self.SHARE_KEEP]
             payload = {"provider": me, "name": name, "revision": current + 1}
-            recipients = [me] + sorted(c for c, pr, n in self.share_grants
-                                       if pr == me and n == name and c != me)
+            if contract:
+                payload.update(contract=contract, rev=self._share_rev_seq)
+                consumers = (c for c, read in self.contract_reads.items() if contract in read)
+            else:
+                consumers = (c for c, pr, n in self.share_grants if pr == me and n == name)
+            recipients = [me] + sorted(c for c in set(consumers) if c != me)
             for app in recipients:
                 self.share_events.append((app, f"_shares/{me}/{name}", payload))
             return {"revision": current + 1}
@@ -870,30 +916,50 @@ class FakeBroker:
             out = []
             for provider, decls in sorted(self.share_manifests.items()):
                 for decl in decls:
-                    if provider != me and (me, provider, decl["name"]) not in self.share_grants:
+                    if not self._may_open(me, provider, decl):
                         continue
                     revs = self.share_revisions.get((provider, decl["name"])) or []
-                    out.append({"provider": provider, "name": decl["name"], "title": decl["title"],
-                                "type": decl["type"],
+                    out.append({"provider": provider, "provider_title": self.app_titles.get(provider, provider),
+                                "name": decl["name"], "title": decl["title"], "type": decl["type"],
+                                "contract": decl.get("contract"),
                                 "revision": revs[-1]["revision"] if revs else 0,
+                                "rev": revs[-1]["rev"] if revs else 0,
                                 "updated": revs[-1]["updated"] if revs else None})
-            return {"shares": out}
+            return {"shares": out, "reads": sorted(self.contract_reads.get(me, ()))}
         if op == "shares.open":
             provider, name = p.get("provider"), p.get("name")
-            if provider != me and (me, provider, name) not in self.share_grants:
-                raise FakeBroker.Error("forbidden", "share not granted", status=403)
             decl = self._share_decl(provider, name)
+            if not self._may_open(me, provider, decl or {"name": name}):
+                raise FakeBroker.Error("forbidden", "share not granted", status=403)
             revs = self.share_revisions.get((provider, name)) or []
             if decl is None or not revs:
                 raise FakeBroker.Error("not_found", "no such share", status=404)
             rev = revs[-1]
-            if p.get("if_revision") == rev["revision"]:
-                return {"revision": rev["revision"], "not_modified": True}
+            if p.get("if_revision") == rev["revision"] or (p.get("if_rev") is not None
+                                                           and p.get("if_rev") == rev["rev"]):
+                return {"revision": rev["revision"], "rev": rev["rev"], "not_modified": True}
             main = self.share_blobs[(provider, rev["main"])]["data"]
-            return {"revision": rev["revision"], "type": decl["type"], "title": decl["title"],
+            return {"revision": rev["revision"], "rev": rev["rev"], "type": decl["type"], "title": decl["title"],
                     "data_b64": base64.b64encode(main).decode("ascii"),
                     "attachments": {k: f"/apps/_share/{sha}" for k, sha in rev["attachments"].items()}}
         raise FakeBroker.Error("unknown_op", op, status=404)
+
+    def _check_contract_publish(self, provider, contract, data, attachments, revs):
+        from . import contracts
+        if not self._contract_allowed(contract, provider):
+            raise FakeBroker.Error("invalid", f"{provider} may not publish {contract}")
+        if attachments:
+            raise FakeBroker.Error("invalid", "contract shares have no attachments")
+        try:
+            c = contracts.get(contract)
+            if len(data) > c.max_bytes:
+                raise FakeBroker.Error("invalid", f"{contract} is over {c.max_bytes} bytes")
+            contracts.validate(c, json.loads(data.decode("utf-8")))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise FakeBroker.Error("invalid", f"{contract}: {exc}") from None
+        if revs and time.monotonic() - revs[-1]["at"] < self.contract_publish_interval:
+            raise FakeBroker.Error("rate_limited", f"{contract} was published less than "
+                                   f"{self.contract_publish_interval:g} s ago", status=429)
 
     def _share_decl(self, app_id, name):
         for decl in self.share_manifests.get(app_id, ()):

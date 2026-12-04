@@ -29,14 +29,15 @@ __all__ = [
 
 REF_PREFIX = "bdh-share:"
 
-CODES = frozenset({"forbidden", "not_found", "invalid", "too_large", "unavailable"})
+CODES = frozenset({"forbidden", "not_found", "invalid", "too_large", "unavailable", "rate_limited"})
 
 _MISSING_BATCH = 500
 
 
 class SharesError(Exception):
     """A share call failed; ``code`` is one of ``forbidden``, ``not_found``,
-    ``invalid``, ``too_large`` or ``unavailable``."""
+    ``invalid``, ``too_large``, ``unavailable`` or ``rate_limited`` (a
+    contract share published again within a minute)."""
 
     def __init__(self, code, message=None):
         super().__init__(message or code)
@@ -48,7 +49,9 @@ class Opened:
     """One revision of a share, as returned by :func:`open_share`.
 
     ``attachments`` maps each key to its hub-relative path
-    (``/apps/_share/<sha256>``).
+    (``/apps/_share/<sha256>``). ``rev`` is the hub's unique id for this
+    revision (never reused, unlike ``revision``, which restarts when the
+    provider is reinstalled); 0 from an older hub.
     """
 
     revision: int
@@ -58,6 +61,7 @@ class Opened:
     attachments: dict = field(default_factory=dict, hash=False)
     provider: str = ""
     name: str = ""
+    rev: int = 0
 
 
 def _client():
@@ -148,19 +152,24 @@ def _declared_type(name):
 def list_shares():
     """Shares this app may open: those granted to it plus its own.
 
-    Each is ``{"provider", "name", "title", "type", "revision", "updated"}``;
-    ``revision`` is 0 until the first publish.
+    Each is ``{"provider", "name", "title", "type", "revision", "updated",
+    "contract", "rev"}``; ``revision`` and ``rev`` are 0 until the first
+    publish, ``contract`` is the data contract id of a contract share
+    (:mod:`bdh_sdk.contracts`) or None.
     """
     return list(_call("shares.list", {}).get("shares") or [])
 
 
-def open_share(provider, name, if_revision=None):
+def open_share(provider, name, if_revision=None, *, if_rev=None):
     """The latest revision of ``provider``'s share ``name``.
 
-    Returns None when ``if_revision`` is already the latest revision.
+    Returns None when ``if_revision`` (or ``if_rev``, the unique revision id
+    from :func:`list_shares` or :attr:`Opened.rev`) is already the latest.
     """
-    res = _call("shares.open", {"provider": provider, "name": name, "if_revision": if_revision},
-                timeout=30)
+    payload = {"provider": provider, "name": name, "if_revision": if_revision}
+    if if_rev is not None:
+        payload["if_rev"] = int(if_rev)
+    res = _call("shares.open", payload, timeout=30)
     if res.get("not_modified"):
         return None
     try:
@@ -170,7 +179,7 @@ def open_share(provider, name, if_revision=None):
     return Opened(revision=int(res["revision"]), type=res.get("type") or "",
                   title=res.get("title") or "", data=data,
                   attachments=dict(res.get("attachments") or {}),
-                  provider=provider, name=name)
+                  provider=provider, name=name, rev=int(res.get("rev") or 0))
 
 
 def resolve(ref, opened, hub_origin):
