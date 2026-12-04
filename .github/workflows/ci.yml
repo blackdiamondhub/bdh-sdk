@@ -48,7 +48,8 @@ jobs:
     # Browser tests for bdh/hold.js. Here they must run: a missing browser
     # fails the job instead of skipping (BDH_HOLD_REQUIRE_BROWSER). Playwright
     # 1.51 ships Chromium 134, the WebView on the Mercer Island Connect display.
-    runs-on: ubuntu-latest
+    # Pinned: Playwright 1.51 can't install Chromium on ubuntu-latest (26.04).
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
