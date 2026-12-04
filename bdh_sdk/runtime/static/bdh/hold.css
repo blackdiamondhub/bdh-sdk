@@ -1,0 +1,206 @@
+/* Press-and-hold button (bdh/hold.js). One behaviour, three shapes:
+ *   bar (default)  full width, a darker fill grows left to right; 96 px tall (76 px on phones)
+ *   round          a circle with a glyph and a ring that fills clockwise, label under it; 120 px (88 px)
+ *   compact        a bar at list-row height (48 px) for admin removals
+ * State is data-hold = idle|holding|pending|ok|maybe|err (set by hold.js).
+ *
+ * Theme with custom properties on the page, a container or the button:
+ *   --bdh-hold-bg, --bdh-hold-fg, --bdh-hold-fill        bar/compact idle colours
+ *   --bdh-hold-accent, --bdh-hold-round-bg, --bdh-hold-track   round glyph+ring, face, ring track
+ *   --bdh-hold-muted                                     disabled text and border
+ *   --bdh-hold-danger-bg, --bdh-hold-danger-fill         data-hold-tone="danger"
+ * Result colours are fixed: solid green/amber/red with white text in every theme.
+ *
+ * Kept to what the kiosk's Android 9 WebView renders: no inset, flex gap,
+ * :has, :is, clamp() or aspect-ratio. */
+
+.bdh-hold {
+    --bdh-hold-i-bg: var(--bdh-hold-bg, #1d6fc0);
+    --bdh-hold-i-fill: var(--bdh-hold-fill, rgba(0, 0, 0, .32));
+    --bdh-hold-i-accent: var(--bdh-hold-accent, #1d6fc0);
+    --bdh-hold-i-muted: var(--bdh-hold-muted, #6b7280);
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    width: 100%;
+    min-width: 48px;
+    min-height: 96px;
+    margin: 0;
+    padding: 12px 24px;
+    border: 0;
+    border-radius: 16px;
+    background: var(--bdh-hold-i-bg);
+    color: var(--bdh-hold-fg, #fff);
+    font: inherit;
+    line-height: 1.2;
+    text-align: center;
+    cursor: pointer;
+    touch-action: none;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+}
+body.theme-night .bdh-hold {
+    --bdh-hold-i-bg: var(--bdh-hold-bg, #9a4a12);
+    --bdh-hold-i-accent: var(--bdh-hold-accent, #f2a65a);
+    --bdh-hold-i-muted: var(--bdh-hold-muted, #a28f74);
+}
+.bdh-hold[data-hold-tone="danger"],
+body.theme-night .bdh-hold[data-hold-tone="danger"] {
+    --bdh-hold-i-bg: var(--bdh-hold-danger-bg, #7f1d1d);
+    --bdh-hold-i-fill: var(--bdh-hold-danger-fill, #dc2626);
+}
+.bdh-hold:focus { outline: 3px solid #7cc4ff; outline-offset: 3px; }
+.bdh-hold:focus:not(:focus-visible) { outline: none; }
+body.theme-night .bdh-hold:focus { outline-color: #ffc489; }
+
+.bdh-hold .lbl, .bdh-hold .sub { position: relative; display: block; max-width: 100%; }
+.bdh-hold .lbl { font-size: 28px; font-weight: 700; }
+.bdh-hold .sub { margin-top: 2px; font-size: 18px; font-weight: 600; opacity: .9; }
+.bdh-hold .sub:empty, .bdh-hold-round .sub:empty { display: none; }
+
+/* The fill: grows over the hold, drains back in .35 s when let go. */
+.bdh-hold-fill {
+    position: absolute; top: 0; left: 0; bottom: 0; width: 100%;
+    background: var(--bdh-hold-i-fill);
+    transform: scaleX(0); transform-origin: 0 50%;
+    transition: transform .35s ease-out;
+    pointer-events: none;
+}
+.bdh-hold[data-hold="holding"] .bdh-hold-fill {
+    transform: scaleX(1);
+    transition: transform var(--bdh-hold-ms, 3000ms) linear;
+}
+.bdh-hold[data-hold="pending"] .bdh-hold-fill { transform: scaleX(1); transition: none; }
+.bdh-hold[data-hold="ok"] .bdh-hold-fill,
+.bdh-hold[data-hold="maybe"] .bdh-hold-fill,
+.bdh-hold[data-hold="err"] .bdh-hold-fill { transform: scaleX(0); transition: none; }
+
+/* Results: solid colours, white text, an SVG icon (Roboto lacks the check and cross glyphs). */
+.bdh-hold[data-hold="ok"] { background: #15803d; color: #fff; }
+.bdh-hold[data-hold="maybe"] { background: #b45309; color: #fff; }
+.bdh-hold[data-hold="err"] { background: #b91c1c; color: #fff; }
+.bdh-hold[data-hold="pending"] { cursor: progress; }
+.bdh-hold .lbl .bdh-hold-ico { display: inline-block; width: 1em; height: 1em; margin-right: .35em; vertical-align: -.14em; }
+.bdh-hold-ico-pending { -webkit-animation: bdh-hold-spin .9s linear infinite; animation: bdh-hold-spin .9s linear infinite; }
+
+/* Not available yet (cooldown, offline, not allowed): the label says why. */
+.bdh-hold:disabled,
+.bdh-hold[aria-disabled="true"]:not([data-hold="pending"]) {
+    background: transparent;
+    color: var(--bdh-hold-i-muted);
+    box-shadow: inset 0 0 0 2px var(--bdh-hold-i-muted);
+    cursor: default;
+}
+.bdh-hold:disabled .bdh-hold-fill { display: none; }
+
+/* A quick tap: the fill blips and the button nudges sideways, no text. */
+.bdh-hold.bdh-hold-nudge { -webkit-animation: bdh-hold-nudge .32s ease-in-out; animation: bdh-hold-nudge .32s ease-in-out; }
+@-webkit-keyframes bdh-hold-nudge { 20% { -webkit-transform: translateX(-6px); } 50% { -webkit-transform: translateX(5px); } 80% { -webkit-transform: translateX(-3px); } }
+@keyframes bdh-hold-nudge { 20% { transform: translateX(-6px); } 50% { transform: translateX(5px); } 80% { transform: translateX(-3px); } }
+@-webkit-keyframes bdh-hold-spin { to { -webkit-transform: rotate(360deg); } }
+@keyframes bdh-hold-spin { to { transform: rotate(360deg); } }
+
+/* ── compact: list rows (admin removals) ── */
+.bdh-hold[data-hold-variant="compact"] {
+    flex-direction: row;
+    flex-wrap: wrap;
+    min-height: 48px;
+    padding: 6px 16px;
+    border-radius: 12px;
+}
+.bdh-hold[data-hold-variant="compact"] .lbl { font-size: 17px; }
+.bdh-hold[data-hold-variant="compact"] .sub { margin: 0 0 0 .5em; font-size: 15px; }
+
+/* ── round: single-object action (door unlock) ── */
+.bdh-hold-round {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    vertical-align: top;
+    text-align: center;
+}
+.bdh-hold-round .lbl { display: block; margin-top: 12px; font-size: 20px; font-weight: 700; line-height: 1.2; }
+.bdh-hold-round .sub { display: block; margin-top: 2px; font-size: 16px; opacity: .85; }
+.bdh-hold[data-hold-variant="round"] {
+    width: 120px;
+    height: 120px;
+    min-height: 0;
+    padding: 0;
+    border-radius: 50%;
+    overflow: visible;
+    background: var(--bdh-hold-round-bg, rgba(128, 128, 128, .14));
+    color: var(--bdh-hold-i-accent);
+}
+.bdh-hold[data-hold-variant="round"] > svg:not(.bdh-hold-ring) { position: relative; width: 40%; height: 40%; }
+.bdh-hold-ring {
+    position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    overflow: visible; pointer-events: none;
+    -webkit-transform: rotate(-90deg); transform: rotate(-90deg);
+}
+.bdh-hold-ring circle { fill: none; stroke-width: 6; }
+.bdh-hold-trk { stroke: var(--bdh-hold-track, rgba(128, 128, 128, .35)); }
+.bdh-hold-prg {
+    stroke: var(--bdh-hold-i-accent);
+    stroke-linecap: round;
+    stroke-dasharray: 289.03;
+    stroke-dashoffset: 289.03;
+    transition: stroke-dashoffset .35s ease-out;
+}
+.bdh-hold[data-hold="holding"] .bdh-hold-prg {
+    stroke-dashoffset: 0;
+    transition: stroke-dashoffset var(--bdh-hold-ms, 3000ms) linear;
+}
+.bdh-hold[data-hold="pending"] .bdh-hold-prg { stroke-dashoffset: 200; transition: none; }
+.bdh-hold[data-hold-variant="round"][data-hold="pending"] .bdh-hold-ring {
+    -webkit-animation: bdh-hold-ring-spin .9s linear infinite; animation: bdh-hold-ring-spin .9s linear infinite;
+}
+@-webkit-keyframes bdh-hold-ring-spin { from { -webkit-transform: rotate(-90deg); } to { -webkit-transform: rotate(270deg); } }
+@keyframes bdh-hold-ring-spin { from { transform: rotate(-90deg); } to { transform: rotate(270deg); } }
+.bdh-hold[data-hold-variant="round"][data-hold="ok"],
+.bdh-hold[data-hold-variant="round"][data-hold="maybe"],
+.bdh-hold[data-hold-variant="round"][data-hold="err"] { color: #fff; }
+.bdh-hold[data-hold-variant="round"][data-hold="ok"] { background: #15803d; }
+.bdh-hold[data-hold-variant="round"][data-hold="maybe"] { background: #b45309; }
+.bdh-hold[data-hold-variant="round"][data-hold="err"] { background: #b91c1c; }
+.bdh-hold[data-hold="ok"] .bdh-hold-trk,
+.bdh-hold[data-hold="maybe"] .bdh-hold-trk,
+.bdh-hold[data-hold="err"] .bdh-hold-trk { stroke: transparent; }
+.bdh-hold[data-hold="ok"] .bdh-hold-prg,
+.bdh-hold[data-hold="maybe"] .bdh-hold-prg,
+.bdh-hold[data-hold="err"] .bdh-hold-prg { stroke: transparent; transition: none; }
+/* Results swap the app's glyph for the result icon. */
+.bdh-hold[data-hold-variant="round"][data-hold="ok"] > :not(.bdh-hold-ring):not(.bdh-hold-ico),
+.bdh-hold[data-hold-variant="round"][data-hold="maybe"] > :not(.bdh-hold-ring):not(.bdh-hold-ico),
+.bdh-hold[data-hold-variant="round"][data-hold="err"] > :not(.bdh-hold-ring):not(.bdh-hold-ico) { display: none; }
+.bdh-hold[data-hold-variant="round"]:disabled { background: transparent; }
+.bdh-hold[data-hold-variant="round"]:disabled .bdh-hold-ring { display: none; }
+
+/* Screen-reader result line (hold.js). */
+.bdh-hold-live {
+    position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; border: 0;
+    overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap;
+}
+
+@media (max-width: 600px) {
+    .bdh-hold { min-height: 76px; padding: 10px 18px; border-radius: 14px; }
+    .bdh-hold .lbl { font-size: 21px; }
+    .bdh-hold .sub { font-size: 15px; }
+    .bdh-hold[data-hold-variant="compact"] { min-height: 48px; padding: 6px 14px; border-radius: 12px; }
+    .bdh-hold[data-hold-variant="compact"] .lbl { font-size: 16px; }
+    .bdh-hold[data-hold-variant="round"] { width: 88px; height: 88px; min-height: 0; padding: 0; border-radius: 50%; }
+    .bdh-hold-round .lbl { margin-top: 10px; font-size: 17px; }
+    .bdh-hold-round .sub { font-size: 14px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .bdh-hold .bdh-hold-fill, .bdh-hold .bdh-hold-prg { transition: none; }
+    .bdh-hold.bdh-hold-nudge { -webkit-animation: none; animation: none; }
+    .bdh-hold .bdh-hold-ico-pending,
+    .bdh-hold[data-hold-variant="round"][data-hold="pending"] .bdh-hold-ring { -webkit-animation: none; animation: none; }
+}
