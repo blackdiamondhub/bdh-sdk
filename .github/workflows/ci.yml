@@ -44,6 +44,34 @@ jobs:
           name: dist
           path: dist/
 
+  hold-js:
+    # Browser tests for bdh/hold.js. Here they must run: a missing browser
+    # fails the job instead of skipping (BDH_HOLD_REQUIRE_BROWSER). Playwright
+    # 1.51 ships Chromium 134, the WebView on the Mercer Island Connect display.
+    # Pinned: Playwright 1.51 can't install Chromium on ubuntu-latest (26.04).
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        playwright: ["1.49.0", "1.51.0"]
+    env:
+      BDH_HOLD_REQUIRE_BROWSER: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: hold.js parses as ES5 (kiosk WebView)
+        run: npx --yes acorn@8 --ecma5 --silent bdh_sdk/runtime/static/bdh/hold.js
+
+      - name: Run hold button browser tests
+        run: |
+          python -m pip install playwright==${{ matrix.playwright }}
+          python -m playwright install --with-deps chromium
+          python -m unittest tests.test_hold -v
+
   stack-e2e:
     # This SDK installed into the app runtime and building the apps, with the
     # hub and supervisor pinned by the hub's tests/e2e/stack.lock.json.

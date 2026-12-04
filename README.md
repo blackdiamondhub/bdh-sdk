@@ -1156,6 +1156,136 @@ included), `likes` and `general`. `household.parse(prefs)` cleans it,
 household, not instructions. Don't store their text (keep only what you
 derived, e.g. toppings left off) and never claim something is allergen-safe.
 
+## Hold buttons
+
+(SDK 0.63.0b1+.) Physical or costly actions use press-and-hold instead of a
+confirm dialog: one press, no second tap. The runtime `base.html` loads
+`bdh/hold.css` and `bdh/hold.js`, so any `<button>` with `data-bdh-hold`
+works, including buttons added later.
+
+```html
+<!-- bar (default): full width, fills left to right; 3 s -->
+<button type="button" id="feed" class="bdh-hold" data-bdh-hold data-hold-pending="Sending">
+  <span class="lbl">Feed 2 portions</span><span class="sub">0.2 cup</span>
+</button>
+
+<!-- round: circle with a ring fill, label below. Icon-only, so give it an aria-label. -->
+<div class="bdh-hold-round">
+  <button type="button" id="unlock" class="bdh-hold" data-bdh-hold data-hold-variant="round"
+          data-hold-pending="Unlocking" aria-label="Unlock the front door">
+    <svg viewBox="0 0 24 24" aria-hidden="true">...</svg>
+  </button>
+  <span class="lbl">Front door</span>
+</div>
+
+<!-- compact: row height (48 px) for admin removals; 1.5 s, outlined red -->
+<button type="button" class="bdh-hold" data-bdh-hold data-hold-variant="compact"
+        data-hold-tone="danger" data-hold-pending="Removing">
+  <span class="lbl">Remove Garage NVR</span><span class="sub">nvr-2.example</span>
+</button>
+```
+
+| Attribute | Default | |
+|---|---|---|
+| `data-hold-variant` | `bar` | `bar`, `round` or `compact` |
+| `data-hold-ms` | `3000` (`1500` for compact) | Hold time: 3 s for physical actions, 1.5 s for admin removals |
+| `data-hold-pending` | `Sending` | Label while the app works |
+| `data-hold-tone` | | `danger` for removals |
+| `data-hold` | `idle` | Set by the component: `idle`, `holding`, `pending`, `ok`, `maybe`, `err` |
+
+Only `<button>` elements hold (anything else logs a warning and does
+nothing). Always write `type="button"` in the markup, so a tap or Enter
+can't submit a form even before the script loads (the component also
+forces it). A hold never submits a form: post it from the bound function
+(`fetch` with `new FormData(form)`), so there is exactly one action per
+hold and its result shows on the button.
+
+Behaviour: touch, mouse and Space/Enter all hold; only the first finger
+counts. Releasing early, sliding a finger off, a cancelled touch, the
+button being disabled, hidden or removed, the page hiding or the window
+losing focus cancels, and the fill drains back. A quick tap only nudges
+the button. When the hold completes the button shows the pending label
+and ignores presses until there is a result, so an action can't fire
+twice. With `prefers-reduced-motion` the fill and ring still grow (they
+are the progress), but the drain, nudge and spinner go. Screen readers
+hear "Press and hold" as the button's description and each result once.
+
+### Doing the action
+
+Bind one function per button. The SDK's scripts load at the end of
+`<body>`, after your `{% block content %}`, so bind once the page has
+loaded:
+
+```js
+document.addEventListener('DOMContentLoaded', () => {
+  bdh.hold('#feed', async () => {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 10000); // bounded: never hang in "Sending"
+    try {
+      const r = await fetch('feed/', {method: 'POST', signal: ctl.signal,
+                                      headers: {'X-CSRFToken': csrf}});
+      // 'err' only where your view guarantees nothing happened (here: it
+      // answers 409 before talking to the feeder). Any other failure may
+      // have dispensed, whatever its status class.
+      if (r.status === 409) return {state: 'err', sub: 'Feeder offline'};
+      if (!r.ok) return {state: 'maybe', sub: 'Check before trying again'};
+      const j = await r.json();
+      return j.confirmed ? {state: 'ok', label: 'Sent'}
+                         : {state: 'maybe', sub: 'Check the bowl'};
+    } catch (e) {
+      // Timeout or network drop: the feeder may have run. Don't retry.
+      return {state: 'maybe', sub: 'Check before trying again'};
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+});
+```
+
+`fn(el, detail)` returns `'ok'`, `'maybe'`, `'err'` or `'idle'`, an object
+`{state, label, sub, reset, toast}`, or a Promise of either. Anything
+else (no return value, an unknown state, a throw, any rejection) shows
+`maybe` ("No reply"): the request may have reached the device, so it is
+never shown as a failure, and never as success. A rejection can only
+narrow that to `{state: 'err'}`; it can never show `ok`. Never retry a physical action automatically;
+when you can't tell whether it happened, return `maybe` with a cue to
+check first. A second `bdh.hold(el, fn)` replaces the function;
+`bdh.hold(el, null)` removes it.
+
+Events bubble from the button, for listeners that need them:
+`bdh:holdstart` (`preventDefault()` vetoes the hold), `bdh:hold`
+(`detail.source` is `pointer` or `key`; `preventDefault()` returns the
+button to idle and skips the bound function, as does a listener that\ndisables, hides or opts the button out) and `bdh:holdcancel`
+(`detail.reason`: `release`, `tap`, `slide`, `cancel`, `hidden`, `blur`,
+`invalid`, `changed`, `api`). A `bdh:hold` listener that sets a state
+itself takes over and the bound function doesn't run.
+
+Results, from `fn` or `bdh.hold.state(el, state, {label, sub, reset, toast})`:
+
+- `ok` (default "Done") returns to idle after 5 s (`reset` in ms, 0 = stay).
+- `maybe` ("No reply": sent, no confirmation) and `err` ("Failed": known not
+  done) stay until the next press, which starts a new hold.
+- Results show an icon and one or two words; put a reason in `sub`.
+- `toast: 'Fed 2 portions'` also shows that hub toast; `toast: true` toasts
+  the label and sub ("Sent. 2 portions"). The level follows the state.
+- Setting a state from outside supersedes a bound function still running,
+  so its late result is dropped.
+
+`bdh.hold.label(el, label, sub)` changes the idle label (for example a
+portion count). It is kept through pending and results, and it cancels a
+hold in progress so the user never completes a hold on a label that
+changed under their finger. `sub` `null` removes the sub line.
+`bdh.hold.cancel(el)` cancels a hold in progress (all of them without `el`).
+
+Don't write instructions such as "Hold to feed" on or near the button. Use
+`disabled` (or `aria-disabled="true"`, which the component never changes)
+with a label that says why ("Next feed 1:42").
+
+Theming: the day and night (`body.theme-night`) colours are built in.
+Override with `--bdh-hold-bg`, `--bdh-hold-fg`, `--bdh-hold-fill`,
+`--bdh-hold-border`, `--bdh-hold-accent`, `--bdh-hold-round-bg`,
+`--bdh-hold-track`, `--bdh-hold-muted`, `--bdh-hold-danger-fg` and
+`--bdh-hold-danger-fill`.
 ## Testing helpers
 
 ```python
@@ -1212,6 +1342,9 @@ and the hub proxies to it inside an iframe.
   returns a Promise of true/false, and `bdh.alert(message)` shows a notice.
   App CI runs `python -m bdh_sdk.lint` and fails on native dialog calls
   (`bdh-lint: allow-dialog` on a line skips it).
+- For physical or costly actions (feed the cat, unlock a door, place an
+  order) use a [hold button](#hold-buttons) (`data-bdh-hold`, `bdh/hold.js`)
+  instead of a confirm dialog.
 
 Manifest fields for the app store: `permissions`, `network`
 (`none`/`outbound`/`lan`), `lifecycle` (`always`/`on_demand`), `memory_mb`,

@@ -47,6 +47,9 @@ control is an explicit hub setting and is enforced on both paths. For
 physical/irreversible operations, replace verbal-only confirmation with
 the SDK's prepare-tool/single-use-draft/screen-confirmation pattern, and
 test duplicate and uncertain delivery. Do not retry non-idempotent actions.
+On the page, trigger such actions with a
+[hold button](../README.md#hold-buttons) (`data-bdh-hold`), not a confirm
+dialog, and show the real result (`ok`, `maybe` or `err`) on the button.
 
 Accounts, tokens, region and device selection belong in the hub's admin
 settings; the app's normal page is for daily use. The starter declares
