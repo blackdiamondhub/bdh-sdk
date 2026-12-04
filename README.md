@@ -1181,7 +1181,7 @@ works, including buttons added later.
 <!-- compact: row height (48 px) for admin removals; 1.5 s, outlined red -->
 <button type="button" class="bdh-hold" data-bdh-hold data-hold-variant="compact"
         data-hold-tone="danger" data-hold-pending="Removing">
-  <span class="lbl">Remove UNVR Pro</span><span class="sub">192.168.1.26</span>
+  <span class="lbl">Remove Garage NVR</span><span class="sub">nvr-2.example</span>
 </button>
 ```
 
@@ -1191,15 +1191,14 @@ works, including buttons added later.
 | `data-hold-ms` | `3000` (`1500` for compact) | Hold time: 3 s for physical actions, 1.5 s for admin removals |
 | `data-hold-pending` | `Sending` | Label while the app works |
 | `data-hold-tone` | | `danger` for removals |
-| `data-hold-submit` | | Submit the button's form once when the hold completes |
 | `data-hold` | `idle` | Set by the component: `idle`, `holding`, `pending`, `ok`, `maybe`, `err` |
 
 Only `<button>` elements hold (anything else logs a warning and does
-nothing). The component sets `type="button"`, so a tap, a click or Enter
-can never submit a form. To post a form, add `data-hold-submit` (with
-`name`/`value` on the button if the view needs them): a completed hold
-submits it once, with the button as the submitter. `bdh.hold.submit(el)`
-does the same from JS.
+nothing). Always write `type="button"` in the markup, so a tap or Enter
+can't submit a form even before the script loads (the component also
+forces it). A hold never submits a form: post it from the bound function
+(`fetch` with `new FormData(form)`), so there is exactly one action per
+hold and its result shows on the button.
 
 Behaviour: touch, mouse and Space/Enter all hold; only the first finger
 counts. Releasing early, sliding a finger off, a cancelled touch, the
@@ -1225,8 +1224,11 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       const r = await fetch('feed/', {method: 'POST', signal: ctl.signal,
                                       headers: {'X-CSRFToken': csrf}});
-      if (r.status >= 500) return {state: 'maybe', sub: 'Check before trying again'};
-      if (!r.ok) return {state: 'err', sub: 'Feeder offline'}; // known: not sent
+      // 'err' only where your view guarantees nothing happened (here: it
+      // answers 409 before talking to the feeder). Any other failure may
+      // have dispensed, whatever its status class.
+      if (r.status === 409) return {state: 'err', sub: 'Feeder offline'};
+      if (!r.ok) return {state: 'maybe', sub: 'Check before trying again'};
       const j = await r.json();
       return j.confirmed ? {state: 'ok', label: 'Sent'}
                          : {state: 'maybe', sub: 'Check the bowl'};
@@ -1242,9 +1244,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
 `fn(el, detail)` returns `'ok'`, `'maybe'`, `'err'` or `'idle'`, an object
 `{state, label, sub, reset, toast}`, or a Promise of either. Anything
-else (no return value, a throw, a rejection without a `{state}`) shows
+else (no return value, an unknown state, a throw, any rejection) shows
 `maybe` ("No reply"): the request may have reached the device, so it is
-never shown as a failure. Never retry a physical action automatically;
+never shown as a failure, and never as success. A rejection can only
+narrow that to `{state: 'err'}`; it can never show `ok`. Never retry a physical action automatically;
 when you can't tell whether it happened, return `maybe` with a cue to
 check first. A second `bdh.hold(el, fn)` replaces the function;
 `bdh.hold(el, null)` removes it.
@@ -1252,7 +1255,7 @@ check first. A second `bdh.hold(el, fn)` replaces the function;
 Events bubble from the button, for listeners that need them:
 `bdh:holdstart` (`preventDefault()` vetoes the hold), `bdh:hold`
 (`detail.source` is `pointer` or `key`; `preventDefault()` returns the
-button to idle and skips the bound function) and `bdh:holdcancel`
+button to idle and skips the bound function, as does a listener that\ndisables, hides or opts the button out) and `bdh:holdcancel`
 (`detail.reason`: `release`, `tap`, `slide`, `cancel`, `hidden`, `blur`,
 `invalid`, `changed`, `api`). A `bdh:hold` listener that sets a state
 itself takes over and the bound function doesn't run.

@@ -155,6 +155,7 @@ class _Browser(unittest.TestCase):
             const el = document.getElementById(id), b = el.getBoundingClientRect();
             el.dispatchEvent(new PointerEvent(type, {bubbles: true, cancelable: true, pointerId: pid,
               pointerType: kind, isPrimary: primary, button: type === 'pointermove' ? -1 : 0,
+              buttons: type === 'pointerup' || type === 'pointercancel' ? 0 : 1,
               relatedTarget: null,
               clientX: b.left + b.width / 2 + dx, clientY: b.top + b.height / 2 + dy}));
         }""", [el, type, pid, dx, dy, primary, kind])
@@ -246,7 +247,7 @@ class HoldButtonBrowserTests(_Browser):
 
     def test_other_pointers_cannot_touch_a_hold(self):
         self.synthetic("bar", "pointerdown", pid=7)
-        self.tick(500)
+        self.tick(1000)
         self.synthetic("bar", "pointerdown", pid=8, primary=False)  # second finger
         self.synthetic("bar", "pointerup", pid=8, primary=False)
         self.synthetic("bar", "pointercancel", pid=9)
@@ -258,6 +259,39 @@ class HoldButtonBrowserTests(_Browser):
         self.synthetic("infs", "pointerdown", pid=10, primary=False)
         self.tick(5000)
         self.assertEqual(self.state("infs"), "idle")
+
+    def test_mouse_chord_releasing_the_primary_button_cancels(self):
+        x, y = self.centre("bar")
+        self.page.mouse.move(x, y)
+        self.page.mouse.down()
+        self.tick(1000)
+        self.page.mouse.down(button="right")
+        self.page.mouse.up()  # left up, right still down: no pointerup yet
+        self.assertEqual(self.log()[-1], ["holdcancel", "bar", "release"])
+        self.tick(5000)
+        self.page.mouse.up(button="right")
+        self.assertEqual(self.holds(), [])
+        # Right pressed and released during a left hold doesn't disturb it.
+        self.page.mouse.down()
+        self.tick(500)
+        self.page.mouse.down(button="right")
+        self.page.mouse.up(button="right")
+        self.assertEqual(self.state(), "holding")
+        self.tick(2500)
+        self.assertEqual(self.holds(), [["hold", "bar", "pointer"]])
+        self.page.mouse.up()
+
+    def test_primary_lift_cancels_while_a_second_finger_stays(self):
+        self.synthetic("bar", "pointerdown", pid=7)
+        self.tick(1000)
+        self.synthetic("bar", "pointerdown", pid=8, primary=False)
+        self.synthetic("bar", "pointerup", pid=7)  # first finger lifts
+        self.assertEqual(self.log()[-1], ["holdcancel", "bar", "release"])
+        self.synthetic("bar", "pointermove", pid=8, primary=False)
+        self.tick(5000)
+        self.synthetic("bar", "pointerup", pid=8, primary=False)
+        self.assertEqual(self.holds(), [])
+        self.assertEqual(self.state(), "idle")
 
     # keyboard
     def test_keyboard_space_hold(self):
@@ -364,6 +398,35 @@ class HoldButtonBrowserTests(_Browser):
         self.tick(2500)
         self.assertEqual(self.holds(), [])
         self.assertEqual(self.log()[-1], ["holdcancel", "bar", "invalid"])
+
+    def test_hidden_by_visibility_is_rechecked_at_commit(self):
+        self.js("bdh.hold('#bar', () => { window.calls++; return 'ok'; })")
+        self.press()
+        self.tick(1000)
+        self.js("document.styleSheets[0].insertRule('#form{visibility:hidden}', 0)")  # no DOM mutation
+        self.tick(2500)
+        self.assertEqual(self.holds(), [])
+        self.assertEqual(self.js("window.calls"), 0)
+        self.assertEqual(self.log()[-1], ["holdcancel", "bar", "invalid"])
+
+    def test_opting_out_mid_hold_cancels(self):
+        self.js("bdh.hold('#bar', () => { window.calls++; return 'ok'; })")
+        self.press()
+        self.tick(1000)
+        self.js("document.getElementById('bar').removeAttribute('data-bdh-hold')")
+        self.tick(1)
+        self.assertEqual(self.log()[-1], ["holdcancel", "bar", "invalid"])
+        self.tick(5000)
+        self.assertEqual(self.js("window.calls"), 0)
+
+    def test_disabled_by_a_hold_listener_skips_the_action(self):
+        self.js("""() => { bdh.hold('#bar', () => { window.calls++; return 'ok'; });
+            document.getElementById('bar').addEventListener('bdh:hold', e => { e.target.disabled = true; }, {once: true}); }""")
+        self.complete()
+        self.assertEqual(self.js("window.calls"), 0)
+        self.assertEqual(self.state(), "idle")
+        self.tick(200)
+        self.assertEqual(self.spoken(), "")
 
     def test_app_aria_disabled_survives_pending(self):
         self.complete()
@@ -546,6 +609,32 @@ class HoldButtonBrowserTests(_Browser):
         self.assertEqual(self.state("round"), "err")
         self.assertEqual(self.text("#roundwrap > .lbl"), "Not unlocked")
 
+    def test_unconfirmed_or_invalid_results_never_read_as_success(self):
+        cases = [("Promise.reject('ok')", "maybe"), ("Promise.reject({state: 'ok'})", "maybe"),
+                 ("Promise.reject({state: 'err', label: 'Not sent'})", "err"),
+                 ("'toString'", "maybe"), ("({state: 'constructor'})", "maybe"),
+                 ("Promise.resolve('__proto__')", "maybe"), ("'holding'", "maybe"), ("'pending'", "maybe"),
+                 ("({then() { throw new Error('x'); }})", "maybe")]
+        for expr, want in cases:
+            self.js("bdh.hold.state('#bar', 'idle')")
+            self.js(f"bdh.hold('#bar', () => {expr})")
+            self.complete()
+            self.tick(10)
+            self.assertEqual(self.state(), want, expr)
+        self.js("bdh.hold.state('#bar', 'toString')")
+        self.js("bdh.hold.state('#bar', 'hasOwnProperty')")
+        self.assertEqual(self.state(), "maybe")
+
+    def test_announcements_belong_to_their_button(self):
+        # A's ok auto-reset lands inside B's 50 ms announcement window.
+        self.js("bdh.hold.state('#round', 'ok', {label: 'Unlocked', reset: 100})")
+        self.tick(80)
+        self.js("bdh.hold.state('#bar', 'err', {label: 'Not sent', sub: 'Feeder offline'})")
+        self.tick(30)
+        self.assertEqual(self.state("round"), "idle")
+        self.tick(100)
+        self.assertEqual(self.spoken(), "Not sent. Feeder offline")
+
     # forms and markup
     def test_form_button_is_forced_to_type_button(self):
         self.assertEqual(self.js("document.getElementById('sub').type"), "button")
@@ -557,12 +646,17 @@ class HoldButtonBrowserTests(_Browser):
         self.js("document.getElementById('sub').click()")
         self.assertEqual(self.js("window.submits"), 0)
 
-    def test_completed_hold_submits_once_with_its_value(self):
+    def test_a_hold_never_submits_its_form(self):
+        # Form posting is the bound function's job (fetch); there is no submit
+        # path, so no double action, no stuck pending on an invalid form.
+        self.assertFalse(self.js("'submit' in bdh.hold"))
+        self.js("bdh.hold('#sub', () => { window.calls++; return 'ok'; })")
         self.complete("sub")
-        self.assertEqual(self.js("[window.submits, window.submitter]"), [1, "feed"])
-        self.assertFalse(self.js("bdh.hold.submit('#sub')"))
-        self.complete("sub")
-        self.assertEqual(self.js("window.submits"), 1)
+        self.page.focus("#sub")
+        self.page.keyboard.down("Enter")
+        self.tick(3000)
+        self.page.keyboard.up("Enter")
+        self.assertEqual(self.js("[window.submits, window.calls]"), [0, 2])  # two holds, two calls
         self.assertEqual(self.js("document.getElementById('sub').type"), "button")
 
     def test_non_button_markup_is_rejected(self):

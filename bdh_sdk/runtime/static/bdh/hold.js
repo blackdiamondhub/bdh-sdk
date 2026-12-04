@@ -6,16 +6,16 @@
  *           data-hold-variant="bar|round|compact"   (default bar)
  *           data-hold-ms="3000"                     (default 3000; compact 1500)
  *           data-hold-pending="Sending"             (label while the app works)
- *           data-hold-tone="danger"                 (removals)
- *           data-hold-submit>                       (submit the button's form once on a completed hold)
+ *           data-hold-tone="danger">                (removals)
  *       <span class="lbl">Feed 2 portions</span><span class="sub">0.2 cup</span>
  *   </button>
  *
  * Round: <div class="bdh-hold-round"><button ... data-hold-variant="round" aria-label="Unlock front door">
  *        <svg>glyph</svg></button><span class="lbl">Front door</span></div>
  *
- * Only <button> elements hold; type is forced to "button" so a tap or Enter
- * can never submit a form. Holding the primary pointer (touch, mouse, pen) or
+ * Only <button> elements hold. Write type="button" in the markup (the script
+ * also forces it) so a tap or Enter can never submit a form; a form-posting
+ * action does its own fetch in the bound function. Holding the primary pointer (touch, mouse, pen) or
  * Space/Enter for the duration fires `bdh:hold` once and puts the button in
  * data-hold="pending" until the app reports a result. Letting go early,
  * sliding off (16 px slop), losing the pointer, the button being removed,
@@ -27,12 +27,12 @@
  *                                         button; a second call replaces it, null unbinds).
  *                                         fn returns 'ok'|'maybe'|'err'|'idle',
  *                                         {state, label, sub, ...} or a Promise of either.
- *                                         A throw/rejection or no valid result shows 'maybe'.
+ *                                         Anything else, a throw or a rejection shows 'maybe';
+ *                                         a rejection may only carry {state: 'err'|'maybe'}.
  * window.bdh.hold.state(el, state, opts)  state: idle|pending|ok|maybe|err;
  *                                         opts: label, sub, reset (ms, 0 = stay), toast
  * window.bdh.hold.label(el, label, sub)   change the idle label (kept through pending/results;
  *                                         cancels a hold in progress)
- * window.bdh.hold.submit(el)              submit el's form once, with el as the submitter
  * window.bdh.hold.cancel([el])            cancel a hold in progress (all when no el)
  *
  * ES5 and conservative CSS: the kiosk is an Android 9 WebView.
@@ -57,6 +57,8 @@
         err: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>'
     };
     var HINT_ID = 'bdh-hold-hint';
+    var REJECTED = {maybe: 1, err: 1};
+    function has(map, key) { return typeof key === 'string' && Object.prototype.hasOwnProperty.call(map, key); }
     var active = [];
 
     function now() { return window.performance && performance.now ? performance.now() : Date.now(); }
@@ -67,7 +69,7 @@
     function iconHTML(state) {
         return '<svg class="bdh-hold-ico bdh-hold-ico-' + state + '" viewBox="0 0 24 24" aria-hidden="true" ' +
             'focusable="false" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" ' +
-            'stroke-linejoin="round">' + ICONS[state] + '</svg>';
+            'stroke-linejoin="round">' + (has(ICONS, state) ? ICONS[state] : '') + '</svg>';
     }
 
     function variant(el) {
@@ -96,13 +98,20 @@
         document.body.appendChild(box);
         return live;
     }
-    // The latest call wins: a vetoed or quickly replaced state is never read out.
-    function announce(text) {
+    // The latest call wins: a vetoed or quickly replaced state is never read
+    // out. Clearing (text null) only drops what the same button queued, so one
+    // button going idle can't swallow another button's result.
+    var liveFrom = null;
+    function announce(text, el) {
+        if (!text) {
+            if (liveTimer && liveFrom === el) { clearTimeout(liveTimer); liveTimer = 0; liveFrom = null; }
+            return;
+        }
+        if (!ensureLive()) return;
         clearTimeout(liveTimer);
-        liveTimer = 0;
-        if (!text || !ensureLive()) return;
+        liveFrom = el;
         live.textContent = '';
-        liveTimer = setTimeout(function () { liveTimer = 0; live.textContent = text; }, LIVE_MS);
+        liveTimer = setTimeout(function () { liveTimer = 0; liveFrom = null; live.textContent = text; }, LIVE_MS);
     }
 
     function setup(el, r) {
@@ -112,7 +121,7 @@
             return;
         }
         if ((el.getAttribute('type') || '').toLowerCase() !== 'button') {
-            if (el.form) warn('hold button set to type="button"; use data-hold-submit to submit its form');
+            if (el.form) warn('hold button set to type="button"; write it in the markup, and post from the bound function');
             el.setAttribute('type', 'button');
         }
         // A fresh record starts idle, even if the markup was cloned from a live button.
@@ -141,7 +150,7 @@
         if (!el._bdhHold) {
             el._bdhHold = {el: el, timer: 0, t0: 0, ms: DEFAULT_MS, source: '', pointer: null, key: null,
                            saved: null, resetTimer: 0, nudgeTimer: 0, gen: 0, op: 0, fn: null,
-                           bad: false, submitted: false, allowClick: false};
+                           bad: false};
             setup(el, el._bdhHold);
         }
         return el._bdhHold;
@@ -168,11 +177,13 @@
     // Can this button act right now? Checked before a hold starts, while it
     // runs (DOM changes) and again at the moment it completes.
     function eligible(el) {
-        if (!document.documentElement.contains(el)) return false;
+        if (!document.documentElement.contains(el) || !el.hasAttribute('data-bdh-hold')) return false;
         if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
         if (el.matches(':disabled')) return false; // a disabled <fieldset> ancestor
         if (el.closest('[hidden],[inert],[aria-disabled="true"]')) return false;
         if (!el.getClientRects().length) return false; // display:none here or above
+        var cs = window.getComputedStyle(el);
+        if (cs.visibility !== 'visible') return false; // visibility:hidden/collapse here or above
         return !document.hidden;
     }
 
@@ -294,22 +305,21 @@
             freeze(el, 0);
             mark(el, 'idle');
             unfreeze(el);
-            r.submitted = false;
-            announce(null);
+            announce(null, el);
             return el;
         }
 
         var lblNode = h ? h.querySelector('.lbl') : null, subNode = h ? h.querySelector('.sub') : null;
         if (!r.saved) r.saved = {lbl: lblNode ? lblNode.innerHTML : null, sub: subNode ? subNode.innerHTML : null};
         var label = opts.label != null ? String(opts.label)
-            : state === 'pending' ? (el.getAttribute('data-hold-pending') || LABELS.pending) : LABELS[state];
+            : state === 'pending' ? (el.getAttribute('data-hold-pending') || LABELS.pending) : has(LABELS, state) ? LABELS[state] : '';
         var sub = opts.sub != null ? String(opts.sub) : '';
 
         var old = el.querySelectorAll('.bdh-hold-ico');
         for (var i = 0; i < old.length; i++) old[i].parentNode.removeChild(old[i]);
         if (variant(el) === 'round') {
             // The ring spins while pending; results swap the glyph for an icon.
-            if (RESULTS[state]) el.insertAdjacentHTML('beforeend', iconHTML(state));
+            if (has(RESULTS, state)) el.insertAdjacentHTML('beforeend', iconHTML(state));
             setText(h, 'lbl', label);
         } else if (h) {
             var lbl = setText(h, 'lbl', label);
@@ -318,13 +328,13 @@
         if (subNode || sub) setText(h, 'sub', sub);
         mark(el, state);
         var spoken = sub ? label + '. ' + sub : label;
-        if (opts.silent) announce(null); else announce(spoken);
+        if (opts.silent) announce(null, el); else announce(spoken, el);
 
         if (opts.toast && bdh.toast) {
-            bdh.toast(opts.toast === true ? spoken : String(opts.toast), opts.toastLevel || TOAST_LEVEL[state]);
+            bdh.toast(opts.toast === true ? spoken : String(opts.toast), opts.toastLevel || (has(TOAST_LEVEL, state) ? TOAST_LEVEL[state] : 'info'));
         }
         var reset = opts.reset != null ? Number(opts.reset) : state === 'ok' ? OK_RESET_MS : 0;
-        if (RESULTS[state] && reset > 0) {
+        if (has(RESULTS, state) && reset > 0) {
             var g = r.gen;
             r.resetTimer = setTimeout(function () { if (r.gen === g) apply(el, 'idle'); }, reset);
         }
@@ -335,7 +345,7 @@
     // button, so its late result can't overwrite it.
     function setState(el, state, opts) {
         el = byRef(el);
-        if (!el || !STATES[state] || state === 'holding') return el;
+        if (!el || !has(STATES, state) || state === 'holding') return el;
         var r = rec(el);
         if (r.bad) return el;
         r.op++;
@@ -349,7 +359,7 @@
         if (!fire(el, 'bdh:holdstart', {source: source})) return false;
         // A holdstart listener may have disabled, removed, cancelled or set a state.
         if (r.gen !== g || r.timer || el.getAttribute('data-hold') === 'pending' || !eligible(el)) return false;
-        if (RESULTS[el.getAttribute('data-hold')]) apply(el, 'idle');
+        if (has(RESULTS, el.getAttribute('data-hold'))) apply(el, 'idle');
         r.ms = holdMs(el);
         r.source = source;
         r.t0 = now();
@@ -395,9 +405,9 @@
         var go = fire(el, 'bdh:hold', detail);
         // A bdh:hold listener that set a state (or removed the button) owns the result.
         if (r.op !== op || el.getAttribute('data-hold') !== 'pending') return;
-        if (!go || !document.documentElement.contains(el)) { apply(el, 'idle'); return; }
-        announce(el.getAttribute('data-hold-pending') || LABELS.pending);
-        if (el.hasAttribute('data-hold-submit')) submit(el);
+        // Vetoed, or a listener removed, hid or disabled the button: nothing runs.
+        if (!go || !eligible(el)) { apply(el, 'idle'); return; }
+        announce(el.getAttribute('data-hold-pending') || LABELS.pending, el);
         if (r.fn) invoke(el, r, op, detail);
     }
 
@@ -405,7 +415,9 @@
         var out;
         try { out = r.fn(el, detail); } catch (e) { finish(el, op, e, true); return; }
         if (out && typeof out.then === 'function') {
-            out.then(function (v) { finish(el, op, v); }, function (e) { finish(el, op, e, true); });
+            try {
+                out.then(function (v) { finish(el, op, v); }, function (e) { finish(el, op, e, true); });
+            } catch (e) { finish(el, op, e, true); }
         } else {
             finish(el, op, out);
         }
@@ -413,12 +425,14 @@
 
     // Apply a managed action's result, unless something newer owns the button.
     // A failure or an unusable result can still mean the action happened, so
-    // it shows 'maybe' ("No reply"), never a definite failure.
+    // it shows 'maybe' ("No reply"), never a definite failure. A rejection is
+    // never a success: it may only narrow to {state: 'err'|'maybe'}.
     function finish(el, op, value, failed) {
         var r = el._bdhHold;
         if (!r || r.op !== op || el.getAttribute('data-hold') !== 'pending') return;
-        if (typeof value === 'string' && OUTCOMES[value]) { apply(el, value); return; }
-        if (value && typeof value === 'object' && OUTCOMES[value.state]) { apply(el, value.state, value); return; }
+        var allowed = failed ? REJECTED : OUTCOMES;
+        if (!failed && has(allowed, value)) { apply(el, value); return; }
+        if (value && typeof value === 'object' && has(allowed, value.state)) { apply(el, value.state, value); return; }
         warn(failed ? 'action failed; showing "maybe"' : 'action returned no result; showing "maybe"');
         apply(el, 'maybe');
     }
@@ -433,22 +447,6 @@
         for (var i = 0; i < list.length; i++) if (!eligible(list[i].el)) cancel(list[i].el, 'invalid');
     }
 
-    // Submit the button's form once (name/value included, submit listeners and
-    // validation run), with the button briefly a real submit button.
-    function submit(el) {
-        el = byRef(el);
-        if (!el || el.tagName !== 'BUTTON' || !el.form) return false;
-        var r = rec(el);
-        if (r.submitted) return false;
-        r.submitted = true;
-        r.allowClick = true;
-        el.setAttribute('type', 'submit');
-        try { el.click(); } finally {
-            el.setAttribute('type', 'button');
-            r.allowClick = false;
-        }
-        return true;
-    }
 
     function hold(el, fn) {
         el = byRef(el);
@@ -491,7 +489,6 @@
         }
         return el;
     };
-    hold.submit = submit;
     hold.upgrade = upgrade;
     bdh.hold = hold;
 
@@ -519,6 +516,9 @@
     document.addEventListener('pointermove', function (e) {
         var r = holdOf(e);
         if (!r) return;
+        // A mouse chord (left held, right pressed, left let go) sends no
+        // pointerup until the last button is up; the primary bit tells.
+        if (typeof e.buttons === 'number' && !(e.buttons & 1)) { cancel(r.el, 'release'); return; }
         var b = r.el.getBoundingClientRect();
         if (e.clientX < b.left - SLOP_PX || e.clientX > b.right + SLOP_PX ||
             e.clientY < b.top - SLOP_PX || e.clientY > b.bottom + SLOP_PX) cancel(r.el, 'slide');
@@ -545,7 +545,7 @@
 
     document.addEventListener('click', function (e) {
         var el = holdFrom(e.target);
-        if (!el || (el._bdhHold && el._bdhHold.allowClick)) return;
+        if (!el) return;
         e.preventDefault();
         e.stopPropagation();
     }, true);
@@ -597,7 +597,7 @@
                 if (active.length) checkActive();
             }).observe(document.documentElement, {
                 childList: true, subtree: true, attributes: true,
-                attributeFilter: ['disabled', 'aria-disabled', 'hidden', 'inert', 'style', 'class']
+                attributeFilter: ['data-bdh-hold', 'disabled', 'aria-disabled', 'hidden', 'inert', 'style', 'class']
             });
         }
     }
