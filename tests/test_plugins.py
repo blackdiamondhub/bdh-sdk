@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 import bdh_sdk
-from bdh_sdk.plugins import BOOL, CHOICE, INT, MULTI, TIME
+from bdh_sdk.plugins import BOOL, CHOICE, INT, MULTI, TIME, valid_permission
 from bdh_sdk import (
     ALL_MODES,
     API_VERSION,
@@ -283,6 +283,56 @@ class ManifestTests(unittest.TestCase):
             with self.subTest(reads=reads), self.assertRaises(ValueError):
                 PluginSpec(id="a", app="a", reads=reads)
         PluginSpec(id="a", app="a", shares=[{**ok, "name": "x" * 40, "title": "x" * 80}])
+
+    def test_contract_reads_add_permissions(self):
+        read = {"contract": "calendar.upcoming/1", "why": "Finds flights in your calendar."}
+        spec = PluginSpec(id="flights", app="flights", permissions=("alerts",),
+                          reads=["text/calendar", read])
+        self.assertEqual(spec.permissions, ("alerts", "reads:calendar.upcoming/1"))
+        self.assertEqual(spec.contract_reads, ("calendar.upcoming/1",))
+        manifest = spec.manifest()
+        self.assertEqual(manifest["permissions"], ["alerts", "reads:calendar.upcoming/1"])
+        self.assertEqual(manifest["reads"], ["text/calendar", read])
+        hash(spec)
+        # Declaring the permission too doesn't duplicate it.
+        spec = PluginSpec(id="f", app="f", permissions=["reads:calendar.upcoming/1"], reads=[read])
+        self.assertEqual(spec.permissions, ("reads:calendar.upcoming/1",))
+        self.assertTrue(valid_permission("reads:flights.upcoming/12"))
+
+    def test_rejects_bad_contract_reads(self):
+        ok = {"contract": "calendar.upcoming/1", "why": "Because."}
+        bad = [
+            {**ok, "contract": "calendar/1"},
+            {**ok, "contract": "calendar.upcoming"},
+            {**ok, "contract": "Calendar.upcoming/1"},
+            {**ok, "contract": "calendar.upcoming/v1"},
+            {**ok, "contract": "1cal.upcoming/1"},
+            {**ok, "contract": "calendar.up-coming/1"},
+            {**ok, "why": ""},
+            {**ok, "why": "   "},
+            {**ok, "why": "x" * 121},
+            {**ok, "why": None},
+            {"contract": "calendar.upcoming/1"},
+            {**ok, "extra": 1},
+        ]
+        for read in bad:
+            with self.subTest(read=str(read)), self.assertRaises(ValueError):
+                PluginSpec(id="a", app="a", reads=[read])
+        with self.assertRaises(ValueError):
+            PluginSpec(id="a", app="a", reads=[ok, {**ok, "why": "Again."}])
+        PluginSpec(id="a", app="a", reads=[{**ok, "why": "x" * 120}])
+        for perm in ("reads:calendar/1", "reads:", "reads:calendar.upcoming/1/2"):
+            self.assertFalse(valid_permission(perm), perm)
+
+    def test_contract_shares(self):
+        share = {"name": "calendar-upcoming", "type": "application/json", "title": "Upcoming events",
+                 "contract": "calendar.upcoming/1"}
+        spec = PluginSpec(id="hub_calendar", app="c", shares=[share])
+        self.assertEqual(spec.manifest()["shares"], [share])
+        for bad in ({**share, "type": "text/calendar"}, {**share, "contract": "calendar"},
+                    {**share, "contract": None}):
+            with self.subTest(share=str(bad)), self.assertRaises(ValueError):
+                PluginSpec(id="a", app="a", shares=[bad])
 
 if __name__ == "__main__":
     unittest.main()

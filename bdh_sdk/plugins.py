@@ -64,15 +64,25 @@ KINDS = frozenset({KIND_APP, KIND_CONNECTOR})
 #   notify.phone                 push notifications to the admin's phone (bdh_sdk.notify)
 #   prefs.read                   household preferences in admin conversations' run_tool calls (bdh_sdk.prefs)
 #   appliances.report            a connector pushes its appliances' values, events and signals (bdh_sdk.appliances)
+#   reads:<contract id>          read other apps' datasets of a contract, e.g. reads:calendar.upcoming/1
+#                                (bdh_sdk.contracts; added for each reads={"contract", "why"} entry)
 _ENTITY_GLOB = r"[a-z0-9_*]+(\.[a-z0-9_*]+)?"
 _TOPIC_GLOB = r"[A-Za-z0-9_./*#+-]+"
+# A data contract id: dotted lowercase name, "/", major version (calendar.upcoming/1).
+CONTRACT_ID = r"[a-z][a-z0-9_]*(\.[a-z0-9_]+)+/[0-9]+"
+_CONTRACT_ID_RE = re.compile(CONTRACT_ID)
+READS_PREFIX = "reads:"
 _PERMISSION_RE = re.compile(
     rf"(ha\.read:{_ENTITY_GLOB}"
     r"|ha\.call:[a-z0-9_]+\.([a-z0-9_]+|\*)"
     rf"|events\.(publish|subscribe):{_TOPIC_GLOB}"
     r"|alerts|speakers|media|displays\.read|stays\.read|tools|assistant\.control|notify\.phone|prefs\.read"
-    r"|appliances\.report)"
+    rf"|appliances\.report|reads:{CONTRACT_ID})"
 )
+
+
+def valid_contract_id(contract: str) -> bool:
+    return isinstance(contract, str) and bool(_CONTRACT_ID_RE.fullmatch(contract))
 
 
 def valid_permission(perm: str) -> bool:
@@ -83,7 +93,11 @@ _SHARE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 _DOTTED_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*")
 _MIME_RE = re.compile(r"[a-z]+/[a-z0-9.+-]+")
 SHARE_KEYS = frozenset({"name", "type", "title"})
+SHARE_OPTIONAL_KEYS = frozenset({"contract"})
 MAX_SHARE_TITLE = 80
+CONTRACT_TYPE = "application/json"
+READ_KEYS = frozenset({"contract", "why"})
+MAX_READ_WHY = 120
 
 
 def valid_mime(mime: str) -> bool:
@@ -537,9 +551,14 @@ class PluginSpec:
     ``shares`` declares the files the app publishes for other apps with
     :mod:`bdh_sdk.shares`: dicts with ``name`` (``[a-z0-9][a-z0-9_-]*``, at
     most 40 chars, unique), ``type`` (the main file's MIME type) and
-    ``title`` (1-80 chars). ``reads`` lists the MIME types the app can
-    consume; the hub only uses it to suggest consumers when the admin grants
-    a share. Neither is a permission.
+    ``title`` (1-80 chars), plus an optional ``contract`` (a data contract id
+    such as ``"calendar.upcoming/1"``, see :mod:`bdh_sdk.contracts`; its
+    ``type`` must be ``"application/json"``). ``reads`` lists MIME type
+    strings the app can consume (the hub only uses them to suggest consumers
+    when the admin grants a file share; not a permission) and contract reads
+    ``{"contract": "<id>", "why": "<1-120 chars>"}``: each adds the
+    permission ``reads:<id>`` to ``permissions``, and ``why`` is shown to the
+    admin who approves it.
 
     ``kind`` is :data:`KIND_APP` or :data:`KIND_CONNECTOR`. A connector reads
     vendor appliances for the hub (:mod:`bdh_sdk.appliances`): it lists the
@@ -591,7 +610,7 @@ class PluginSpec:
     companions: tuple[str, ...] = field(default_factory=tuple)
     wake_every: int = 0
     shares: tuple[dict, ...] = field(default_factory=tuple, hash=False)
-    reads: tuple[str, ...] = field(default_factory=tuple)
+    reads: tuple = field(default_factory=tuple, hash=False)  # MIME strings and {"contract", "why"} dicts
     kind: str = KIND_APP
     appliance_types: tuple[str, ...] = field(default_factory=tuple)
     connector: str | None = None
@@ -714,9 +733,11 @@ class PluginSpec:
             raise ValueError(f"plugin {self.id!r} shares and reads must be lists")
         shares = []
         for share in self.shares:
-            if not isinstance(share, dict) or set(share) != SHARE_KEYS:
+            if (not isinstance(share, dict) or not SHARE_KEYS <= set(share)
+                    or set(share) - SHARE_KEYS - SHARE_OPTIONAL_KEYS):
                 raise ValueError(
                     f"plugin {self.id!r} shares must be dicts with exactly {sorted(SHARE_KEYS)}"
+                    f" and optionally {sorted(SHARE_OPTIONAL_KEYS)}"
                 )
             name, mime, title = share["name"], share["type"], share["title"]
             if not isinstance(name, str) or not _SHARE_NAME_RE.fullmatch(name):
@@ -727,15 +748,56 @@ class PluginSpec:
                 raise ValueError(
                     f"plugin {self.id!r} share {name!r} title must be 1-{MAX_SHARE_TITLE} chars"
                 )
-            shares.append({"name": name, "type": mime, "title": title})
+            out = {"name": name, "type": mime, "title": title}
+            if "contract" in share:
+                contract = share["contract"]
+                if not valid_contract_id(contract):
+                    raise ValueError(f"plugin {self.id!r} share {name!r} has invalid contract {contract!r}")
+                if mime != CONTRACT_TYPE:
+                    raise ValueError(
+                        f"plugin {self.id!r} share {name!r} has a contract, so its type must be {CONTRACT_TYPE!r}"
+                    )
+                out["contract"] = contract
+            shares.append(out)
         names = [s["name"] for s in shares]
         if len(names) != len(set(names)):
             raise ValueError(f"plugin {self.id!r} has duplicate share names")
-        for mime in self.reads:
-            if not valid_mime(mime):
-                raise ValueError(f"plugin {self.id!r} has invalid reads type {mime!r}")
+        reads, contracts = [], []
+        for item in self.reads:
+            if isinstance(item, dict):
+                if set(item) != READ_KEYS:
+                    raise ValueError(
+                        f"plugin {self.id!r} contract reads must be dicts with exactly {sorted(READ_KEYS)}"
+                    )
+                contract, why = item["contract"], item["why"]
+                if not valid_contract_id(contract):
+                    raise ValueError(f"plugin {self.id!r} reads has invalid contract {contract!r}")
+                if not isinstance(why, str) or not 1 <= len(why.strip()) <= MAX_READ_WHY \
+                        or len(why) > MAX_READ_WHY:
+                    raise ValueError(
+                        f"plugin {self.id!r} reads {contract!r} why must be 1-{MAX_READ_WHY} chars"
+                    )
+                if contract in contracts:
+                    raise ValueError(f"plugin {self.id!r} reads contract {contract!r} twice")
+                contracts.append(contract)
+                reads.append({"contract": contract, "why": why})
+            elif valid_mime(item):
+                reads.append(item)
+            else:
+                raise ValueError(f"plugin {self.id!r} has invalid reads type {item!r}")
         object.__setattr__(self, "shares", tuple(shares))
-        object.__setattr__(self, "reads", tuple(self.reads))
+        object.__setattr__(self, "reads", tuple(reads))
+        if contracts:
+            if isinstance(self.permissions, (str, bytes)):
+                raise ValueError(f"plugin {self.id!r} permissions must be a list")
+            perms = list(self.permissions)
+            perms += [READS_PREFIX + c for c in contracts if READS_PREFIX + c not in perms]
+            object.__setattr__(self, "permissions", tuple(perms))
+
+    @property
+    def contract_reads(self) -> tuple[str, ...]:
+        """The contract ids this app reads (from ``reads``)."""
+        return tuple(r["contract"] for r in self.reads if isinstance(r, dict))
 
     def manifest(self) -> dict:
         """The container/runtime facts the store and supervisor need."""
@@ -750,7 +812,8 @@ class PluginSpec:
             "wake_every": self.wake_every,
             "provides": sorted(self.provides),
             "shares": [dict(s) for s in self.shares],
-            "reads": sorted(set(self.reads)),
+            "reads": sorted({r for r in self.reads if isinstance(r, str)})
+                     + sorted((dict(r) for r in self.reads if isinstance(r, dict)), key=lambda r: r["contract"]),
             "assistant": self.assistant,
             "occupancy_label": self.occupancy_label if self.occupancy else "",
             "kind": self.kind,

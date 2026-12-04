@@ -666,6 +666,48 @@ url = shares.resolve("bdh-share:p1", opened, request.bdh_hub_origin)     # None:
   to act as another app); see `set_manifest_shares`, `grant_share`,
   `revoke_share` and `share_events`.
 
+### Data contracts (SDK 0.62.0b2+)
+
+A contract is a named, versioned JSON dataset (`calendar.upcoming/1`: the
+next events from the hub calendar, for e.g. Flights). The hub keeps a
+registry of contracts with their schema, size cap and allowed providers;
+`bdh_sdk.contracts` carries a copy so apps validate locally too.
+
+```python
+# provider (must be an allowed provider of the contract)
+spec = PluginSpec(id="hub_calendar", ...,
+                  shares=[{"name": "calendar-upcoming", "type": "application/json",
+                           "title": "Upcoming events",
+                           "contract": "calendar.upcoming/1"}])
+contracts.publish("calendar.upcoming/1", {"generated": "...", "events": [...]})
+
+# consumer: adds the permission "reads:calendar.upcoming/1" automatically
+spec = PluginSpec(id="flights", ...,
+                  reads=[{"contract": "calendar.upcoming/1",
+                          "why": "Spot guests' flights in the calendar"}])
+contracts.state("calendar.upcoming/1")     # "granted" | "declined" | "no_provider"
+for ds in contracts.open_all("calendar.upcoming/1"):
+    ds.provider, ds.provider_title, ds.name, ds.rev, ds.data
+contracts.on_change("calendar.upcoming/1", lambda provider, name: refresh())
+```
+
+- Contract ids match `^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+/[0-9]+$`; a contract
+  share must be `application/json`; `why` is 1-120 chars and is shown to the
+  admin when granting. Reading is granted like any other permission
+  (`reads:<id>`), not per share.
+- `publish` validates, encodes compactly and skips data identical to the
+  last publish. The hub accepts one publish per share per 60 s (`rate_limited`
+  otherwise); the SDK holds back newer data and publishes the latest after
+  the window instead of raising.
+- `open_all` returns every provider's latest valid snapshot (not the app's
+  own), caching by `rev` and asking the hub with `if_rev`; invalid data is
+  dropped with a warning. `shares.list_shares()` entries carry `contract`
+  and `rev`; `shares.open_share(..., if_rev=)` too.
+- Tests: `FakeBroker` grants reads from the spec's `reads:` permissions
+  (`grant_read`/`revoke_read` to change), validates contract publishes and
+  rate-limits them (`contract_publish_interval`), and titles providers from
+  `app_titles`.
+
 ## Admin check
 
 `is_admin(request)` is true when a signed-in, active hub admin (Django staff
@@ -1173,7 +1215,8 @@ and the hub proxies to it inside an iframe.
 
 Manifest fields for the app store: `permissions`, `network`
 (`none`/`outbound`/`lan`), `lifecycle` (`always`/`on_demand`), `memory_mb`,
-`companions`, `wake_every`, `shares`, `reads`. An `on_demand` app is stopped after 10 idle
+`companions`, `wake_every`, `shares` (with `contract` when set), `reads` (MIME strings and
+`{"contract", "why"}` dicts). An `on_demand` app is stopped after 10 idle
 minutes; while it sleeps the hub shows its last status, card and stats and
 only wakes it when they are older than `wake_every` seconds (0 = the hub's
 default, 6 hours). Apps that must update sooner should use `always`.
