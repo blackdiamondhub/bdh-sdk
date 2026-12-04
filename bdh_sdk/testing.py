@@ -219,6 +219,10 @@ PERMISSION_RULES = {
     "stays.current": _require("stays.read"),
     "assistant.status": _anyone,
     "assistant.set": _require("assistant.control"),
+    "lifecycle.hold": _anyone,  # always the caller's own holds and wakes
+    "lifecycle.release": _anyone,
+    "lifecycle.wake_at": _anyone,
+    "lifecycle.cancel_wake": _anyone,
     "notify.phone": _require("notify.phone"),
     "appliances.report": _require("appliances.report"),
     "appliances.event": _require("appliances.report"),
@@ -322,6 +326,9 @@ class FakeBroker:
         self.stay = None  # bdh_sdk.Stay in progress (stays.current); None between stays
         # The voice assistant switch (assistant.status / assistant.set).
         self.assistant = {"enabled": True, "changed_at": None, "source": "", "reason": ""}
+        # lifecycle.*: key -> {"until" (holds) or "at" (wakes): aware datetime, "reason": str}
+        self.holds = {}
+        self.wakes = {}
         self.assistant_tools = {}  # name -> (Tool, fn(args) -> result)
         # The hub's "control things when no stay is active" setting: off, guest
         # sessions between stays only get read-only tools.
@@ -587,6 +594,8 @@ class FakeBroker:
             return self._stay()
         elif op in ("assistant.status", "assistant.set"):
             return self._assistant(op, p)
+        elif op.startswith("lifecycle."):
+            return self._lifecycle(op, p)
         elif op == "notify.phone":
             return self._notify(p)
         elif op in ("appliances.report", "appliances.event", "appliances.signal"):
@@ -726,6 +735,34 @@ class FakeBroker:
             self.assistant = {"enabled": p["enabled"], "changed_at": _utcnow().isoformat(),
                               "source": f"app:{self.app_id}", "reason": str(p.get("reason") or "")[:120]}
         return dict(self.assistant)
+
+    def _lifecycle(self, op, p):
+        import re
+        from datetime import datetime
+
+        key = p.get("key")
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}", key):
+            raise FakeBroker.Error("invalid", "bad key")
+        holds = op in ("lifecycle.hold", "lifecycle.release")
+        table, field = (self.holds, "until") if holds else (self.wakes, "at")
+        if op in ("lifecycle.release", "lifecycle.cancel_wake"):
+            table.pop(key, None)
+        else:
+            try:
+                when = datetime.fromisoformat(p.get(field))
+            except (TypeError, ValueError):
+                when = None
+            if when is None or when.tzinfo is None:
+                raise FakeBroker.Error("invalid", f"{field} must be an ISO time with a timezone")
+            if when <= _utcnow():
+                table.pop(key, None)
+            else:
+                table[key] = {field: when, "reason": str(p.get("reason") or "")[:120]}
+
+        def wire(t):
+            return {k: {f: (v.timestamp() if isinstance(v, datetime) else v) for f, v in e.items()}
+                    for k, e in t.items()}
+        return {"supervised": True, "holds": wire(self.holds), "wakes": wire(self.wakes)}
 
     def _registry(self, platform, instance=None):
         from . import grants

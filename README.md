@@ -899,6 +899,29 @@ keep `reason` short and free of guest names. Hubs without the switch answer
 `status()` with `rpc.BrokerError(code="not_found")`. In tests,
 `FakeBroker.assistant` holds the switch.
 
+## Staying awake (on-demand apps)
+
+The hub stops an `on_demand` app after 10 idle minutes. An app busy with
+something nobody is looking at says so itself; the hub has no per-app rules:
+
+```python
+from bdh_sdk import lifecycle
+
+lifecycle.hold("timer:3", ends_at, "timer running")   # stay up until ends_at
+lifecycle.release("timer:3")                         # done early
+lifecycle.wake_at("flight:AC123", departs - timedelta(hours=2))
+lifecycle.cancel_wake("flight:AC123")
+```
+
+Times are aware datetimes. A hold is at most 24 h ahead (call `hold` again
+to keep going) and a wake at most 30 days; up to 20 of each per app, and a
+past time clears it. Keys are 1-64 letters, digits or `_.:-`. When a hold
+ends the app gets a fresh idle window. A wake doesn't start an app an admin
+stopped. Holds and wakes only ever apply to the calling app; apps not run in
+a container, or with no broker, are always up and the calls do nothing. The
+hub keeps them across restarts. In tests, `FakeBroker.holds` and `.wakes`
+hold them.
+
 ## Assistant tools
 
 An app offers the hub's assistant things to look up or do with a `tools`
