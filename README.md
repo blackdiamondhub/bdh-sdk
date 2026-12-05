@@ -1350,7 +1350,9 @@ and the hub proxies to it inside an iframe.
 - Each HTTP request runs in its own thread, and threads count against the
   container's pids limit (128), so the runtime serves at most 16 requests at
   once (`BDH_MAX_REQUESTS`, 1-32). Up to twice that many more wait up to 5 s
-  for a slot (a waiting request whose client disconnects leaves the queue);
+  for a slot (a waiting request whose connection closes leaves the queue;
+  while waiting it buffers at most 1 MiB of body, 4 MiB across the queue, and
+  a larger or chunked body is left unread until the request runs);
   beyond that a request gets `503` with `Retry-After: 2` instead of a 500.
   The supervisor's health probe (`GET /_bdh/health`) is never queued.
   Websockets aren't counted.

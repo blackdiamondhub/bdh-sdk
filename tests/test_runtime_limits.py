@@ -4,7 +4,8 @@ Each HTTP request runs in its own thread, and threads count against the
 container's pids limit (128). The stress tests serve a real app with
 ``runtime.main()`` in a subprocess whose ``Thread.start`` fails past a thread
 budget, as a full pids cgroup does, then send far more slow requests than the
-cap and close real sockets while queued, at admission and mid-response. No
+cap and close real sockets while queued, at admission and while their
+request runs. No
 request may fail with a 500 or a thread-start error, extra ones get 503 +
 Retry-After, departed clients give up their places, no slot leaks and the
 health probe keeps answering.
@@ -45,6 +46,8 @@ class _App:
 
     async def __call__(self, scope, receive, send):
         self.started += 1
+        if scope.get("client_obj") is not None:
+            scope["client_obj"].reached = True
         if scope["type"] == "http":
             body, more = b"", True
             while more:
@@ -59,24 +62,55 @@ class _App:
         await send({"type": "http.response.body", "body": b"ok"})
 
 
+class _Held:
+    """Body bytes pulled from clients whose request hasn't reached the app yet:
+    what the limiter is holding, measured from outside it."""
+
+    def __init__(self):
+        self.clients = []
+        self.peak = 0
+
+    def sample(self):
+        now = sum(c.pulled for c in self.clients if not c.reached)
+        self.peak = max(self.peak, now)
+
+
 class _Client:
     """One request's receive/send, like uvicorn: the body, then nothing until
-    the client disconnects."""
+    the client disconnects. ``body`` chunks are announced with Content-Length
+    (or ``Transfer-Encoding: chunked``)."""
 
-    def __init__(self, path="/demo/", type="http", method="GET", body=(b"",)):
-        self.scope = {"type": type, "path": path, "method": method}
+    def __init__(self, path="/demo/", type="http", method="GET", body=(b"",), chunked=False,
+                 held=None, fail=None):
+        size = sum(map(len, body))
+        headers = [(b"transfer-encoding", b"chunked")] if chunked else (
+            [(b"content-length", str(size).encode())] if size else [])
+        self.scope = {"type": type, "path": path, "method": method, "headers": headers,
+                      "client_obj": self}
         self.messages = [{"type": "http.request", "body": b, "more_body": i < len(body) - 1}
                          for i, b in enumerate(body)]
         self.left = asyncio.Event()
         self.sent = []
+        self.pulled = 0
+        self.reached = False
+        self.held = held
+        self.fail = fail  # an exception receive() raises once the body is read
+        if held is not None:
+            held.clients.append(self)
 
     def disconnect(self):
         self.left.set()
 
     async def receive(self):
         if self.messages:
-            return self.messages.pop(0)
+            m = self.messages.pop(0)
+            self.pulled += len(m["body"])
+            if self.held is not None:
+                self.held.sample()
+            return m
         await self.left.wait()
+        if self.fail is not None:
+            raise self.fail
         return {"type": "http.disconnect"}
 
     async def send(self, msg):
@@ -85,7 +119,7 @@ class _Client:
     async def run(self, app):
         try:
             await app(self.scope, self.receive, self.send)
-        except RuntimeError:
+        except (RuntimeError, OSError):
             self.sent.append({"type": "error"})
         return self.sent
 
@@ -135,7 +169,7 @@ class ConcurrencyLimitTests(unittest.TestCase):
             self.assertEqual(app.waiting, 0)
             inner.gate.set()
             self.assertEqual(_status(await first)[0], 200)
-            self.assertEqual(app._slots._value, 1)
+            self.assertEqual(app.free, 1)
         asyncio.run(main())
 
     def test_a_failing_request_frees_its_slot(self):
@@ -164,7 +198,7 @@ class ConcurrencyLimitTests(unittest.TestCase):
             inner.gate.set()
             await first
             self.assertEqual(_status(await _call(app))[0], 200)
-            self.assertEqual(app._slots._value, 1)
+            self.assertEqual(app.free, 1)
         asyncio.run(main())
 
     def test_a_client_that_leaves_the_queue_frees_its_place(self):
@@ -189,23 +223,33 @@ class ConcurrencyLimitTests(unittest.TestCase):
             self.assertEqual(_status(await first)[0], 200)
             self.assertEqual(_status(await fresh)[0], 200)
             self.assertEqual(inner.started, 2)  # the departed requests never ran
-            self.assertEqual(app._slots._value, 1)
+            self.assertEqual(app.free, 1)
         asyncio.run(main())
 
     def test_a_client_that_leaves_as_a_slot_frees_does_not_run_or_leak(self):
         async def main():
-            limits, inner = _limits(), _App()
-            app = limits.ConcurrencyLimit(inner, limit=1, queue=1, wait=5)
-            inner.gate.set()
-            first = _Client()
-            first_task = asyncio.ensure_future(first.run(app))
-            waiter = _Client()
-            waiter_task = asyncio.ensure_future(waiter.run(app))
-            waiter.disconnect()  # same loop pass as the slot coming free
-            await asyncio.gather(first_task, waiter_task)
-            self.assertEqual(inner.started, 1)
-            self.assertEqual(waiter.sent, [])
-            self.assertEqual(app._slots._value, 1)
+            limits = _limits()
+            for leave_first in (False, True):
+                with self.subTest(leave_first=leave_first):
+                    inner = _App()
+                    app = limits.ConcurrencyLimit(inner, limit=1, queue=1, wait=5)
+                    first_task = asyncio.ensure_future(_call(app))
+                    await _settle()
+                    waiter = _Client()
+                    waiter_task = asyncio.ensure_future(waiter.run(app))
+                    await _settle()
+                    self.assertEqual(app.waiting, 1)
+                    # The slot comes free and the client leaves in one loop pass.
+                    if leave_first:
+                        waiter.disconnect()
+                        inner.gate.set()
+                    else:
+                        inner.gate.set()
+                        waiter.disconnect()
+                    await asyncio.gather(first_task, waiter_task)
+                    self.assertEqual(inner.started, 1)
+                    self.assertEqual(waiter.sent, [])
+                    self.assertEqual((app.free, app.gone), (1, 1))
         asyncio.run(main())
 
     def test_the_body_read_while_waiting_reaches_the_app(self):
@@ -246,6 +290,96 @@ class ConcurrencyLimitTests(unittest.TestCase):
             self.assertEqual(inner.started, 5)  # all four reached the app while full
             inner.gate.set()
             await asyncio.gather(first, *passed)
+        asyncio.run(main())
+
+    def test_a_same_turn_burst_respects_the_limit_and_the_queue(self):
+        """Every arrival is placed (run, queue or 503) before its first await,
+        so callers started in one loop pass can't all see a free place."""
+        async def main():
+            limits = _limits()
+            for limit, queue, n in ((1, 2, 20), (3, 6, 30), (16, 32, 160)):
+                with self.subTest(limit=limit, queue=queue, n=n):
+                    inner = _App()
+                    app = limits.ConcurrencyLimit(inner, limit=limit, queue=queue, wait=5)
+                    calls = [_Client() for _ in range(n)]
+                    tasks = [asyncio.ensure_future(c.run(app)) for c in calls]  # one loop pass
+                    await _settle()
+                    self.assertEqual((app.running, app.waiting, app.refused, inner.started),
+                                     (limit, queue, n - limit - queue, limit))
+                    inner.gate.set()
+                    statuses = [_status(sent)[0] for sent in await asyncio.gather(*tasks)]
+                    self.assertEqual(statuses.count(200), limit + queue)
+                    self.assertEqual(statuses.count(503), n - limit - queue)
+                    self.assertEqual((app.running, app.waiting, app.free), (0, 0, limit))
+        asyncio.run(main())
+
+    def test_queued_bodies_stay_within_the_budget_and_reach_the_app_intact(self):
+        """Large bodies queue behind a busy slot: the bytes held while queued
+        never pass the shared budget or the per-request cap, the ones that
+        don't fit are left unread, and every body reaches the app whole."""
+        async def main():
+            limits = _limits()
+            inner, held = _App(), _Held()
+            app = limits.ConcurrencyLimit(inner, limit=1, queue=12, wait=5)
+            first = asyncio.ensure_future(_Client(held=held).run(app))
+            await _settle()
+            chunk = 64 * 1024
+            bodies = [bytes([i]) * (900 * 1024) for i in range(8)]           # 8 x 900 KiB: 4 fit
+            bodies.append(bytes([8]) * (limits.BODY_PER_REQUEST + 1))       # over the per-request cap
+            bodies.append(bytes([9]) * (200 * 1024))                         # fits what is left
+            clients = [_Client(method="POST", held=held,
+                               body=[b[k:k + chunk] for k in range(0, len(b), chunk)])
+                       for b in bodies]
+            clients.append(_Client(method="POST", held=held, chunked=True,
+                                   body=[b"x" * chunk] * 20))                 # length unknown
+            tasks = [asyncio.ensure_future(c.run(app)) for c in clients]
+            for _ in range(20):
+                await _settle()
+            self.assertGreater(held.peak, 0)  # queued bodies were read
+            self.assertLessEqual(held.peak, limits.BODY_BUDGET)
+            self.assertEqual(clients[8].pulled, 0)   # over the per-request cap: left unread
+            self.assertEqual(clients[-1].pulled, 0)  # unknown length: left unread
+            self.assertTrue(all(c.pulled <= limits.BODY_PER_REQUEST for c in clients))
+            inner.gate.set()
+            await first
+            for c, t in zip(clients, tasks):
+                self.assertEqual(_status(await t)[0], 200)
+            expected = [b""] + bodies + [b"x" * chunk * 20]
+            self.assertEqual(len(inner.bodies), len(expected))
+            self.assertEqual(sorted(inner.bodies), sorted(expected))  # all of them, whole
+            self.assertLessEqual(held.peak, limits.BODY_BUDGET)
+            self.assertEqual((app.body_held, app.body_reserved), (0, 0))
+            self.assertLessEqual(app.body_peak, limits.BODY_BUDGET)
+        asyncio.run(main())
+
+    def test_a_receive_error_while_queued_does_not_lose_the_slot(self):
+        async def main():
+            limits = _limits()
+            for race in (False, True):
+                with self.subTest(race=race):
+                    inner = _App()
+                    app = limits.ConcurrencyLimit(inner, limit=1, queue=2, wait=5)
+                    first = asyncio.ensure_future(_call(app))
+                    await _settle()
+                    broken = _Client(fail=OSError("connection reset"))
+                    broken_task = asyncio.ensure_future(broken.run(app))
+                    await _settle()
+                    self.assertEqual(app.waiting, 1)
+                    if race:
+                        inner.gate.set()  # the slot frees in the same pass as the error
+                    broken.disconnect()   # its next receive() raises
+                    self.assertEqual(await broken_task, [{"type": "error"}])
+                    self.assertEqual(app.waiting, 0)
+                    inner.gate.set()
+                    self.assertEqual(_status(await first)[0], 200)
+                    # The slot came back: the next request runs at once.
+                    inner.gate.clear()
+                    nxt = asyncio.ensure_future(_call(app))
+                    await _settle()
+                    self.assertEqual(app.running, 1)
+                    inner.gate.set()
+                    self.assertEqual(_status(await nxt)[0], 200)
+                    self.assertEqual((app.free, app.held, app.running, app.waiting), (1, 0, 0, 0))
         asyncio.run(main())
 
     def test_limit_from_env(self):
@@ -311,8 +445,8 @@ class Stats(BaseHTTPRequestHandler):
     def do_GET(self):
         lim = sys.modules["bdh_sdk.runtime.asgi"].http
         body = json.dumps({"peak": PEAK[0], "threads": threading.active_count(), "limit": lim.limit,
-                           "running": lim.running, "waiting": lim.waiting, "free": lim._slots._value,
-                           "gone": lim.gone, "refused": lim.refused}).encode()
+                           "running": lim.running, "waiting": lim.waiting, "free": lim.free,
+                           "gone": lim.gone, "refused": lim.refused, "body_held": lim.body_held}).encode()
         PEAK[0] = threading.active_count()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
@@ -522,7 +656,8 @@ class RuntimeStressTests(unittest.TestCase):
         self.assertEqual([r[0] for r in again], [200] * limit)
         self.assertLess(time.monotonic() - t, 0.95)
 
-    def test_clients_leaving_mid_response_free_their_slots(self):
+    def test_clients_leaving_before_the_response_starts_free_their_slots(self):
+        """Clients close while their view runs, before any response headers."""
         limit = self.stats()["limit"]
         socks = [_send_raw(self.port, "/demo/slow/700") for _ in range(limit)]
         deadline = time.monotonic() + 5
