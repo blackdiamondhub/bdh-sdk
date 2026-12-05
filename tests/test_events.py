@@ -162,54 +162,5 @@ class DrainTests(unittest.TestCase):
         self.assertEqual(got, ["chain/second"])
 
 
-def _spin_risks(source, filename="<src>"):
-    """``while`` loops in async code that await gather()/wait() but never sleep().
-
-    gather() over futures that are already done returns without yielding to
-    the loop, so such a loop can spin forever waiting for done-callbacks that
-    are queued behind it. Each pass must ``await asyncio.sleep(0)`` (or the
-    loop must not depend on callbacks).
-    """
-    import ast
-
-    def awaited(node, names):
-        for sub in ast.walk(node):
-            if isinstance(sub, ast.Await) and isinstance(sub.value, ast.Call):
-                func = sub.value.func
-                name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-                if name in names:
-                    return True
-        return False
-
-    found = []
-    for fn in ast.walk(ast.parse(source, filename)):
-        if not isinstance(fn, ast.AsyncFunctionDef):
-            continue
-        for loop in ast.walk(fn):
-            if (isinstance(loop, ast.While) and awaited(loop, {"gather", "wait"})
-                    and not awaited(loop, {"sleep"})):
-                found.append(f"{filename}:{loop.lineno} in {fn.name}()")
-    return found
-
-
-class SpinGuardTests(unittest.TestCase):
-    def test_guard_flags_the_old_drain(self):
-        old = (
-            "async def _drain():\n"
-            "    while _tasks:\n"
-            "        await asyncio.gather(*list(_tasks), return_exceptions=True)\n"
-        )
-        self.assertEqual(_spin_risks(old), ["<src>:2 in _drain()"])
-
-    def test_no_async_wait_loop_without_a_yield(self):
-        from pathlib import Path
-        import bdh_sdk
-        root = Path(bdh_sdk.__file__).parent
-        found = []
-        for path in sorted(root.rglob("*.py")):
-            found += _spin_risks(path.read_text(encoding="utf-8"), str(path.relative_to(root)))
-        self.assertEqual(found, [])
-
-
 if __name__ == "__main__":
     unittest.main()

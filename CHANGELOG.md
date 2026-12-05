@@ -7,8 +7,7 @@
   now drops finished tasks itself and yields every pass, instead of waiting
   for their done-callbacks, which `gather()` over already-done tasks never let
   run. App test suites saw each later `reset()` wait out its 5 s timeout.
-  Tests reproduce the timing and an AST guard rejects async `while` loops that
-  await `gather()`/`wait()` without yielding.
+  A test reproduces the timing.
 
 ## 0.63.0 (2026-12-04)
 
