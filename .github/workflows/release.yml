@@ -1,11 +1,12 @@
 name: Release
 
 # Tags and publishes a GitHub release for the version in pyproject.toml the
-# first time that version lands on main. Bump the version in a PR to release.
+# first time that version lands on main, or on a release/* maintenance branch
+# (e.g. release/0.63 for a 0.63.x fix). Bump the version in a PR to release.
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/*"]
 
 permissions:
   contents: write
@@ -78,13 +79,17 @@ jobs:
 
           # Moving major tag (e.g. v0) so app repos can pin
           # blackdiamondhub/bdh-sdk/.github/workflows/app-ci.yml@v0. Betas
-          # don't move it; an app opts in with sdk_ref: v<beta>.
+          # don't move it; an app opts in with sdk_ref: v<beta>. Nor does a
+          # maintenance release older than the newest stable one (0.63.1
+          # after 0.64.0): the major tag never moves backwards.
           prerelease_flag=()
           if [ "$PRERELEASE" = "true" ]; then
             prerelease_flag=(--prerelease)
-          else
+          elif python .github/scripts/newest_stable.py "$VERSION" $(git tag -l "${MAJOR}.*"); then
             git tag -fa "$MAJOR" -m "bdh-sdk $VERSION" "$TAG^{commit}"
             git push -f origin "refs/tags/$MAJOR"
+          else
+            echo "$VERSION is older than the newest stable ${MAJOR}.x; leaving $MAJOR alone."
           fi
 
           {
