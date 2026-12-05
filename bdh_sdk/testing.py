@@ -173,7 +173,34 @@ def _read_any(grants, app_id, p):
     return None if g.can_read_any(grants) else "needs an ha.read permission"
 
 
-def _call_rule(grants, app_id, p):
+def _call_rule(grants, app_id, p, picks=None, legacy_ok=True, default="ha"):
+    """``ha.call_service`` under the hub's rules (bdh_sdk.ha_scope).
+
+    A call covered only by a legacy ``ha.call:<d>.<s>`` grant passes as it
+    does on a hub still recording (log mode) unless ``legacy_ok`` is False.
+    Scoped grants are always enforced: payload, targets and picks.
+    """
+    from . import grants as g
+    from .ha_scope import ScopeError, authorize, check_call, parse_call_grant
+    domain, service = p.get("domain"), p.get("service")
+    if not g.can_call(grants, domain, service):
+        return f"may not call {domain}.{service}"
+    legacy = any((pg := parse_call_grant(x)) is not None and pg.kind == "legacy"
+                 and pg.domain == domain and pg.service in ("*", service) for x in grants)
+    if legacy:
+        if legacy_ok:
+            return None
+        return {"message": f"{domain}.{service} is granted for any entity, which this hub no longer allows",
+                "reason": "legacy_grant", "entity_name": None}
+    try:
+        checked = check_call(domain, service, p.get("entity_id"), p.get("extra_data"))
+        authorize(grants, checked, instance=p.get("instance"), default=default, picks=picks)
+    except ScopeError as exc:
+        return {"message": str(exc), "reason": exc.reason, "entity_name": exc.entity}
+    return None
+
+
+def _targets_rule(grants, app_id, p):
     from . import grants as g
     domain, service = p.get("domain"), p.get("service")
     return None if g.can_call(grants, domain, service) else f"may not call {domain}.{service}"
@@ -203,11 +230,11 @@ PERMISSION_RULES = {
     "ha.get_entity_states": _read_many,
     "ha.get_history": _read_many,
     "ha.call_service": _call_rule,
+    "ha.targets": _targets_rule,
     "ha.upload_media": _require("media"),
     "ha.get_tts": _require("media"),
     "ha.get_all_states": _read_any,
     "ha.get_static": _require("media"),
-    "ha.ws_commands": _require("ha.ws"),
     "ha.instances": _read_any,
     "ha.registry": _read_any,
     "speakers.list": _require("speakers"),
@@ -318,6 +345,13 @@ class FakeBroker:
         self.state = {}
         self.secrets = {}
         self.instances = [dict(DEFAULT_INSTANCE)]
+        # Scoped ha.call: what the admin picked or approved, keyed
+        # (instance id, cap) -> set of entity ids, cap being "pick:<glob>" or
+        # "approve:scene" (see bdh_sdk.ha_scope.CallGrant.cap). Use pick().
+        self.ha_picks = {}
+        # A legacy (unscoped) ha.call grant passes as on a hub still recording.
+        # Set False to act like a hub that refuses them.
+        self.ha_legacy_ok = True
         self.registries = {}
         self.ha_states = {}
         self.speakers = []  # speakers.devices entries (dicts); speakers.list/announce/play use them
@@ -399,6 +433,35 @@ class FakeBroker:
         """Answer ``op`` with ``fn(payload)``."""
         self.handlers[op] = fn
         return fn
+
+    def pick(self, cap, *entity_ids, instance=None):
+        """Act as the admin choosing ``entity_ids`` for ``cap`` (``"pick:switch.*"``
+        or ``"approve:scene"``) on ``instance`` (default: the default instance)."""
+        inst = instance or self._default_instance()
+        self.ha_picks.setdefault((inst, cap), set()).update(entity_ids)
+
+    def _targets(self, p):
+        """``ha.targets``: the exact grants, picks and approvals for one service."""
+        from .ha_scope import allowed, parse_call_grant
+        domain, svc = p.get("domain"), p.get("service")
+        inst = self._instance(p)
+        names = {s.get("entity_id"): (s.get("attributes") or {}).get("friendly_name")
+                 for s in self.ha_states.get(inst) or ()}
+        found = set()
+        for perm in self.permissions or ():
+            gr = parse_call_grant(perm)
+            if gr is None or gr.domain != domain:
+                continue
+            if gr.kind == "exact":
+                found.add(gr.target)
+            elif gr.kind == "none" and domain == "notify":
+                found.add(f"notify.{gr.service}")
+            elif gr.kind in ("pick", "approve"):
+                found.update(self.ha_picks.get((inst, gr.cap), ()))
+        ok = sorted(e for e in found if allowed(self.permissions or (), domain, svc, e,
+                                                instance=inst, default=self._default_instance(),
+                                                picks=self.ha_picks) == "scoped")
+        return [{"entity_id": e, "name": names.get(e) or e} for e in ok]
 
     def ops(self, op):
         """Payloads of every call to ``op``, in order."""
@@ -589,7 +652,14 @@ class FakeBroker:
             rule = PERMISSION_RULES.get(op)
             if rule is None:
                 return 404, {"ok": False, "error": {"code": "not_found", "message": f"no op {op}"}}
-            reason = rule(self.permissions, self.app_id, payload if isinstance(payload, dict) else {})
+            body = payload if isinstance(payload, dict) else {}
+            if op == "ha.call_service":
+                reason = rule(self.permissions, self.app_id, body, picks=self.ha_picks,
+                              legacy_ok=self.ha_legacy_ok, default=self._default_instance())
+            else:
+                reason = rule(self.permissions, self.app_id, body)
+            if isinstance(reason, dict):
+                return 403, {"ok": False, "error": {"code": "forbidden", **reason}}
             if reason:
                 return 403, {"ok": False, "error": {"code": "forbidden", "message": reason}}
         elif not any(fnmatch.fnmatchcase(op, g) for g in self.grants):
@@ -639,6 +709,8 @@ class FakeBroker:
             return self._appliances(op, p)
         elif op == "ha.registry":
             return self._registry(p.get("platform"), self._instance(p))
+        elif op == "ha.targets":
+            return self._targets(p)
         elif op == "ha.get_all_states":
             states = self._states(p)
             if states is not None:

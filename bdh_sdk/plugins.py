@@ -53,7 +53,13 @@ KINDS = frozenset({KIND_APP, KIND_CONNECTOR})
 
 # Permissions an app can request; the admin approves a subset.
 #   ha.read:<entity glob>        read states/history, e.g. ha.read:sensor.*
-#   ha.call:<domain>.<service>   call a service, e.g. ha.call:light.turn_on
+#   ha.call:<domain>.<service>@<target>
+#                                call a reviewed service on named entities, e.g.
+#                                ha.call:switch.turn_on@switch.office_tv_socket_1,
+#                                ha.call:light.*@pick:light.* (the admin picks),
+#                                ha.call:scene.turn_on@approve:scene,
+#                                ha.call:notify.mobile_app_x@none (bdh_sdk.ha_scope)
+#   ha.call:<domain>.<service>   legacy: any entity; refused once hubs stop accepting it
 #   events.publish:<topic glob>  publish hub events
 #   events.subscribe:<topic glob>
 #   alerts, speakers, media      raise popups, announce, upload media to HA
@@ -67,6 +73,7 @@ KINDS = frozenset({KIND_APP, KIND_CONNECTOR})
 #   reads:<contract id>          read other apps' datasets of a contract, e.g. reads:calendar.upcoming/1
 #                                (bdh_sdk.contracts; added for each reads={"contract", "why"} entry)
 _ENTITY_GLOB = r"[a-z0-9_*]+(\.[a-z0-9_*]+)?"
+_HA_PATH_RE = re.compile(r"(scheduled|on_demand):[a-z0-9_]{1,40}")
 _TOPIC_GLOB = r"[A-Za-z0-9_./*#+-]+"
 # A data contract id: dotted lowercase name, "/", major version (calendar.upcoming/1).
 CONTRACT_ID = r"[a-z][a-z0-9_]*(\.[a-z0-9_]+)+/[0-9]+"
@@ -75,6 +82,7 @@ READS_PREFIX = "reads:"
 _PERMISSION_RE = re.compile(
     rf"(ha\.read:{_ENTITY_GLOB}"
     r"|ha\.call:[a-z0-9_]+\.([a-z0-9_]+|\*)"
+    r"(@(none|([a-z0-9_]+:)?(pick:[a-z0-9_]+\.[a-z0-9_*]+|approve:scene|[a-z0-9_]+\.[a-z0-9_]+)))?"
     rf"|events\.(publish|subscribe):{_TOPIC_GLOB}"
     r"|alerts|speakers|media|displays\.read|stays\.read|tools|assistant\.control|notify\.phone|prefs\.read"
     rf"|appliances\.report|reads:{CONTRACT_ID})"
@@ -86,7 +94,35 @@ def valid_contract_id(contract: str) -> bool:
 
 
 def valid_permission(perm: str) -> bool:
-    return isinstance(perm, str) and bool(_PERMISSION_RE.fullmatch(perm))
+    """Whether ``perm`` is a permission an app may request.
+
+    A scoped ``ha.call:<d>.<s>@<target>`` must also fit the reviewed service
+    table (:func:`bdh_sdk.ha_scope.call_grant_problem`). The unscoped
+    ``ha.call:<d>.<s>`` still parses during the transition (see
+    :func:`legacy_permissions`).
+    """
+    if not isinstance(perm, str) or not _PERMISSION_RE.fullmatch(perm):
+        return False
+    if perm.startswith("ha.call:") and "@" in perm:
+        from .ha_scope import call_grant_problem
+        return call_grant_problem(perm) is None
+    return True
+
+
+def legacy_permissions(perms) -> list:
+    """The unscoped ``ha.call:`` permissions in ``perms`` (they reach any entity)."""
+    from .ha_scope import is_legacy_call
+    return [p for p in perms or () if is_legacy_call(p)]
+
+
+def permission_problem(perm) -> str | None:
+    """Why ``perm`` isn't valid, in words, or None."""
+    if valid_permission(perm):
+        return None
+    if isinstance(perm, str) and perm.startswith("ha.call:") and "@" in perm:
+        from .ha_scope import call_grant_problem
+        return call_grant_problem(perm)
+    return "not a permission"
 
 # Shares an app publishes for other apps (see bdh_sdk.shares).
 _SHARE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
@@ -616,8 +652,16 @@ class PluginSpec:
     connector: str | None = None
     headless: bool = False
     startup: str | None = None
+    # The lowest hub level (an integer the hub declares) this version needs.
+    # Required (>= 1) when the app asks for scoped ha.call grants.
+    min_hub: int = 0
+    # The features that call Home Assistant services ("scheduled:away",
+    # "on_demand:lights"), passed as ha.call_service(path=...). The hub
+    # shows which ran before it starts blocking.
+    ha_paths: tuple[str, ...] = field(default_factory=tuple)
 
     def __post_init__(self):
+        self._check_ha()
         self._check_connector()
         self._check_headless()
         if bool(self.tools) != bool(self.run_tool):
@@ -655,6 +699,27 @@ class PluginSpec:
             raise ValueError(
                 f"plugin {self.id!r} wake_every must be 0 or {MIN_WAKE_EVERY}..{MAX_WAKE_EVERY} seconds"
             )
+
+    def _check_ha(self):
+        if (not isinstance(self.min_hub, int) or isinstance(self.min_hub, bool)
+                or not 0 <= self.min_hub <= 10_000):
+            raise ValueError(f"plugin {self.id!r} min_hub must be a whole number >= 0")
+        if isinstance(self.ha_paths, (str, bytes)):
+            raise ValueError(f"plugin {self.id!r} ha_paths must be a list")
+        paths = tuple(self.ha_paths)
+        for p in paths:
+            if not isinstance(p, str) or not _HA_PATH_RE.fullmatch(p):
+                raise ValueError(f"plugin {self.id!r} has invalid ha_path {p!r} "
+                                 "(scheduled:<name> or on_demand:<name>)")
+        if len(set(paths)) != len(paths) or len(paths) > 20:
+            raise ValueError(f"plugin {self.id!r} ha_paths must be unique, at most 20")
+        object.__setattr__(self, "ha_paths", paths)
+        perms = () if isinstance(self.permissions, (str, bytes)) else self.permissions
+        scoped = [p for p in perms if isinstance(p, str) and p.startswith("ha.call:") and "@" in p]
+        if scoped and self.min_hub < 1:
+            raise ValueError(f"plugin {self.id!r} asks for scoped ha.call grants, so it needs min_hub >= 1")
+        if scoped and legacy_permissions(perms):
+            raise ValueError(f"plugin {self.id!r} mixes scoped and unscoped ha.call grants")
 
     def _check_saver_sources(self):
         from .provides import MAX_SAVER_SOURCES, SAVER, SaverSource
@@ -818,6 +883,10 @@ class PluginSpec:
             "occupancy_label": self.occupancy_label if self.occupancy else "",
             "kind": self.kind,
             "appliance_types": list(self.appliance_types),
+            # Only when set, so older manifests (and the hub's comparisons of
+            # them) are unchanged.
+            **({"min_hub": self.min_hub} if self.min_hub else {}),
+            **({"ha_paths": list(self.ha_paths)} if self.ha_paths else {}),
         }
 
     @property

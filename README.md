@@ -751,12 +751,48 @@ entities belong to (`id`, `name`, `name_by_user`, `manufacturer`, `model`,
 `area_id`, `disabled_by`), and areas only those an entity or device is in
 (`area_id`, `name`). Older hubs may leave out `areas`. In a container the broker answers it
 (op `ha.registry`, needs any `ha.read` grant) with only the entities the app may
-read, so apps don't need the admin-only `ha.ws` grant that `ws_commands` does.
+read. Raw WebSocket commands (`ws_commands`) aren't available to apps.
+
+### Scoped service calls
+
+Behind the hub broker, `call_service` must fit the app's `ha.call` grants, and
+those name what they reach (`bdh_sdk.ha_scope`):
+
+```python
+PluginSpec(
+    ...,
+    permissions=(
+        "ha.call:switch.turn_on@switch.office_tv_socket_1",  # one entity
+        "ha.call:light.*@pick:light.*",           # lights the admin picks on the hub
+        "ha.call:scene.turn_on@approve:scene",    # scenes the admin approves one by one
+        "ha.call:notify.mobile_app_stefan@none",  # a service that takes no entity
+    ),
+    min_hub=1,                                    # required with scoped grants
+    ha_paths=("scheduled:away", "on_demand:lights"),
+)
+
+ok, err = ha.call_service("light", "turn_on", "light.kitchen", {"brightness": 128},
+                          path="on_demand:lights")
+choices = ha.allowed_targets("light", "turn_on")  # [{"entity_id", "name"}] or None
+```
+
+Only the reviewed services in `ha_scope.SERVICES` (and `notify.mobile_app_*`)
+can be scoped, each with a typed payload; a `<domain>.*` grant means only the
+table's services of that domain. Put targets in `entity_id` (one id or a list of
+up to 20) and nowhere else: `entity_id`, `target`, `area_id`, `device_id`,
+`floor_id` and `label_id` in the service data are refused, as are `all`,
+comma lists and templates. A refused call raises `rpc.PermissionDenied` with
+`reason` and `entity_name`. Scenes, scripts, automations and `input_*` helpers
+can't be picked. The unscoped `ha.call:<domain>.<service>` still loads during
+the transition, but hubs refuse it once every app has moved; a manifest may
+not mix the two. In tests, `FakeBroker.pick("pick:light.*", "light.kitchen")`
+plays the admin's choice.
 
 Read helpers (`get_entity_state`, `get_entity_states`, `get_history`) return
 `None`/`{}` when HA is unreachable, so pages can still render.
 `get_all_states`, `get_registry`, `get_static`, `upload_media` and `ws_commands`
-raise `ha.HAError` instead.
+raise `ha.HAError` instead. `get_static` only fetches paths on Home Assistant
+itself and doesn't follow redirects.
 
 ## Speakers
 

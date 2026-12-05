@@ -1,11 +1,13 @@
 """What an app may ask the broker for: the hub's grant rules.
 
 Grants use the manifest permission grammar (``bdh_sdk.plugins.valid_permission``):
-``ha.read:<entity glob>``, ``ha.call:<domain>.<service|*>``,
+``ha.read:<entity glob>``, ``ha.call:<domain>.<service>@<target>`` (scoped, see
+``bdh_sdk.ha_scope``; the unscoped ``ha.call:<domain>.<service|*>`` is legacy),
 ``events.publish:<topic pattern>``, ``events.subscribe:<topic pattern>``,
 ``alerts``, ``speakers``, ``media``, ``displays.read``, ``stays.read``, ``tools``, ``assistant.control``,
 ``notify.phone``, ``prefs.read``, ``appliances.report``, ``reads:<contract id>``
-(read a typed dataset, see ``bdh_sdk.contracts``), plus the admin-only ``ha.ws``.
+(read a typed dataset, see ``bdh_sdk.contracts``). ``ha.ws`` is no longer
+granted: raw WebSocket commands aren't available to apps.
 
 The hub broker and :class:`bdh_sdk.testing.FakeBroker` both use these, so an
 app's tests refuse exactly what the hub would.
@@ -24,7 +26,7 @@ ASSISTANT_CONTROL = "assistant.control"
 NOTIFY_PHONE = "notify.phone"
 PREFS_READ = "prefs.read"
 APPLIANCES_REPORT = "appliances.report"
-HA_WS = "ha.ws"
+HA_WS = "ha.ws"  # no longer granted (raw WebSocket commands aren't available to apps)
 
 # Topics only the hub publishes (the assistant's audit trail), whatever an
 # app is granted or named.
@@ -46,13 +48,12 @@ def can_read_any(grants):
 
 
 def can_call(grants, domain, service):
+    """Whether any ``ha.call:`` grant (scoped or legacy) names
+    ``domain.service``. Targets are checked by :mod:`bdh_sdk.ha_scope`."""
     if not isinstance(domain, str) or not isinstance(service, str):
         return False
-    for grant in _with_prefix(grants, "ha.call:"):
-        g_domain, _, g_service = grant.partition(".")
-        if g_domain == domain and g_service in ("*", service):
-            return True
-    return False
+    from .ha_scope import can_call_service
+    return can_call_service(grants, domain, service)
 
 
 def _own(app_id):
