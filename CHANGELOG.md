@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.64.0b2 (2026-12-05)
+
+- The compact hold button wraps instead of cutting text: when the label and
+  its second line don't fit on one line, the second line goes under the label
+  and the button grows taller. No hold style uses an ellipsis or one-line
+  clipping any more (a CSS check and a rendered check at 390 and 1920 px). The
+  hub's temporary override can go once it pins this SDK.
+- The runtime caps concurrent HTTP requests (`bdh_sdk.runtime.limits`). Each
+  request is a thread and threads count against the container's pids limit
+  (128), so a burst of ~100 requests used to fail with `can't start new
+  thread` and 500s. Now at most 32 run at once (`BDH_MAX_REQUESTS`, 1-64), up
+  to 64 more wait up to 10 s, and the rest get `503` with `Retry-After: 2`.
+  The health probe is never queued; websockets aren't counted. A stress test
+  serves a real app under a simulated pids limit.
+
 ## 0.64.0b1 (2026-12-04)
 
 - `events.flush()` and `events.reset()` no longer hang the event loop when an

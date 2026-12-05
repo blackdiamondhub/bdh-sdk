@@ -129,20 +129,25 @@ body.theme-night .bdh-hold:focus { outline-color: #ffc489; }
 @-webkit-keyframes bdh-hold-spin { to { -webkit-transform: rotate(360deg); } }
 @keyframes bdh-hold-spin { to { transform: rotate(360deg); } }
 
-/* ── compact: list rows (admin removals); one line, a long reason is cut ── */
+/* ── compact: list rows (admin removals) ──
+ * One line when the label and its second line fit; otherwise the second line
+ * wraps under the label and the button grows taller. Hold text is never cut
+ * with an ellipsis (tests/test_hold.py checks every rule). */
 .bdh-hold[data-hold-variant="compact"] {
     flex-direction: row;
-    flex-wrap: nowrap;
+    -webkit-flex-wrap: wrap;
+    flex-wrap: wrap;
     min-height: 48px;
     padding: 6px 16px;
     border-radius: 12px;
 }
 .bdh-hold[data-hold-variant="compact"] .lbl,
 .bdh-hold[data-hold-variant="compact"] .sub {
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    white-space: normal; overflow: visible; word-wrap: break-word; overflow-wrap: break-word;
+    margin: 0 .25em;
 }
-.bdh-hold[data-hold-variant="compact"] .lbl { -webkit-flex: 0 0 auto; flex: 0 0 auto; font-size: 17px; }
-.bdh-hold[data-hold-variant="compact"] .sub { -webkit-flex: 0 1 auto; flex: 0 1 auto; min-width: 0; margin: 0 0 0 .5em; font-size: 15px; }
+.bdh-hold[data-hold-variant="compact"] .lbl { -webkit-flex: 0 1 auto; flex: 0 1 auto; font-size: 17px; }
+.bdh-hold[data-hold-variant="compact"] .sub { -webkit-flex: 0 1 auto; flex: 0 1 auto; min-width: 0; font-size: 15px; }
 
 /* ── round: single-object action (door unlock) ── */
 .bdh-hold-round {

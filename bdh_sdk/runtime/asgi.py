@@ -9,12 +9,17 @@ try:
 except ImportError:  # an image without the runtime extra's channels: HTTP only
     ProtocolTypeRouter = None
 
+from .limits import ConcurrencyLimit  # noqa: E402
+
+# Each HTTP request is a thread; the cap keeps a burst under the pids limit.
+http = ConcurrencyLimit(get_asgi_application())
+
 if ProtocolTypeRouter is None:
-    application = get_asgi_application()
+    application = http
 else:
     from . import websocket
 
     application = ProtocolTypeRouter({
-        "http": get_asgi_application(),
+        "http": http,
         "websocket": websocket.application(app_spec()),
     })

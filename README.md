@@ -1178,7 +1178,9 @@ works, including buttons added later.
   <span class="lbl">Front door</span>
 </div>
 
-<!-- compact: row height (48 px) for admin removals; 1.5 s, outlined red -->
+<!-- compact: row height (48 px) for admin removals; 1.5 s, outlined red.
+     When .lbl and .sub don't fit on one line, .sub wraps under the label and
+     the button grows taller; hold text is never cut with an ellipsis. -->
 <button type="button" class="bdh-hold" data-bdh-hold data-hold-variant="compact"
         data-hold-tone="danger" data-hold-pending="Removing">
   <span class="lbl">Remove Garage NVR</span><span class="sub">nvr-2.example</span>
@@ -1345,6 +1347,12 @@ and the hub proxies to it inside an iframe.
 - For physical or costly actions (feed the cat, unlock a door, place an
   order) use a [hold button](#hold-buttons) (`data-bdh-hold`, `bdh/hold.js`)
   instead of a confirm dialog.
+- Each HTTP request runs in its own thread, and threads count against the
+  container's pids limit, so the runtime serves at most 32 requests at once
+  (`BDH_MAX_REQUESTS`, 1-64). Up to twice that many more wait up to 10 s for a
+  slot; beyond that a request gets `503` with `Retry-After: 2` instead of a
+  500. The supervisor's health probe (`/_bdh/health`) is never queued.
+  Websockets aren't counted.
 
 Manifest fields for the app store: `permissions`, `network`
 (`none`/`outbound`/`lan`), `lifecycle` (`always`/`on_demand`), `memory_mb`,
