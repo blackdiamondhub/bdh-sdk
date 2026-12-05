@@ -112,6 +112,14 @@ class ContextTests(unittest.TestCase):
                                 "APP_VERSION": "1.2.0"})
         self.assertEqual((self.out / "Dockerfile").read_text(), bdh_build.DOCKERFILE.read_text())
 
+    def test_the_image_keeps_its_lock(self):
+        # Catalog promotion audits /opt/bdh/bdh-lock.txt from the candidate
+        # digest; the template must copy it in from the build context, read-only.
+        template = bdh_build.DOCKERFILE.read_text()
+        self.assertIn("install -m 0444 /tmp/bdh-build/bdh-lock.txt /opt/bdh/bdh-lock.txt", template)
+        # Before the extras, so a custom_base app can't drop or replace it unseen.
+        self.assertLess(template.index("/opt/bdh/bdh-lock.txt"), template.index("#BDH-EXTRA"))
+
     def test_extra_only_with_custom_base(self):
         self.write_config()
         (self.art / bdh_build.EXTRA_NAME).write_text("RUN echo hi\n")

@@ -24,12 +24,15 @@ RUN if [ -n "${APT}" ]; then \
     fi
 
 # Dependencies from the lockfile (exact versions and hashes, wheels only),
-# then the app itself; neither may touch what the base pins.
+# then the app itself; neither may touch what the base pins. The lock is kept
+# at /opt/bdh/bdh-lock.txt, so the image digest covers the exact lock it was
+# built from (catalog promotion audits that copy, not a release download).
 RUN --mount=type=bind,target=/tmp/bdh-build \
     pip install --no-cache-dir --no-deps --require-hashes --only-binary=:all: \
         -c /opt/bdh/constraints.txt -r /tmp/bdh-build/bdh-lock.txt \
     && pip install --no-cache-dir --no-deps --only-binary=:all: \
-        -c /opt/bdh/constraints.txt /tmp/bdh-build/*.whl
+        -c /opt/bdh/constraints.txt /tmp/bdh-build/*.whl \
+    && install -m 0444 /tmp/bdh-build/bdh-lock.txt /opt/bdh/bdh-lock.txt
 
 #BDH-EXTRA
 
