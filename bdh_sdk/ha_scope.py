@@ -49,6 +49,7 @@ _INDIRECT_KEYS = ("area_id", "device_id", "floor_id", "label_id")
 REASONS = frozenset({
     "out_of_scope", "indirect_target", "conflicting_target", "unknown_field",
     "malformed", "template", "not_reviewed", "changed", "legacy_grant", "not_ready",
+    "ambiguous_grant",
 })
 
 PICK_FORBIDDEN_DOMAINS = frozenset({"scene", "script", "automation"})
@@ -81,6 +82,8 @@ class Int(_Field):
     required: bool = False
 
     def check(self, name, value):
+        # Every wrong JSON type (null, bool, float, text, array, object) is
+        # "malformed", never a Python error.
         if isinstance(value, bool) or not isinstance(value, int) or not self.lo <= value <= self.hi:
             raise ScopeError("malformed", f"{name} must be a whole number {self.lo}..{self.hi}")
         return value
@@ -99,7 +102,12 @@ class Num(_Field):
             if not re.fullmatch(r"-?[0-9]{1,6}(\.[0-9]{1,4})?", value):
                 raise ScopeError("malformed", f"{name} must be a number")
             value = float(value)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ScopeError("malformed", f"{name} must be a number")
+        # A huge JSON integer doesn't fit a float: isfinite() would overflow.
+        if isinstance(value, int) and not -(10 ** 15) <= value <= 10 ** 15:
+            raise ScopeError("malformed", f"{name} must be {self.lo:g}..{self.hi:g}")
+        if not math.isfinite(value):
             raise ScopeError("malformed", f"{name} must be a number")
         if not self.lo <= value <= self.hi:
             raise ScopeError("malformed", f"{name} must be {self.lo:g}..{self.hi:g}")
@@ -122,7 +130,8 @@ class Enum(_Field):
     required: bool = False
 
     def check(self, name, value):
-        if value not in self.values:
+        # Type first: an array or object isn't hashable, so "in" would raise.
+        if not isinstance(value, str) or value not in self.values:
             raise ScopeError("malformed", f"{name} must be one of {sorted(self.values)}")
         return value
 
@@ -132,6 +141,7 @@ class Text(_Field):
     max_len: int
     required: bool = False
     pattern: str | None = None
+    not_a_command: bool = False  # notify messages: see is_command_message
 
     def check(self, name, value):
         if not isinstance(value, str) or not value or len(value) > self.max_len:
@@ -140,7 +150,35 @@ class Text(_Field):
             raise ScopeError("template", f"{name} may not contain a template")
         if self.pattern and not re.fullmatch(self.pattern, value):
             raise ScopeError("malformed", f"{name} has characters that aren't allowed")
+        if self.not_a_command and is_command_message(value):
+            raise ScopeError("malformed", f"{name} {value.strip()!r} is a companion-app command, "
+                             "not a message")
         return value
+
+
+# Message values the HA companion apps treat as commands, not text to show
+# (companion.home-assistant.io/docs/notifications/notification-commands).
+# Several work with no ``data`` at all, so refusing ``data`` isn't enough.
+COMMAND_MESSAGES = frozenset({
+    "clear_notification", "remove_channel", "request_location_update", "update_complications",
+    "update_widgets", "tts",
+    "command_activity", "command_app_lock", "command_auto_screen_brightness", "command_bluetooth",
+    "command_ble_transmitter", "command_beacon_monitor", "command_broadcast_intent", "command_dnd",
+    "command_flashlight", "command_high_accuracy_mode", "command_launch_app", "command_media",
+    "command_persistent_connection", "command_ringer_mode", "command_screen_brightness_level",
+    "command_screen_off_timeout", "command_screen_on", "command_stop_tts", "command_update_sensors",
+    "command_volume_level", "command_webview",
+})
+# Any single snake_case token (word_word) looks like a command, including
+# ones the apps add later; ordinary messages have spaces or no underscore.
+_COMMAND_TOKEN_RE = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)+")
+
+
+def is_command_message(value):
+    """Whether notify ``message`` ``value`` would be taken as a companion-app command."""
+    token = value.strip().casefold()
+    return token in COMMAND_MESSAGES or token.startswith("command_") \
+        or bool(_COMMAND_TOKEN_RE.fullmatch(token))
 
 
 @dataclass(frozen=True)
@@ -209,7 +247,8 @@ SERVICES = {
 
 # notify.mobile_app_<name>: HA companion-app push, an ordinary message. No
 # ``data`` (it carries actions, commands and URLs on some platforms).
-NOTIFY = Service({"title": Text(120), "message": Text(1000, required=True)}, targetless=True)
+NOTIFY = Service({"title": Text(120), "message": Text(1000, required=True, not_a_command=True)},
+                 targetless=True)
 
 
 def service(domain, svc):
@@ -375,7 +414,7 @@ def check_call(domain, svc, entity_id=None, extra_data=None):
     for key in _INDIRECT_KEYS:
         if key in extra_data:
             raise ScopeError("indirect_target", f"{key} reaches entities that can't be checked")
-    unknown = sorted(k for k in extra_data if k not in spec.fields)
+    unknown = sorted(str(k) for k in extra_data if k not in spec.fields)
     if unknown:
         raise ScopeError("unknown_field", f"{domain}.{svc} doesn't take {', '.join(map(str, unknown))}")
     for group in spec.exclusive:
@@ -414,35 +453,77 @@ def _same_instance(grant_instance, instance, default):
     return (grant_instance or default) == (instance or default)
 
 
+def _names_service(g, domain, svc):
+    if g.domain != domain:
+        return False
+    if g.service == svc:
+        return True
+    if g.service != "*":
+        return False
+    if g.kind == "legacy":
+        return True
+    return g.kind == "pick" and (svc in domain_services(domain)
+                                 or (domain == "notify" and service(domain, svc) is not None))
+
+
+def governing(grants, domain, svc, *, instance=None, default="ha"):
+    """Which grants decide ``domain.svc`` on ``instance``.
+
+    ``"scoped"``: a valid scoped grant names the service there, and then the
+    scoped grants alone decide (a legacy grant for the same service adds
+    nothing). ``"legacy"``: only legacy grants name it. None: nothing does.
+
+    Raises :class:`ScopeError` (``ambiguous_grant``) when a legacy grant
+    overlaps scoped ones that can't take precedence here (scoped for another
+    instance, or not valid): the hub can't tell which was meant, so it refuses.
+    """
+    legacy = scoped = other = False
+    for perm in grants or ():
+        g = parse_call_grant(perm)
+        if g is None or not _names_service(g, domain, svc):
+            continue
+        if g.kind == "legacy":
+            legacy = True
+        elif call_grant_problem(perm) is not None:
+            other = True
+        elif _same_instance(g.instance, instance, default):
+            scoped = True
+        else:
+            other = True
+    if scoped:
+        return "scoped"
+    if legacy and other:
+        raise ScopeError("ambiguous_grant", f"{domain}.{svc} has both an unlimited grant and a "
+                         "limited one that doesn't apply here; refusing rather than guessing",
+                         f"{domain}.{svc}")
+    return "legacy" if legacy else None
+
+
 def allowed(grants, domain, svc, entity, *, instance=None, default="ha", picks=None):
     """How ``entity`` is allowed for ``domain.svc`` on ``instance``.
 
     Returns ``"scoped"`` (an exact grant, a pick or an approval covers it),
-    ``"legacy"`` (only an unscoped ``ha.call:`` grant does) or None.
+    ``"legacy"`` (only unscoped ``ha.call:`` grants name the service) or None.
+    Scoped grants take precedence over legacy ones for the same service (see
+    :func:`governing`); an ambiguous overlap is None.
 
     ``picks`` maps ``(instance_id, cap)`` to the set of entities the admin
     chose (``cap`` is :attr:`CallGrant.cap`). For notify, ``entity`` is
     ``"notify.<service>"``.
     """
+    try:
+        mode = governing(grants, domain, svc, instance=instance, default=default)
+    except ScopeError:
+        return None
+    if mode != "scoped":
+        return mode
     picks = picks or {}
     inst = instance or default
-    legacy = False
     for perm in grants or ():
         g = parse_call_grant(perm)
-        if g is None or g.domain != domain:
+        if g is None or g.kind == "legacy" or not _names_service(g, domain, svc):
             continue
-        if g.kind == "legacy":
-            if g.service in ("*", svc):
-                legacy = True
-            continue
-        if call_grant_problem(perm) is not None:
-            continue
-        if not _same_instance(g.instance, instance, default):
-            continue
-        if g.service == "*":
-            if g.kind != "pick" or (domain != "notify" and svc not in domain_services(domain)):
-                continue
-        elif g.service != svc:
+        if call_grant_problem(perm) is not None or not _same_instance(g.instance, instance, default):
             continue
         if g.kind == "none" and domain == "notify" and entity == f"notify.{svc}":
             return "scoped"
@@ -451,26 +532,28 @@ def allowed(grants, domain, svc, entity, *, instance=None, default="ha", picks=N
         if g.kind in ("pick", "approve") and entity in picks.get((inst, g.cap), ()):
             if g.kind == "approve" or fnmatchcase(entity, g.target):
                 return "scoped"
-    return "legacy" if legacy else None
+    return None
 
 
 def authorize(grants, checked, *, instance=None, default="ha", picks=None):
     """Check every target of ``checked`` (a :class:`CheckedCall`).
 
-    Returns ``"scoped"`` if every target is covered by scoped grants,
-    ``"legacy"`` if some are covered only by legacy grants, or raises
-    :class:`ScopeError` (``out_of_scope``) naming the first target nothing
-    covers. Indirect reach (groups, scene members) is the hub's job.
+    Returns ``"scoped"`` if scoped grants decide the service and cover every
+    target, ``"legacy"`` if only legacy grants name the service, or raises
+    :class:`ScopeError`: ``out_of_scope`` naming the first target nothing
+    covers, or ``ambiguous_grant``. Indirect reach (groups, scene members) is
+    the hub's job.
     """
-    result = "scoped"
+    d, svc = checked.domain, checked.service
+    mode = governing(grants, d, svc, instance=instance, default=default)
+    if mode is None:
+        raise ScopeError("out_of_scope", f"not allowed to call {d}.{svc}", f"{d}.{svc}")
+    if mode == "legacy":
+        return "legacy"
     for eid in (*checked.targets, *checked.extra_targets):
-        svc = checked.service
-        how = allowed(grants, checked.domain, svc, eid, instance=instance, default=default, picks=picks)
-        if how is None:
-            raise ScopeError("out_of_scope", f"not allowed to {checked.domain}.{svc} {eid}", eid)
-        if how == "legacy":
-            result = "legacy"
-    return result
+        if allowed(grants, d, svc, eid, instance=instance, default=default, picks=picks) != "scoped":
+            raise ScopeError("out_of_scope", f"not allowed to {d}.{svc} {eid}", eid)
+    return "scoped"
 
 
 def can_call_service(grants, domain, svc):

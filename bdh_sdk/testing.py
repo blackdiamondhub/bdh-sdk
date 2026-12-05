@@ -181,18 +181,19 @@ def _call_rule(grants, app_id, p, picks=None, legacy_ok=True, default="ha"):
     Scoped grants are always enforced: payload, targets and picks.
     """
     from . import grants as g
-    from .ha_scope import ScopeError, authorize, check_call, parse_call_grant
+    from .ha_scope import ScopeError, authorize, check_call, governing
     domain, service = p.get("domain"), p.get("service")
     if not g.can_call(grants, domain, service):
         return f"may not call {domain}.{service}"
-    legacy = any((pg := parse_call_grant(x)) is not None and pg.kind == "legacy"
-                 and pg.domain == domain and pg.service in ("*", service) for x in grants)
-    if legacy:
-        if legacy_ok:
-            return None
-        return {"message": f"{domain}.{service} is granted for any entity, which this hub no longer allows",
-                "reason": "legacy_grant", "entity_name": None}
     try:
+        # Scoped grants take precedence over a legacy one for the same
+        # service; an overlap that can't be resolved is refused.
+        mode = governing(grants, domain, service, instance=p.get("instance"), default=default)
+        if mode == "legacy":
+            if legacy_ok:
+                return None
+            return {"message": f"{domain}.{service} is granted for any entity, which this hub no longer allows",
+                    "reason": "legacy_grant", "entity_name": None}
         checked = check_call(domain, service, p.get("entity_id"), p.get("extra_data"))
         authorize(grants, checked, instance=p.get("instance"), default=default, picks=picks)
     except ScopeError as exc:
