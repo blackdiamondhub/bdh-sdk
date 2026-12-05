@@ -105,6 +105,7 @@ Any other `[tool.bdh]` key is an error.
 | `build_app.sh <dir> <base@sha256:…> <tag>` | builds `linux/amd64` from the release assets in `<dir>` and merges the image's manifest into `bdh-app.json` |
 | `smoke.sh <image> [report.json]` | runs the image the way the supervisor does, next to `stub_broker.py`, then measures memory |
 | `app_artifacts.sh <wheel> <pyproject> <out> [base]` | all of the above, as the app workflows run them |
+| `audit.sh <lock> <app> [warn\|fail] [context]` | audits `bdh-lock.txt` against OSV with the hash-pinned pip-audit (`audit-requirements.txt`) through `audit.py` |
 
 `smoke.sh` runs the app with the following settings:
 
@@ -127,3 +128,39 @@ It then records RSS and PSS (summed over the container's processes) and the
 cgroup working set. Pass extra environment variables with
 `SMOKE_ENV_FILE=…`. Use `SMOKE_SETTLE=<s>` to give background workers time
 before the memory is measured.
+
+## Dependency audit
+
+`app-ci.yml` (on PRs) and `app-release.yml` (before publishing) both run
+`audit.sh` on the exact `bdh-lock.txt` they produced. The catalog's build and
+promote workflows run the same script.
+
+- **How the scan is checked.** `audit.py` decides from pip-audit's JSON, never from its exit code. A
+  scan only counts if it lists every locked package **at the locked version**.
+  Anything else, including an OSV outage, is reported as "scan failed",
+  separately from "vulnerable".
+- **Wheels pinned by URL** are scanned under the name and version in the wheel's file
+  name.
+- **Exceptions.** They live in bdh-app-catalog's `audit-exceptions.json`, and every change to them goes through a reviewed PR:
+
+  ```json
+  {"exceptions": [{"id": "GHSA-…", "app": "weather", "package": "urllib3",
+    "version": "1.26.4", "reason": "…", "approved_by": "…",
+    "approved": "2026-12-01", "expires": "2027-02-01"}]}
+  ```
+
+  An exception must match the advisory (its id or an alias), the app (or `"*"`),
+  the package **and** the locked version (a string or a list of exact
+  versions). It is not honoured if `approved_by` is empty, if it has expired,
+  or if it runs for more than 90 days.
+- **Modes.** The `audit` input is `warn` by default: findings appear in the step
+  summary and as annotations, and the build is never failed. In `fail` mode the
+  job fails on:
+  - a finding with no exception;
+  - a bad exception for the app;
+  - a scan failure.
+
+  On PR CI, a scan failure only warns.
+- **Rollout.** Warn mode first. The default flips to `fail` once every catalog
+  app's beta and stable locks have been clean or excepted for 7 days in a row,
+  or on 2027-01-15, whichever comes first.

@@ -77,6 +77,14 @@ on:
         required: false
         type: boolean
         default: false
+      audit:
+        description: >-
+          Dependency audit of bdh-lock.txt against OSV (needs image). "warn" reports
+          findings; "fail" fails the job on a known-vulnerable locked version that
+          has no approved exception in bdh-app-catalog's audit-exceptions.json.
+        required: false
+        type: string
+        default: warn
     secrets:
       hub_token:
         description: Token to read BlackDiamondHub if it is private. Defaults to GITHUB_TOKEN.
@@ -434,6 +442,14 @@ jobs:
             cat "$RUNNER_TEMP/image/bdh-lock.txt"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Audit locked dependencies
+        env:
+          AUDIT: ${{ inputs.audit }}
+        run: |
+          set -euo pipefail
+          app=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$RUNNER_TEMP/image/bdh-app.json")
+          bash .bdh-sdk/builder/audit.sh "$RUNNER_TEMP/image/bdh-lock.txt" "$app" "$AUDIT" pr
 
       - name: Save the image for stack-e2e
         if: ${{ inputs.stack_e2e }}

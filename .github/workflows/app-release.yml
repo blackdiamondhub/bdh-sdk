@@ -52,6 +52,14 @@ on:
         required: false
         type: number
         default: 5
+      audit:
+        description: >-
+          Dependency audit of the bdh-lock.txt being released, against OSV. "warn"
+          reports findings; "fail" refuses to release a known-vulnerable locked
+          version without an approved exception (bdh-app-catalog audit-exceptions.json).
+        required: false
+        type: string
+        default: warn
     outputs:
       released:
         description: "true when a new release was published"
@@ -131,6 +139,15 @@ jobs:
             cat release/smoke.json
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Audit locked dependencies
+        if: steps.version.outputs.exists == 'false'
+        env:
+          AUDIT: ${{ inputs.audit }}
+        run: |
+          set -euo pipefail
+          app=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' release/bdh-app.json)
+          bash .bdh-sdk/builder/audit.sh release/bdh-lock.txt "$app" "$AUDIT" release
 
       - name: Attest build provenance
         if: steps.version.outputs.exists == 'false'
