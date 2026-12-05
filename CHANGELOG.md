@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.64.0b1 (2026-12-04)
+
+- `events.flush()` and `events.reset()` no longer hang the event loop when an
+  async handler finishes in the same loop pass the flush starts in. `_drain`
+  now drops finished tasks itself and yields every pass, instead of waiting
+  for their done-callbacks, which `gather()` over already-done tasks never let
+  run. App test suites saw each later `reset()` wait out its 5 s timeout.
+  A test reproduces the timing.
+
 ## 0.63.0 (2026-12-04)
 
 Promotes 0.63.0b1 to stable with no code changes.

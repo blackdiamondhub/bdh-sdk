@@ -225,7 +225,16 @@ def reset() -> None:
 
 
 async def _drain():
-    while _tasks:
+    # Runs on the dispatcher loop, the only place _tasks changes. A finished
+    # task's discard callback may still be queued behind us, and gather() over
+    # futures that are all done returns without yielding (3.12), so don't wait
+    # for the callbacks: drop done tasks here and yield every pass, letting
+    # queued dispatches and callbacks run.
+    while True:
+        await asyncio.sleep(0)
+        _tasks.difference_update([t for t in _tasks if t.done()])
+        if not _tasks:
+            return
         await asyncio.gather(*list(_tasks), return_exceptions=True)
 
 
