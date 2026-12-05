@@ -42,6 +42,7 @@ MAX_EXCEPTION_DAYS = 90
 PIN = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([A-Za-z0-9.+!_-]+)$")
 DIRECT = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*) @ (\S+)$")
 HASH = re.compile(r"^--hash=sha256:[0-9a-f]{64}$")
+COMMENT = re.compile(r"(^|\s)#.*$")
 EXCEPTION_KEYS = {"id", "app", "package", "version", "reason", "approved_by", "approved", "expires"}
 
 
@@ -53,13 +54,32 @@ class LockError(Exception):
     pass
 
 
-def parse_lock(text):
-    """[(name, version, source)] from a bdh-lock.txt; source is "index" or "url"."""
-    out = []
+def logical_lines(text):
+    """[(first line number, text)]: pip's requirement-file line rules, i.e.
+    comments (``#`` at the start or after whitespace) removed, then lines
+    ending in a backslash joined to the next (pip-compile's layout)."""
+    out, buf, start = [], [], None
     for n, raw in enumerate(text.splitlines(), 1):
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
+        line = COMMENT.sub("", raw).rstrip()
+        if start is None:
+            if not line.strip():
+                continue
+            start = n
+        cont = line.endswith("\\")
+        buf.append(line[:-1] if cont else line)
+        if not cont:
+            out.append((start, " ".join(buf).strip()))
+            buf, start = [], None
+    if buf and " ".join(buf).strip():
+        out.append((start, " ".join(buf).strip()))
+    return out
+
+
+def parse_lock(text):
+    """[(name, version, source)] from a bdh-lock.txt or a pip-compile
+    ``--generate-hashes`` file; source is "index" or "url"."""
+    out = []
+    for n, line in logical_lines(text):
         parts = line.split()
         hashes = [p for p in parts if p.startswith("--hash")]
         req = " ".join(p for p in parts if not p.startswith("--hash"))
