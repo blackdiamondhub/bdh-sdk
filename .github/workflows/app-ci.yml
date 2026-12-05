@@ -174,12 +174,37 @@ jobs:
   selenium:
     if: ${{ inputs.selenium }}
     runs-on: ubuntu-22.04
+    # Live-server tests run on Postgres, like the hub's own selenium job.
+    # The live server answers each request on its own thread; on the
+    # in-memory SQLite of settings_test those threads and the test share one
+    # connection, and overlapping requests break each other's transactions
+    # (TransactionManagementError, 500s, timeouts; bdh-sdk#102).
+    services:
+      postgres:
+        image: postgres:13
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     env:
       APP_ID: ${{ inputs.app_id }}
       PACKAGE: ${{ inputs.package || inputs.app_id }}
       TEST_MODULE: ${{ inputs.test_module || inputs.package || inputs.app_id }}
-      DJANGO_SETTINGS_MODULE: BlackDiamondHub.settings_test
+      # The hub's real settings (Postgres from DB_*), not settings_test.
+      DJANGO_SETTINGS_MODULE: BlackDiamondHub.settings
       DJANGO_SECRET_KEY: ci
+      ALLOWED_HOSTS: localhost
+      DB_NAME: test_db
+      DB_HOST: localhost
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      # Checked by the live-server guard below.
+      BDH_REQUIRE_DB_VENDOR: postgresql
       # A copy of the hub's default site with every app in-process (see the
       # "Use a CI site" step): a site that runs the app as a container
       # leaves it out of INSTALLED_APPS, so its tests could not import.
@@ -250,9 +275,117 @@ jobs:
           done
           echo "go2rtc did not start"; exit 1
 
+      # A test runner that refuses to run live-server or selenium tests on an
+      # in-memory SQLite database, and (with BDH_REQUIRE_DB_VENDOR) on any
+      # database but the one this job provides. It is written from this file,
+      # not imported from bdh-sdk, so it matches this workflow whatever
+      # sdk_ref the app pins. tests/test_ci_live_server_guard.py runs it.
+      - name: Install the live-server guard
+        run: |
+          mkdir -p "$RUNNER_TEMP/bdh_ci"
+          cat > "$RUNNER_TEMP/bdh_ci/bdh_live_server_guard.py" <<'PY'
+          # BEGIN bdh_live_server_guard
+          """Refuse to run live-server tests on a database they can't share.
+
+          Django's live server answers each request on its own thread. On an
+          in-memory SQLite database all of those threads and the test itself
+          share one connection, so overlapping requests run SQL inside each
+          other's transactions and fail at random (bdh-sdk#102).
+
+          Use: manage.py test --testrunner=bdh_live_server_guard.Runner
+          """
+          import os
+          import sys
+          import unittest
+          from urllib.parse import parse_qs, urlsplit
+
+          from django.test.runner import DiscoverRunner
+
+          VENDOR_ENV = "BDH_REQUIRE_DB_VENDOR"
+          LIVE_TAG = "selenium"
+
+
+          def sqlite_in_memory(name):
+              """True when SQLite would open `name` as an in-memory database."""
+              name = str(name or ":memory:")
+              if name == ":memory:" or name.startswith("file::memory:"):
+                  return True
+              if name.startswith("file:"):
+                  query = parse_qs(urlsplit(name).query)
+                  if "memory" in query.get("mode", []):
+                      return True
+              return "mode=memory" in name
+
+
+          def iter_tests(suite):
+              for item in getattr(suite, "subsuites", None) or suite:
+                  if isinstance(item, unittest.TestSuite) or hasattr(item, "subsuites"):
+                      yield from iter_tests(item)
+                  else:
+                      yield item
+
+
+          def is_live(test):
+              from django.test import LiveServerTestCase
+
+              cls = type(test)
+              method = getattr(cls, getattr(test, "_testMethodName", ""), None)
+              if getattr(cls, "__unittest_skip__", False) or getattr(method, "__unittest_skip__", False):
+                  return False
+              tags = set(getattr(cls, "tags", ())) | set(getattr(method, "tags", ()))
+              return isinstance(test, LiveServerTestCase) or LIVE_TAG in tags
+
+
+          def problems(suite, conns=None, required_vendor=None):
+              """A list of reasons the suite must not run; empty when it may."""
+              if conns is None:
+                  from django.db import connections as conns
+              out = []
+              aliases = list(conns)
+              if required_vendor:
+                  for alias in aliases:
+                      vendor = conns[alias].vendor
+                      if vendor != required_vendor:
+                          out.append(f"database {alias!r} is {vendor}; this job runs tests on {required_vendor} ({VENDOR_ENV})")
+              live = sorted({f"{type(t).__module__}.{type(t).__qualname__}" for t in iter_tests(suite) if is_live(t)})
+              if live:
+                  for alias in aliases:
+                      conn = conns[alias]
+                      if conn.vendor == "sqlite":
+                          # The database the test run will create: TEST.NAME,
+                          # else in-memory, whatever NAME says.
+                          name = conn.creation._get_test_db_name()
+                          if sqlite_in_memory(name) or conn.creation.is_in_memory_db(name):
+                              out.append(f"database {alias!r} would test on in-memory SQLite ({name})")
+                  if out:
+                      shown = ", ".join(live[:10]) + (f" and {len(live) - 10} more" if len(live) > 10 else "")
+                      out.append(f"live-server/selenium tests: {shown}")
+              return out
+
+
+          def message(found):
+              return "\n".join(
+                  ["Live-server/Selenium tests need a real database (bdh-sdk#102):"]
+                  + [f"  - {p}" for p in found]
+                  + ["Their request threads share the test's connection on in-memory SQLite and break each other's transactions."]
+              )
+
+
+          class Runner(DiscoverRunner):
+              def build_suite(self, *args, **kwargs):
+                  suite = super().build_suite(*args, **kwargs)
+                  found = problems(suite, required_vendor=os.environ.get(VENDOR_ENV) or None)
+                  if found:
+                      print(message(found), file=sys.stderr)
+                      raise SystemExit(2)
+                  return suite
+          # END bdh_live_server_guard
+          PY
+          echo "PYTHONPATH=$RUNNER_TEMP/bdh_ci" >> "$GITHUB_ENV"
+
       - name: Selenium tests
         working-directory: hub
-        run: python manage.py test "$TEST_MODULE" --settings=BlackDiamondHub.settings_test --tag=selenium -v 2
+        run: python manage.py test "$TEST_MODULE" --testrunner=bdh_live_server_guard.Runner --tag=selenium -v 2
 
       - name: Dump go2rtc logs
         if: ${{ failure() && inputs.go2rtc }}
