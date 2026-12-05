@@ -1178,7 +1178,9 @@ works, including buttons added later.
   <span class="lbl">Front door</span>
 </div>
 
-<!-- compact: row height (48 px) for admin removals; 1.5 s, outlined red -->
+<!-- compact: row height (48 px) for admin removals; 1.5 s, outlined red.
+     When .lbl and .sub don't fit on one line, .sub wraps under the label and
+     the button grows taller; hold text is never cut with an ellipsis. -->
 <button type="button" class="bdh-hold" data-bdh-hold data-hold-variant="compact"
         data-hold-tone="danger" data-hold-pending="Removing">
   <span class="lbl">Remove Garage NVR</span><span class="sub">nvr-2.example</span>
@@ -1345,6 +1347,22 @@ and the hub proxies to it inside an iframe.
 - For physical or costly actions (feed the cat, unlock a door, place an
   order) use a [hold button](#hold-buttons) (`data-bdh-hold`, `bdh/hold.js`)
   instead of a confirm dialog.
+- Each HTTP request runs in its own thread, and threads count against the
+  container's pids limit (128), so the runtime serves at most 16 requests at
+  once (`BDH_MAX_REQUESTS`, 1-32). Up to twice that many more wait up to 5 s
+  for a slot (a waiting request whose connection closes leaves the queue;
+  while waiting it buffers at most 1 MiB of body, 4 MiB across the queue, and
+  a larger or chunked body is left unread until the request runs);
+  beyond that a request gets `503` with `Retry-After: 2` instead of a 500.
+  The supervisor's health probe (`GET /_bdh/health`) is never queued.
+  Websockets aren't counted.
+- The cap counts requests, not threads. A view that starts its own threads
+  multiplies them: a weather cold cache that fetches with ~4 threads per
+  request turns 16 requests into ~64 threads, and a 64-thread discovery pool
+  is half the budget on its own. Bound such pools yourself (a module-level
+  `ThreadPoolExecutor(max_workers=4)` shared by all requests, not one per
+  request), so request threads + your pools + ~40 for the runtime stay
+  under 128.
 
 Manifest fields for the app store: `permissions`, `network`
 (`none`/`outbound`/`lan`), `lifecycle` (`always`/`on_demand`), `memory_mb`,

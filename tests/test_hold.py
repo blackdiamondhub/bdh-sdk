@@ -818,7 +818,123 @@ class HoldButtonTouchTests(_Browser):
         self.assertEqual([h for h in self.holds() if h[1] == "infs"], [])
 
 
+WRAP_PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>body{margin:0;font-family:Arial,sans-serif} .row{padding:8px 16px}</style></head>
+<body>
+ <div class="row"><button id="c-long" type="button" class="bdh-hold" data-bdh-hold data-hold-variant="compact"
+   data-hold-tone="danger"><span class="lbl">Remove Garage NVR</span><span class="sub">garage-nvr-2.slivinski.example.lan</span></button></div>
+ <div class="row"><button id="c-word" type="button" class="bdh-hold" data-bdh-hold data-hold-variant="compact"
+   data-hold-tone="danger"><span class="lbl">Remove</span><span class="sub">averyveryverylongunbrokenhostnamethatcannotwrapatall.example</span></button></div>
+ <div class="row"><button id="c-lbl" type="button" class="bdh-hold" data-bdh-hold data-hold-variant="compact"
+   ><span class="lbl">Remove the garage NVR, its cameras and every recording</span></button></div>
+ <div class="row"><button id="c-short" type="button" class="bdh-hold" data-bdh-hold data-hold-variant="compact"
+   data-hold-tone="danger"><span class="lbl">Remove</span><span class="sub">NVR</span></button></div>
+ <div class="row"><button id="bar" type="button" class="bdh-hold" data-bdh-hold>
+   <span class="lbl">Feed two portions to both cats now</span><span class="sub">0.2 cup each, last fed 2 hours ago</span></button></div>
+ <div class="row"><div class="bdh-hold-round"><button id="round" type="button" class="bdh-hold" data-bdh-hold
+   data-hold-variant="round" aria-label="Unlock"><svg viewBox="0 0 24 24"></svg></button>
+   <span class="lbl">Front door and garage side door</span></div></div>
+</body></html>"""
+
+
+@unittest.skipUnless(_browser_available(), "playwright + chromium not installed")
+class HoldTextWrapTests(_Browser):
+    """At phone width every hold's text is shown in full: it wraps, never cut."""
+
+    WIDTHS = (390, 1920)
+
+    def setUp(self):
+        pass
+
+    def load(self, width, night=False, state=None):
+        self.ctx = self.browser.new_context(viewport={"width": width, "height": 900})
+        self.page = self.ctx.new_page()
+        self.page.set_content(WRAP_PAGE)
+        self.page.add_style_tag(content=HOLD_CSS)
+        if night:
+            self.js("document.body.className = 'theme-night'")
+        if state:
+            self.js("s => document.querySelectorAll('.bdh-hold').forEach(b => b.setAttribute('data-hold', s))", state)
+
+    def tearDown(self):
+        if getattr(self, "ctx", None):
+            self.ctx.close()
+
+    def texts(self):
+        """Each hold text element: its own overflow and whether its button clips it."""
+        return self.js("""() => Array.from(document.querySelectorAll(
+            '.bdh-hold .lbl, .bdh-hold .sub, .bdh-hold-round > .lbl')).map(el => {
+              const cs = getComputedStyle(el), r = el.getBoundingClientRect();
+              const btn = el.closest('.bdh-hold') || el.parentElement;
+              const b = btn.getBoundingClientRect();
+              return {id: (btn.id || btn.parentElement.id) + ' ' + el.className, text: el.textContent,
+                textOverflow: cs.textOverflow, whiteSpace: cs.whiteSpace,
+                scrollW: el.scrollWidth, clientW: el.clientWidth, scrollH: el.scrollHeight, clientH: el.clientHeight,
+                inside: r.left >= b.left - 0.5 && r.right <= b.right + 0.5 && r.top >= b.top - 0.5 && r.bottom <= b.bottom + 0.5,
+                round: !el.closest('.bdh-hold')};
+            })""")
+
+    def rect(self, sel):
+        return self.js("s => { const r = document.querySelector(s).getBoundingClientRect();"
+                       " return {top: r.top, bottom: r.bottom, height: r.height}; }", sel)
+
+    def test_no_hold_text_is_cut(self):
+        for width in self.WIDTHS:
+            for night in (False, True):
+                for state in (None, "ok", "err"):
+                    self.load(width, night, state)
+                    for t in self.texts():
+                        with self.subTest(width=width, night=night, state=state, el=t["id"]):
+                            self.assertNotEqual(t["textOverflow"], "ellipsis")
+                            self.assertNotIn(t["whiteSpace"], ("nowrap", "pre"))
+                            self.assertLessEqual(t["scrollW"], t["clientW"] + 1, t["text"])
+                            self.assertLessEqual(t["scrollH"], t["clientH"] + 1, t["text"])
+                            if not t["round"]:
+                                self.assertTrue(t["inside"], t["text"])
+                    self.ctx.close()
+                    self.ctx = None
+
+    def test_compact_wraps_the_second_line_under_the_label_at_phone_width(self):
+        self.load(390)
+        for bid in ("c-long", "c-word"):
+            with self.subTest(button=bid):
+                lbl, sub = self.rect(f"#{bid} .lbl"), self.rect(f"#{bid} .sub")
+                self.assertGreaterEqual(sub["top"], lbl["bottom"] - 1)
+                # The button grows to hold both lines plus its 6 px padding.
+                self.assertGreaterEqual(self.rect(f"#{bid}")["height"], sub["bottom"] - lbl["top"] + 12 - 1)
+        lbl = self.rect("#c-lbl .lbl")
+        self.assertGreater(lbl["height"], 30)  # the long label itself takes two lines
+        # Short text still fits on one 48 px row.
+        lbl, sub = self.rect("#c-short .lbl"), self.rect("#c-short .sub")
+        self.assertLess(sub["top"], lbl["bottom"])
+        self.assertEqual(round(self.rect("#c-short")["height"]), 48)
+
+    def test_compact_stays_on_one_line_when_it_fits(self):
+        self.load(1920)
+        lbl, sub = self.rect("#c-long .lbl"), self.rect("#c-long .sub")
+        self.assertLess(sub["top"], lbl["bottom"])
+        self.assertEqual(round(self.rect("#c-long")["height"]), 48)
+
+
 class HoldStaticTests(unittest.TestCase):
+    def test_hold_text_is_never_truncated(self):
+        """No hold text style cuts text: no ellipsis, line clamp or one-line clipping.
+
+        The only nowrap allowed is the visually hidden screen-reader line."""
+        css = re.sub(r"/\*.*?\*/", "", HOLD_CSS, flags=re.S)
+        rules = re.findall(r"([^{}]+)\{([^{}]*)\}", css)
+        self.assertGreater(len(rules), 20)
+        for selector, body in rules:
+            selector, body = " ".join(selector.split()), body.lower()
+            with self.subTest(selector=selector):
+                self.assertIsNone(re.search(r"text-overflow\s*:\s*(?!clip\b)", body), body)
+                self.assertNotIn("line-clamp", body)
+                if re.search(r"white-space\s*:\s*(nowrap|pre\b)", body):
+                    self.assertEqual(selector, ".bdh-hold-live")
+                if re.search(r"\.(lbl|sub)\b", selector):
+                    self.assertIsNone(re.search(r"overflow(-x)?\s*:\s*(hidden|clip)", body), body)
+
     def test_runtime_loads_hold_after_embed(self):
         self.assertIn("bdh/hold.css", BASE_HTML)
         embed = BASE_HTML.index("bdh/embed.js")
