@@ -5,7 +5,6 @@ grant doesn't name, whatever field the app puts it in.
 """
 import json
 import unittest
-import urllib.request
 
 from bdh_sdk import ha, ha_scope, plugins, rpc
 from bdh_sdk.ha_scope import ScopeError, allowed, authorize, call_grant_problem, check_call, parse_call_grant
@@ -222,6 +221,78 @@ class PayloadTests(unittest.TestCase):
                 check_call(d, s, None if spec.targetless else f"{d}.a", data)
 
 
+class ValidatorTypeTests(unittest.TestCase):
+    """Every wrong JSON type is ``malformed`` for every field validator, never
+    a Python error (TypeError, OverflowError) escaping to the broker."""
+
+    WRONG = [None, True, False, 0, -1, 10 ** 400, -(10 ** 400), 1.5, float("nan"), float("inf"),
+             "", "x", "1e999", [], [1], ["a"], {}, {"a": 1}, [[]], [{}]]
+
+    def test_each_validator(self):
+        fields = {
+            "Int": (ha_scope.Int(0, 255), [0]),
+            "Num": (ha_scope.Num(0, 1), [0]),
+            "Num(str)": (ha_scope.Num(-1000, 1000, numeric_string=True), [0, -1, 1.5]),
+            "Bool": (ha_scope.Bool(), [True, False]),
+            "Enum": (ha_scope.Enum(ha_scope.HVAC_MODES), []),
+            "Text": (ha_scope.Text(10), ["x", "1e999"]),
+            "Entities": (ha_scope.Entities("media_player"), []),
+        }
+        for label, (field, fine) in fields.items():
+            for value in self.WRONG:
+                if any(type(value) is type(f) and value == f for f in fine):
+                    self.assertEqual(field.check("f", value), value)
+                    continue
+                with self.subTest(field=label, value=repr(value)[:30]):
+                    with self.assertRaises(ScopeError) as cm:
+                        field.check("f", value)
+                    self.assertEqual(cm.exception.reason, "malformed")
+
+    def test_through_check_call(self):
+        cases = [("climate", "set_hvac_mode", "climate.a", "hvac_mode"),
+                 ("climate", "set_temperature", "climate.a", "temperature"),
+                 ("media_player", "volume_set", "media_player.a", "volume_level"),
+                 ("number", "set_value", "number.a", "value"),
+                 ("cover", "set_cover_position", "cover.a", "position"),
+                 ("media_player", "volume_mute", "media_player.a", "is_volume_muted"),
+                 ("media_player", "join", "media_player.a", "group_members"),
+                 ("notify", "mobile_app_stefan", None, "message")]
+        for d, s, e, key in cases:
+            for value in ([1, 2], {"k": "v"}, 10 ** 400, None, [[]]):
+                with self.subTest(call=f"{d}.{s}", value=repr(value)[:20]):
+                    self.assertEqual(_reason(check_call, d, s, e, {key: value}), "malformed")
+
+    def test_odd_keys_and_targets(self):
+        self.assertEqual(_reason(check_call, "switch", "turn_on", "switch.a", {1: "x"}), "unknown_field")
+        for e in ({"entity_id": "switch.a"}, 5, True, [["switch.a"]], [None], [{}]):
+            with self.subTest(entity=repr(e)):
+                self.assertEqual(_reason(check_call, "switch", "turn_on", e), "malformed")
+
+
+class NotifyCommandTests(unittest.TestCase):
+    """Companion-app command messages are refused; ordinary text passes."""
+
+    def reason(self, message):
+        return _reason(check_call, "notify", "mobile_app_stefan", None, {"message": message})
+
+    def test_commands_refused(self):
+        for m in sorted(ha_scope.COMMAND_MESSAGES) + [
+                " request_location_update ", "Clear_Notification", "COMMAND_DND", "command_future_thing",
+                "command_x", "TTS", "tts", "update_widgets", "some_new_command", "a_b"]:
+            with self.subTest(message=m):
+                self.assertEqual(self.reason(m), "malformed")
+
+    def test_messages_pass(self):
+        for m in ["Door opened", "clear notification", "Request location update please",
+                  "hello", "TTS test: kitchen", "Garage open for 10 min", "command", "Commands sent",
+                  "snake_case word in a sentence", "100%", "ok_"]:
+            with self.subTest(message=m):
+                self.assertIsNone(self.reason(m))
+
+    def test_title_may_look_like_a_token(self):
+        self.assertIsNone(_reason(check_call, "notify", "mobile_app_stefan", None,
+                                  {"title": "clear_notification", "message": "hi"}))
+
 class MatchTests(unittest.TestCase):
     """Class-level: across every target form, nothing outside the grant passes."""
 
@@ -303,6 +374,76 @@ class MatchTests(unittest.TestCase):
         self.assertTrue(grants.can_call(["ha.call:light.*"], "light", "flash"))  # legacy
 
 
+class OverlapTests(unittest.TestCase):
+    """Legacy and scoped grants for the same service: scoped decides; an
+    overlap that can't be resolved is refused (ambiguous_grant)."""
+
+    PICKS = {("ha", "pick:switch.*"): {"switch.a"}, ("ha", "pick:switch.tv_*"): {"switch.tv_1"}}
+
+    def how(self, grants, svc="turn_on", entity="switch.b", instance=None):
+        c = check_call("switch", svc, entity)
+        try:
+            return authorize(grants, c, instance=instance, picks=self.PICKS)
+        except ScopeError as exc:
+            return exc.reason
+
+    def test_scoped_takes_precedence(self):
+        cases = [
+            # legacy exact + scoped exact, same service
+            (["ha.call:switch.turn_on", "ha.call:switch.turn_on@switch.a"], "turn_on", "switch.a", "scoped"),
+            (["ha.call:switch.turn_on", "ha.call:switch.turn_on@switch.a"], "turn_on", "switch.b", "out_of_scope"),
+            # legacy wildcard + scoped exact
+            (["ha.call:switch.*", "ha.call:switch.turn_on@switch.a"], "turn_on", "switch.b", "out_of_scope"),
+            # ...the legacy wildcard still decides services nothing scoped names
+            (["ha.call:switch.*", "ha.call:switch.turn_on@switch.a"], "turn_off", "switch.b", "legacy"),
+            # legacy exact + scoped wildcard pick
+            (["ha.call:switch.turn_on", "ha.call:switch.*@pick:switch.*"], "turn_on", "switch.a", "scoped"),
+            (["ha.call:switch.turn_on", "ha.call:switch.*@pick:switch.*"], "turn_on", "switch.b", "out_of_scope"),
+            # legacy wildcard + scoped wildcard
+            (["ha.call:switch.*", "ha.call:switch.*@pick:switch.tv_*"], "toggle", "switch.tv_1", "scoped"),
+            (["ha.call:switch.*", "ha.call:switch.*@pick:switch.tv_*"], "toggle", "switch.a", "out_of_scope"),
+            # order doesn't matter
+            (["ha.call:switch.turn_on@switch.a", "ha.call:switch.turn_on"], "turn_on", "switch.b", "out_of_scope"),
+        ]
+        for grants, svc, entity, want in cases:
+            with self.subTest(grants=grants, svc=svc, entity=entity):
+                self.assertEqual(self.how(grants, svc, entity), want)
+                self.assertEqual(allowed(grants, "switch", svc, entity, picks=self.PICKS),
+                                 want if want != "out_of_scope" else None)
+
+    def test_unresolvable_overlap_is_refused(self):
+        cases = [
+            # scoped for another instance + legacy
+            ["ha.call:switch.turn_on", "ha.call:switch.turn_on@ha_bdl:switch.a"],
+            ["ha.call:switch.*", "ha.call:switch.*@ha_bdl:pick:switch.*"],
+            # an invalid scoped grant + legacy
+            ["ha.call:switch.turn_on", "ha.call:switch.turn_on@light.a"],
+        ]
+        for grants in cases:
+            with self.subTest(grants=grants):
+                self.assertEqual(self.how(grants, entity="switch.a"), "ambiguous_grant")
+                self.assertIsNone(allowed(grants, "switch", "turn_on", "switch.a", picks=self.PICKS))
+        # on the instance the scoped grant names, it decides
+        self.assertEqual(self.how(cases[0], entity="switch.a", instance="ha_bdl"), "scoped")
+
+    def test_fake_broker_follows_the_same_rule(self):
+        def call(perms, entity, legacy_ok=True):
+            with FakeBroker(permissions=perms, install=True) as b:
+                b.ha_legacy_ok = legacy_ok
+                b.on("ha.call_service", lambda p: [True, None])
+                b.pick("pick:switch.*", "switch.a")
+                return ha.call_service("switch", "turn_on", entity)
+
+        both = ["ha.call:switch.*", "ha.call:switch.*@pick:switch.*"]
+        self.assertEqual(call(both, "switch.a"), (True, None))
+        with self.assertRaises(rpc.PermissionDenied) as cm:
+            call(both, "switch.b")
+        self.assertEqual(cm.exception.reason, "out_of_scope")
+        with self.assertRaises(rpc.PermissionDenied) as cm:
+            call(["ha.call:switch.turn_on", "ha.call:switch.turn_on@ha_bdl:switch.a"], "switch.a")
+        self.assertEqual(cm.exception.reason, "ambiguous_grant")
+
+
 class StaticUrlTests(unittest.TestCase):
     BASE = "http://ha.local:8123"
 
@@ -376,6 +517,99 @@ class GetStaticTransportTests(unittest.TestCase):
         with self.assertRaises(ha.HAError):
             ha.get_static("//example.com/x")
         self.assertEqual(self.hits, [])
+
+
+class GetTtsTransportTests(unittest.TestCase):
+    """Against a real HTTP server: the audio fetch stays on HA's origin and
+    under /api/tts_proxy/, and redirects aren't followed."""
+
+    def setUp(self):
+        import http.server
+        import threading
+
+        hits = self.hits = []
+        test = self
+        test.reply_path = "/api/tts_proxy/abc123_en_-_tts.piper.mp3"
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                hits.append(("POST", self.path))
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if test.reply_path == "REDIRECT":
+                    self.send_response(307)
+                    self.send_header("Location", "/api/states")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = json.dumps({"path": test.reply_path, "url": "http://x"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                hits.append(("GET", self.path))
+                if "redirect" in self.path:
+                    self.send_response(302)
+                    self.send_header("Location", "/api/states")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                body = b"MP3"
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        self.srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        url = self.url = f"http://127.0.0.1:{self.srv.server_port}"
+
+        class P:
+            def instances(self):
+                return [{"id": "ha", "name": "HA", "site": "", "default": True}]
+
+            def connection(self, instance=None):
+                return url, "tok"
+
+        ha.set_provider(P())
+        self.addCleanup(ha.set_provider, None)
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+
+    def test_fetches_the_returned_file(self):
+        self.assertEqual(ha.get_tts("tts.piper", "hi"), (b"MP3", "audio/mpeg"))
+        self.assertEqual(self.hits, [("POST", "/api/tts_get_url"), ("GET", self.reply_path)])
+
+    def test_refused_paths_make_no_request(self):
+        port = self.srv.server_port
+        for path in ["/api/states", "/api/tts_proxy/", "/api/tts_proxy/a/b.mp3", "/api/tts_proxy/../states",
+                     "/api/tts_proxy/%2e%2e", "/api/tts_proxy/a.mp3?x=1", "/api/tts_proxyx/a.mp3",
+                     "//evil.example/api/tts_proxy/a.mp3", f"http://127.0.0.2:{port}/api/tts_proxy/a.mp3",
+                     "http://evil.example/api/tts_proxy/a.mp3", "/api/tts_proxy/a%2fb.mp3",
+                     "/api/tts_proxy/..mp3", None, 5, ["x"]]:
+            self.hits.clear()
+            self.reply_path = path
+            with self.subTest(path=path), self.assertRaises(ha.HAError):
+                ha.get_tts("tts.piper", "hi")
+            self.assertEqual(self.hits, [("POST", "/api/tts_get_url")])
+
+    def test_audio_redirect_not_followed(self):
+        self.reply_path = "/api/tts_proxy/redirect.mp3"
+        with self.assertRaises(ha.HAError):
+            ha.get_tts("tts.piper", "hi")
+        self.assertEqual(self.hits, [("POST", "/api/tts_get_url"), ("GET", "/api/tts_proxy/redirect.mp3")])
+
+    def test_get_url_redirect_not_followed(self):
+        self.reply_path = "REDIRECT"
+        with self.assertRaises(ha.HAError):
+            ha.get_tts("tts.piper", "hi")
+        self.assertEqual(self.hits, [("POST", "/api/tts_get_url")])
 
 
 class FakeBrokerTests(unittest.TestCase):

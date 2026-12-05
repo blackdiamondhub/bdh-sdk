@@ -20,7 +20,17 @@ Includes everything in 0.65.0b3 below.
   no comma lists, `all`, globs or templates), no `entity_id`/`target`/
   `area_id`/`device_id`/`floor_id`/`label_id` in the service data, and
   `media_player.join`'s `group_members` checked as targets too. Notify takes
-  only `title` (<=120) and `message` (<=1000); no `data`.
+  only `title` (<=120) and `message` (<=1000); no `data`, and a `message`
+  that the companion app would run as a command (`clear_notification`,
+  `request_location_update`, `TTS`, `command_*`, or any lone
+  `snake_case` token) is refused. Every wrong JSON type in service data
+  (null, array, object, a number too big for a float) is `malformed`.
+- Where a legacy and a scoped grant name the same service, the scoped
+  grants decide (`ha_scope.governing`); a legacy grant overlapping scoped
+  ones that can't apply (another instance, or invalid) is refused as
+  `ambiguous_grant`.
+- `ha.get_tts` fetches only a file directly under `/api/tts_proxy/` on Home
+  Assistant's own origin, and follows no redirects.
 - A refused call raises `PermissionDenied` with `reason` (`out_of_scope`,
   `indirect_target`, `unknown_field`, ...) and `entity_name`.
   `ha.call_service(..., path="on_demand:<name>")` tags the app feature

@@ -16,6 +16,7 @@ install ``bdh-sdk[ha]``. The hub already ships both.
 import json
 import logging
 import os
+import re
 from urllib.parse import urljoin
 
 from .settings import _django_settings
@@ -339,16 +340,39 @@ def get_tts(engine_id, message, options=None, instance=None):
     if options:
         payload["options"] = options
     try:
-        resp = requests.post(url, headers=_headers(token), json=payload, timeout=TIMEOUT)
+        resp = requests.post(url, headers=_headers(token), json=payload, timeout=TIMEOUT,
+                             allow_redirects=False)
         if resp.status_code != 200:
             raise HAError(f"HA returned {resp.status_code} for TTS: {resp.text[:200]}")
         # "url" uses HA's external URL; "path" works from the hub's LAN address.
-        audio = requests.get(urljoin(base, resp.json()["path"]), headers=_headers(token), timeout=30)
-    except (requests.RequestException, ValueError, KeyError) as exc:
+        # Only a TTS file on the configured origin is fetched, without
+        # following redirects: the token never goes anywhere else.
+        audio_url = tts_audio_url(base, resp.json()["path"])
+        audio = requests.get(audio_url, headers=_headers(token), timeout=30, allow_redirects=False)
+    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
         raise HAError(f"TTS failed: {exc}") from exc
     if audio.status_code != 200 or not audio.content:
         raise HAError(f"HA returned {audio.status_code} fetching TTS audio")
     return audio.content, audio.headers.get("Content-Type", "audio/mpeg")
+
+
+TTS_PREFIX = "/api/tts_proxy/"
+_TTS_FILE_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,199}")
+
+
+def tts_audio_url(base, path):
+    """The URL :func:`get_tts` fetches for the ``path`` HA returned: on
+    ``base``'s origin (see :func:`static_url`), one file directly under
+    ``/api/tts_proxy/``, no query. Raises ValueError otherwise."""
+    from urllib.parse import unquote
+
+    url = static_url(base, path)
+    if "?" in path or not path.startswith(TTS_PREFIX):
+        raise ValueError("TTS audio must be a file under " + TTS_PREFIX)
+    name = unquote(path[len(TTS_PREFIX):])
+    if not _TTS_FILE_RE.fullmatch(name) or ".." in name:
+        raise ValueError("TTS audio must be a file under " + TTS_PREFIX)
+    return url
 
 
 def get_all_states(instance=None):
