@@ -1348,11 +1348,19 @@ and the hub proxies to it inside an iframe.
   order) use a [hold button](#hold-buttons) (`data-bdh-hold`, `bdh/hold.js`)
   instead of a confirm dialog.
 - Each HTTP request runs in its own thread, and threads count against the
-  container's pids limit, so the runtime serves at most 32 requests at once
-  (`BDH_MAX_REQUESTS`, 1-64). Up to twice that many more wait up to 10 s for a
-  slot; beyond that a request gets `503` with `Retry-After: 2` instead of a
-  500. The supervisor's health probe (`/_bdh/health`) is never queued.
+  container's pids limit (128), so the runtime serves at most 16 requests at
+  once (`BDH_MAX_REQUESTS`, 1-32). Up to twice that many more wait up to 5 s
+  for a slot (a waiting request whose client disconnects leaves the queue);
+  beyond that a request gets `503` with `Retry-After: 2` instead of a 500.
+  The supervisor's health probe (`GET /_bdh/health`) is never queued.
   Websockets aren't counted.
+- The cap counts requests, not threads. A view that starts its own threads
+  multiplies them: a weather cold cache that fetches with ~4 threads per
+  request turns 16 requests into ~64 threads, and a 64-thread discovery pool
+  is half the budget on its own. Bound such pools yourself (a module-level
+  `ThreadPoolExecutor(max_workers=4)` shared by all requests, not one per
+  request), so request threads + your pools + ~40 for the runtime stay
+  under 128.
 
 Manifest fields for the app store: `permissions`, `network`
 (`none`/`outbound`/`lan`), `lifecycle` (`always`/`on_demand`), `memory_mb`,

@@ -10,10 +10,13 @@
 - The runtime caps concurrent HTTP requests (`bdh_sdk.runtime.limits`). Each
   request is a thread and threads count against the container's pids limit
   (128), so a burst of ~100 requests used to fail with `can't start new
-  thread` and 500s. Now at most 32 run at once (`BDH_MAX_REQUESTS`, 1-64), up
-  to 64 more wait up to 10 s, and the rest get `503` with `Retry-After: 2`.
-  The health probe is never queued; websockets aren't counted. A stress test
-  serves a real app under a simulated pids limit.
+  thread` and 500s. Now at most 16 run at once (`BDH_MAX_REQUESTS`, 1-32), up
+  to 32 more wait up to 5 s (a client that disconnects leaves the queue), and
+  the rest get `503` with `Retry-After: 2`. `GET`/`HEAD /_bdh/health` is never
+  queued; websockets aren't counted. Apps that start threads per request must
+  bound their own pools (README, "Running in a container"). A stress test
+  serves a real app under a simulated pids limit, including clients that
+  disconnect while queued or mid-response.
 
 ## 0.64.0b1 (2026-12-04)
 
