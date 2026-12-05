@@ -574,9 +574,10 @@ class ManifestPermissionTests(unittest.TestCase):
         self.broker.instances = [{"id": "ha", "name": "MI", "site": "mi", "default": True},
                                  {"id": "ha_bdl", "name": "SP", "site": "bdl", "default": False}]
 
-    def test_ws_commands_need_the_admin_grant(self):
-        with self.assertRaises(rpc.PermissionDenied):
+    def test_ws_commands_are_not_available_to_apps(self):
+        with self.assertRaisesRegex(ha.HAError, "not available"):
             ha.ws_commands({"type": "config/entity_registry/list"})
+        self.assertEqual(self.broker.ops("ha.ws_commands"), [])
 
     def test_registry_is_cut_to_readable_entities_with_their_devices_and_areas(self):
         self.broker.registries["ha_bdl"] = self.REG
