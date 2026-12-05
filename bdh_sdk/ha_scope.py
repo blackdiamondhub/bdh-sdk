@@ -453,7 +453,9 @@ def _same_instance(grant_instance, instance, default):
     return (grant_instance or default) == (instance or default)
 
 
-def _names_service(g, domain, svc):
+def names_service(g, domain, svc):
+    """Whether :class:`CallGrant` ``g`` names ``domain.svc`` (a scoped ``*``
+    names only the table's services of the domain)."""
     if g.domain != domain:
         return False
     if g.service == svc:
@@ -480,7 +482,7 @@ def governing(grants, domain, svc, *, instance=None, default="ha"):
     legacy = scoped = other = False
     for perm in grants or ():
         g = parse_call_grant(perm)
-        if g is None or not _names_service(g, domain, svc):
+        if g is None or not names_service(g, domain, svc):
             continue
         if g.kind == "legacy":
             legacy = True
@@ -521,7 +523,7 @@ def allowed(grants, domain, svc, entity, *, instance=None, default="ha", picks=N
     inst = instance or default
     for perm in grants or ():
         g = parse_call_grant(perm)
-        if g is None or g.kind == "legacy" or not _names_service(g, domain, svc):
+        if g is None or g.kind == "legacy" or not names_service(g, domain, svc):
             continue
         if call_grant_problem(perm) is not None or not _same_instance(g.instance, instance, default):
             continue
