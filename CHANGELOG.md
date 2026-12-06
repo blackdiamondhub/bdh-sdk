@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.64.0 (2026-12-06)
+
+Promotes 0.64.0b4 to stable with no code changes (soaked on Mercer Island
+since 2026-12-05). What's new since 0.63.1, detailed in the beta entries below:
+
+- Compact hold buttons wrap their second line instead of cutting it with an
+  ellipsis (0.64.0b2). The hub's temporary override can go once it pins this.
+- The runtime caps concurrent HTTP requests: 16 run, up to 32 wait up to 5 s,
+  the rest get `503` with `Retry-After: 2` (`BDH_MAX_REQUESTS`, 1-32;
+  0.64.0b2).
+- A database that fails to open at startup logs the SQLite code and the data
+  volume's free space first (0.64.0b3).
+- The scroll-down chevron matches the hub's placement rules again (0.64.0b4).
+- `events.flush()`/`reset()` no longer hang when a handler finishes in the
+  same loop pass (0.64.0b1).
+
 ## 0.64.0b4 (2026-12-05)
 
 - The runtime's scroll-down chevron (`bdh/scrollhint.js`) is byte-identical
@@ -58,6 +74,17 @@
   for their done-callbacks, which `gather()` over already-done tasks never let
   run. App test suites saw each later `reset()` wait out its 5 s timeout.
   A test reproduces the timing.
+
+## 0.63.1 (2026-12-05)
+
+Maintenance release from release/0.63 (0.63.0 plus one CI fix; no runtime change).
+
+- `app-ci.yml`: the Selenium job runs on Postgres with the hub's real settings, and
+  a guard runner refuses live-server/Selenium tests on in-memory SQLite or any
+  database but Postgres (#102, #103). Fixes the TransactionManagementError /
+  timeout flakes in app Selenium jobs.
+- `release.yml`: also releases from `release/*` branches; the major tag (`v0`)
+  moves only for the newest stable version.
 
 ## 0.63.0 (2026-12-04)
 
