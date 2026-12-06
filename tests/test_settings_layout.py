@@ -36,7 +36,7 @@ LEAD = ("Every wake the screens heard in the last 30 days, newest first. Label t
         "so the next wake-word model learns from them; clips you don't label are deleted after 30 days. "
         "Nothing here leaves the hub unless you download the dataset.")
 
-# A settings page with every shared control, a note, and a table-heavy card.
+# A settings page with a table-heavy card, every shared control and a note.
 # WIDE is the same page opted in to the wide layout.
 PAGE = """{% extends 'hub_settings/_layout.html' %}
 {% block title %}Example settings{% endblock %}
@@ -47,12 +47,17 @@ PAGE = """{% extends 'hub_settings/_layout.html' %}
   .ex-tbl { width: 100%; border-collapse: collapse; font-size: 14.5px; }
   .ex-tbl th, .ex-tbl td { padding: 10px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
   .ex-tbl .nw { white-space: nowrap; }
+  @media (max-width: 600px) { .ex-tbl thead { display: none; } .ex-tbl tr { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; padding: 10px 12px; border-bottom: 1px solid var(--line); } .ex-tbl td { padding: 0; border: 0; } .ex-tbl td.tx { grid-column: 1 / -1; } } /* phone-fit */
 </style>
 <div class="hst-head"><div><h2>Example</h2><p id="lead">""" + LEAD + """</p></div>
   <div class="act"><a class="hst-btn ghost" id="link-btn" href="#dataset">Download dataset</a>
     <button class="hst-btn" id="save" form="f" data-save>Save</button></div></div>
 <div class="hst-note ok" id="note">""" + LEAD + """</div>
 <form id="f" onsubmit="return false">
+<div class="hst-card"><h3>Clips</h3>
+  <table class="ex-tbl" id="tbl"><thead><tr><th>Time</th><th>Score</th><th>Then you said</th><th>Label</th></tr></thead>
+  <tbody>{% for t in times %}<tr><td class="nw">Fri, Dec 4 · {{ t }}</td><td>87%</td><td class="tx">{{ transcript }}</td>
+    <td><button type="button" class="hst-btn ghost">True wake</button></td></tr>{% endfor %}</tbody></table></div>
 <div class="hst-card"><h3>General</h3>
   <div class="hst-row"><div class="lbl"><b>Enabled</b><small>Turn the feature on.</small></div>
     <div class="ctl"><label class="hst-tog"><input type="checkbox" name="on" aria-label="Enabled"><span></span></label></div></div>
@@ -72,14 +77,13 @@ PAGE = """{% extends 'hub_settings/_layout.html' %}
     <button type="button" class="hst-btn" id="btn-on">Test</button>
     <button type="button" class="hst-btn" id="btn-off" disabled>Test</button>
     <button type="button" class="hst-btn ghost" id="ghost-on">Refresh</button>
-    <button type="button" class="hst-btn ghost" id="ghost-off" disabled>Refresh</button></div></div>
+    <button type="button" class="hst-btn ghost" id="ghost-off" disabled>Refresh</button>
+    <a class="hst-btn ghost" id="aria-off" href="#older" aria-disabled="true" tabindex="-1">Older</a>
+    <button type="button" class="hst-btn ghost" id="icon-on"><i class="fas fa-download" aria-hidden="true"></i> Download</button>
+    <button type="button" class="hst-btn ghost" id="icon-off" disabled><i class="fas fa-download" aria-hidden="true"></i> Download</button></div></div>
 </div>
 <div class="hst-card"><h3>Apps</h3>
   <div class="hst-app"><div class="ph">V</div><div class="lbl"><b>Voice</b><small>0.3.0</small></div><a href="#manage">Manage</a></div></div>
-<div class="hst-card"><h3>Clips</h3>
-  <table class="ex-tbl" id="tbl"><thead><tr><th>Time</th><th>Score</th><th>Then you said</th><th>Label</th></tr></thead>
-  <tbody>{% for t in times %}<tr><td class="nw">Fri, Dec 4 · {{ t }}</td><td>87%</td><td class="tx">{{ transcript }}</td>
-    <td><button type="button" class="hst-btn ghost">True wake</button></td></tr>{% endfor %}</tbody></table></div>
 </form>
 {% endblock %}"""
 
@@ -115,6 +119,11 @@ def render(pages):
 
 
 class StaticTests(unittest.TestCase):
+    def test_button_labels_never_wrap(self):
+        self.assertRegex(LAYOUT, r"\.hst-btn\s*\{[^}]*white-space:\s*nowrap")
+        self.assertRegex(LAYOUT, r"\.hst-head:has\(> div:first-child:not\(\.act\)\)\s*\{\s*flex-wrap:\s*wrap")
+        self.assertRegex(LAYOUT, r"\.hst-head \.act\s*\{[^}]*flex-wrap:\s*wrap")
+
     def test_the_layout_has_the_wide_hook(self):
         self.assertIn('<main class="hst-main{% block hst_main_class %}{% endblock %}">', LAYOUT)
         self.assertRegex(LAYOUT, r"\.hst-main\s*\{[^}]*max-width:\s*900px")
@@ -214,6 +223,100 @@ class SettingsWidthTests(_Page):
                 self.assertLessEqual(self.js("return document.documentElement.scrollWidth"), width)
                 main = self.rect(".hst-main")
                 self.assertLessEqual(main["right"], width, main)
+                self.assertEqual(self.js(CLIPPED), [])
+
+
+# The header's title block, its actions and every button label on the page.
+HEADER = """
+const head = document.querySelector('.hst-head'), block = head.firstElementChild, act = head.querySelector('.act');
+const box = (e) => { const r = e.getBoundingClientRect(); return {left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width}; };
+const wrapped = [];
+for (const b of document.querySelectorAll('.hst-btn')) {
+    if (!b.checkVisibility()) continue;
+    const r = document.createRange(); r.selectNodeContents(b);
+    const lines = new Set(Array.from(r.getClientRects(), q => Math.round(q.top))).size;
+    if (lines > 1 || b.scrollWidth > b.clientWidth + 1) wrapped.push(`${b.textContent.trim()} (${lines} lines)`);
+}
+const main = document.querySelector('.hst-main');
+return {head: box(head), block: box(block), act: box(act), p: box(head.querySelector('p')), main: box(main),
+        buttons: Array.from(act.querySelectorAll('.hst-btn'), b => b.getBoundingClientRect().height),
+        wrapped, overflow: main.scrollWidth - main.clientWidth, page: document.documentElement.scrollWidth - innerWidth};
+"""
+
+
+# Every card's content inside the card (.hst-card hides overflow, so the
+# document can't show what it cuts off), and every control inside the column.
+CLIPPED = """
+const out = [], main = document.querySelector('.hst-main').getBoundingClientRect();
+const name = (e) => `${e.tagName.toLowerCase()}${e.id ? '#' + e.id : ''} "${(e.textContent || e.name || '').trim().slice(0, 20)}"`;
+const outside = (r, c) => r.left < c.left - 1 || r.right > c.right + 1;
+for (const card of document.querySelectorAll('.hst-card')) {
+    if (!card.checkVisibility()) continue;
+    const c = card.getBoundingClientRect();
+    if (card.scrollWidth > card.clientWidth + 1)
+        out.push(`card "${(card.querySelector('h3') || card).textContent.trim().slice(0, 20)}": ${card.scrollWidth - card.clientWidth} px hidden`);
+    for (const e of card.querySelectorAll('a[href], button, input:not([type=hidden]), select, textarea, label, table, td')) {
+        if (!e.checkVisibility()) continue;
+        const r = e.getBoundingClientRect();
+        if (outside(r, c)) out.push(`${name(e)} ${Math.round(r.left)}-${Math.round(r.right)} past the card ${Math.round(c.left)}-${Math.round(c.right)}`);
+    }
+}
+for (const e of document.querySelectorAll('.hst-main a[href], .hst-main button, .hst-main input:not([type=hidden])')) {
+    if (!e.checkVisibility()) continue;
+    const r = e.getBoundingClientRect();
+    if (outside(r, main)) out.push(`${name(e)} past the column`);
+}
+return out;
+"""
+
+
+class HeaderTests(_Page):
+    """The page header (#100 UX review): button labels never wrap; the actions sit
+    top-right beside the title, or on their own row below it on a phone."""
+
+    def test_actions_top_right_on_one_line_on_wide_screens(self):
+        for name in ("form", "wide"):
+            for width, height in ((1920, 1080), (1440, 900)):
+                with self.subTest(page=name, size=(width, height)):
+                    self.show(name, width, height)
+                    got = self.js(HEADER)
+                    self.assertEqual(got["wrapped"], [])
+                    self.assertLess(got["act"]["top"], got["block"]["bottom"], "beside the title, not below it")
+                    self.assertLessEqual(abs(got["act"]["right"] - got["head"]["right"]), 1, "flush right")
+                    self.assertLessEqual(got["p"]["width"], 900)
+
+    def test_actions_get_their_own_row_on_a_phone(self):
+        for name in ("form", "wide"):
+            with self.subTest(page=name):
+                self.show(name, 390, 844)
+                got = self.js(HEADER)
+                self.assertGreaterEqual(got["p"]["width"], 300, got["p"])
+                self.assertGreaterEqual(got["act"]["top"], got["p"]["bottom"], "below the paragraph")
+                self.assertLessEqual(abs(got["act"]["left"] - got["head"]["left"]), 1, "left-aligned")
+                self.assertTrue(got["buttons"] and min(got["buttons"]) >= 48, got["buttons"])
+                self.assertEqual(got["wrapped"], [])
+                self.assertLessEqual(got["page"], 0, "no sideways scroll")
+                self.assertLessEqual(got["overflow"], 0)
+                self.assertEqual(self.js(CLIPPED), [])
+
+    def test_no_button_label_wraps_from_601_to_1920(self):
+        for name in ("form", "wide"):
+            for width in range(601, 1921, 41):
+                with self.subTest(page=name, width=width):
+                    self.show(name, width, 900)
+                    got = self.js(HEADER)
+                    self.assertEqual(got["wrapped"], [])
+                    self.assertLessEqual(got["overflow"], 0, "nothing overflows .hst-main")
+                    self.assertLessEqual(got["page"], 0, "no sideways scroll")
+                    self.assertLessEqual(got["act"]["right"], got["head"]["right"] + 1)
+                    self.assertEqual(self.js(CLIPPED), [], "a card cuts something off")
+
+    def test_nothing_is_cut_off_on_a_phone(self):
+        for name in ("form", "wide"):
+            for width, height in ((390, 844), (360, 800), (600, 900)):
+                with self.subTest(page=name, size=(width, height)):
+                    self.show(name, width, height)
+                    self.assertEqual(self.js(CLIPPED), [])
 
 
 # Every control a person can tap, measured by what takes the tap: a checkbox
@@ -275,7 +378,8 @@ const look = (id) => { const e = document.getElementById(id), cs = getComputedSt
     const ring = rgba(cs.boxShadow || '') ;
     return {bg: bg.slice(0, 3).map(Math.round), fg: fg.slice(0, 3), opacity: +cs.opacity,
             text: contrast(fg, bg), ring: ring && /inset/.test(cs.boxShadow) ? contrast(over(ring, card), card) : 0}; };
-return Object.fromEntries(['btn-on', 'btn-off', 'ghost-on', 'ghost-off', 'save'].map(id => [id, look(id)]));
+return Object.fromEntries(['btn-on', 'btn-off', 'ghost-on', 'ghost-off', 'save', 'aria-off', 'icon-on', 'icon-off']
+    .map(id => [id, look(id)]));
 """
 
     def looks(self):
@@ -305,12 +409,60 @@ return Object.fromEntries(['btn-on', 'btn-off', 'ghost-on', 'ghost-off', 'save']
                 self.frames(2)
                 self.assertEqual(self.looks()["save"], on)
 
+    def test_disabled_links_and_icon_buttons_look_the_same(self):
+        for width, height in ((1920, 1080), (390, 844)):
+            with self.subTest(size=(width, height)):
+                self.show("form", width, height)
+                got = self.looks()
+                self.assertEqual(got["aria-off"], got["btn-off"], "an aria-disabled link")
+                self.assertEqual(got["icon-off"], got["btn-off"], "a disabled button with an icon")
+                self.assertNotEqual(got["icon-on"]["fg"], got["icon-off"]["fg"])
+                icon = self.js("""const b = document.getElementById('icon-off'), i = b.querySelector('i');
+                    const r = document.createRange(); r.selectNodeContents(b.lastChild);
+                    const t = r.getBoundingClientRect(), k = i.getBoundingClientRect(), o = b.getBoundingClientRect();
+                    return {same: getComputedStyle(i).color === getComputedStyle(b).color, opacity: +getComputedStyle(i).opacity,
+                            gap: t.left - k.right, mid: [k.top + k.height / 2, t.top + t.height / 2, o.top + o.height / 2]}""")
+                self.assertTrue(icon["same"], "the icon greys with the label")
+                self.assertEqual(icon["opacity"], 1)
+                self.assertTrue(6 <= icon["gap"] <= 10, f"one gap between icon and label, not gap plus a space: {icon}")
+                self.assertLessEqual(max(icon["mid"]) - min(icon["mid"]), 2, icon)
+
+    def test_disabled_link_takes_no_tap(self):
+        self.show("form", 1920, 1080)
+        self.page.click("#aria-off", force=True)
+        self.frames(2)
+        self.assertNotIn("#older", self.page.url)
+        self.assertEqual(self.js("return getComputedStyle(document.getElementById('aria-off')).pointerEvents"), "none")
+
     def test_hover_does_not_light_up_a_disabled_button(self):
         self.show("form", 1920, 1080)
         before = self.looks()["ghost-off"]
         self.page.hover("#ghost-off")
         self.frames(2)
         self.assertEqual(self.looks()["ghost-off"], before)
+
+
+class ToggleTests(_Page):
+    """The switch draws 58x34; its whole 58x48 box takes the tap."""
+
+    def test_the_whole_box_takes_the_tap(self):
+        for width, height in ((1920, 1080), (390, 844)):
+            with self.subTest(size=(width, height)):
+                self.show("form", width, height)
+                self.js("document.querySelector('.hst-tog').scrollIntoView({block: 'center'})")
+                self.frames(2)
+                box = self.rect(".hst-tog")
+                self.assertGreaterEqual(min(box["width"], box["height"]), 48, box)
+                # Corners and edges of the box, outside the drawn switch.
+                spots = [(box["left"] + 2, box["top"] + 2), (box["right"] - 2, box["top"] + 2),
+                         (box["left"] + 2, box["top"] + box["height"] - 2), (box["left"] + box["width"] / 2, box["top"] + 1)]
+                for x, y in spots:
+                    self.assertEqual(self.js("const e = document.elementFromPoint(arguments[0], arguments[1]);"
+                                             "return e && e.name", x, y), "on", (x, y))
+                    before = self.js("return document.querySelector('input[name=on]').checked")
+                    self.page.mouse.click(x, y)
+                    self.frames(1)
+                    self.assertNotEqual(self.js("return document.querySelector('input[name=on]').checked"), before, (x, y))
 
 
 if __name__ == "__main__":

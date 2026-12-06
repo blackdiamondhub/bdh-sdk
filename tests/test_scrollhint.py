@@ -193,6 +193,10 @@ CONTEXTS = {
                                          "Wind slabs on north and east aspects near ridgecrests."]},
     ]}),
 }
+# The clips page in the wide Settings layout (#100): at 1920 it has no gutter.
+CONTEXTS["clips-wide"] = (CLIPS.replace("{% block section %}",
+                                        "{% block hst_main_class %} hst-wide{% endblock %}\n{% block section %}"),
+                          CONTEXTS["clips"][1])
 
 RENDER = r"""
 import json, sys
@@ -1191,6 +1195,17 @@ class AppPageTests(_Browser):
                     got = self.hint()
                     self.assertEqual(got["over"], [], f"{width} px, {back} px from the end: {got}")
                     self.assertEqual(got["hit"], [], f"{width} px, {back} px from the end: {got}")
+
+    def test_wide_clips_page_chevron_never_covers_a_row_or_button(self):
+        # #100: the wide layout leaves no right gutter at 1920, so the chevron
+        # takes the bottom fade where there is room and otherwise stays away.
+        for width, height in ((1280, 800), (1920, 1080)):
+            with self.subTest(size=(width, height)):
+                self.page.set_viewport_size({"width": width, "height": height})
+                self.open("clips-wide")
+                self.assertIn("hst-main hst-wide", self.pages["clips-wide"])
+                self.sweep()
+                self.at_end_it_goes()
 
     def test_snow_page_keeps_its_chevron_over_the_mountains(self):
         self.page.set_viewport_size({"width": 1920, "height": 1080})

@@ -9,10 +9,17 @@
   900 px, and below 761 px both are the same.
 - `python -m bdh_sdk.lint` also fails on a page that sets its own `max-width`
   on `.hst-main` (cameras popups, gemstone settings: move them to `hst-wide`
-  before this reaches `v0`).
+  before this reaches `v0`). It reads selectors and declarations: a rule
+  whose last compound is the column (`.hst-main[data-x]`, `:is(.hst-main)`)
+  counts, and one that styles another element (`:has(.hst-main)`,
+  `:not(.hst-main)`, `.hst-main p`) or sets `--max-width` doesn't.
 - Settings buttons: a disabled `.hst-btn` has no fill, grey text and a grey
   outline instead of 40 % opacity; an enabled ghost button uses the full text
   colour; a link styled `.hst-btn` centres its label (#95).
+- Settings header: button labels never wrap (`.hst-btn` is `nowrap`). A
+  `.hst-head` that starts with its title block wraps: the actions sit
+  top-right beside the title, or on their own row below it, left-aligned,
+  when they don't fit (phones), so the paragraph keeps the full width.
 - Touch targets are at least 48x48 like the hub's (UI rule 1): `.hst-btn`,
   `.hst-in`, the `.hst-tog` tap box, `.hst-reset`, `.hst-app` links, the
   toolbar's `.navbar-toggle-btn`, `bdh.confirm` buttons and the copied

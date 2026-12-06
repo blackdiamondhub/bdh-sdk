@@ -59,6 +59,44 @@ class NativeDialogTests(unittest.TestCase):
             self.assertEqual(lint.main([d]), 0)
 
 
+# Rule-45 scanner cases at the selector and declaration boundaries. The hub's
+# scanner (BlackDiamondHub hub/tests/test_settings_width.py) runs the same list.
+# (markup, sets the column's width)
+WIDTH_CASES = [
+    ("<style>.hst-main { max-width: 1200px }</style>", True),
+    ("<style>main.hst-main{max-width:none}</style>", True),
+    ("<style>.hst .hst-main,\n.other { max-width: 1560px; }</style>", True),
+    ("<style>.hst-main.hst-wide { max-width: 100% }</style>", True),
+    ("<style>@media (min-width: 761px) { .x { color: red } .hst-main { max-width: 1400px } }</style>", True),
+    ('<style>.hst-main[data-x="a b"] { max-width: 1200px }</style>', True),
+    ("<style>.hst-main[data-x='{a, b}'] { max-width: 1200px }</style>", True),
+    ("<style>.x > :is(.y, .hst-main) { max-width: 1px }</style>", True),
+    ("<style>:where(.hst-wide) { max-width: 1px }</style>", True),
+    ("<style>.hst-main:not(.x) { max-width: 1px }</style>", True),
+    ("<style>.hst-main { color: red; MAX-WIDTH : 1px !important }</style>", True),
+    ("<style>.hst-main { max-inline-size: 1px }</style>", True),
+    ('<main class="hst-main" style="max-width: 1400px">', True),
+    ("<main style='color: red; max-width:1px' class='x hst-main'>", True),
+    ("<main class=hst-main style=max-width:1px>", True),
+    ('<main data-x="a > b" class="hst-main hst-wide" style="max-width:1px">', True),
+    ("<style>.settings:has(.hst-main) { max-width: 1px }</style>", False),
+    ("<style>.other:not(.hst-main) { max-width: 1px }</style>", False),
+    ("<style>.hst-main .vd-tbl td { max-width: 280px }</style>", False),
+    ("<style>.hst-main > p, .hst-wide .note { max-width: 900px }</style>", False),
+    ("<style>.hst-main-x { max-width: 10px }</style>", False),
+    ("<style>.hst-main { --max-width: 10px; min-width: 0 }</style>", False),
+    ('<style>.hst-main { content: "max-width: 1px; x" }</style>', False),
+    ("<style>.hst-main::before { max-width: 1px }</style>", False),
+    ('<style>[data-x=".hst-main"] { max-width: 1px }</style>', False),
+    ("<style>/* .hst-main { max-width: 1px } */</style>", False),
+    ('<main class="hst-main" data-style="max-width:1px">', False),
+    ('<div data-class="hst-main" style="max-width:1px">', False),
+    ('<main class="hst-main" style="--max-width:1px">', False),
+    ('<main class="hst-mainx" style="max-width:1px">', False),
+    ('<main class="hst-main" title="style=max-width:1px">', False),
+]
+
+
 class WidthOverrideTests(unittest.TestCase):
     """UI rule 45: settings pages take the layout's two widths and never set their own."""
 
@@ -103,6 +141,14 @@ class WidthOverrideTests(unittest.TestCase):
             "app/tests/fixture.html": "<style>.hst-main { max-width: 1px; }</style>\n",
             "app/static/vendor/lib.css": ".hst-main { max-width: 1px; }\n",
         }), [])
+
+    def test_selector_and_declaration_boundaries(self):
+        for text, flagged in WIDTH_CASES:
+            with self.subTest(text=text):
+                self.assertEqual(bool(self.check({"app/templates/app/page.html": text + "\n"})), flagged)
+                if text.startswith("<style>"):
+                    css = text[len("<style>"):-len("</style>")]
+                    self.assertEqual(bool(self.check({"app/static/app/page.css": css + "\n"})), flagged)
 
     def test_exit_code(self):
         with tempfile.TemporaryDirectory() as d:

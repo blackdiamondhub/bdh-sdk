@@ -69,28 +69,121 @@ def native_dialogs(root):
 CSS_SUFFIXES = {".css", ".html", ".htm"}
 # Django template tags hold braces that would break the CSS rule scan below.
 TEMPLATE_TAG = re.compile(r"\{%.*?%\}|\{\{.*?\}\}|\{#.*?#\}", re.S)
+MARKUP_COMMENT = re.compile(r"/\*.*?\*/|<!--.*?-->", re.S)
 STYLE_BLOCK = re.compile(r"(<style\b[^>]*>)(.*?)</style>", re.S | re.I)
-CSS_RULE = re.compile(r"([^{}]*)\{([^{}]*)\}")
-WIDTH_SELECTOR = re.compile(r"\.hst-(?:main|wide)(?![\w-])")
-COMBINATOR = re.compile(r"\s*[>+~]\s*|\s+")
-MAX_WIDTH = re.compile(r"(?<![\w-])max-width\s*:", re.I)
-INLINE = re.compile(r"<[a-z][^>]*>", re.S | re.I)
-INLINE_MAIN = re.compile(r"""class\s*=\s*["'][^"']*\bhst-main\b""", re.I)
-INLINE_WIDTH = re.compile(r"""style\s*=\s*["'][^"']*max-width\s*:""", re.I)
+# A quoted CSS string: its contents are blanked before parsing, so a brace,
+# comma, semicolon or space inside one never splits anything.
+CSS_STRING = re.compile(r""""(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'""", re.S)
+CSS_RULE = re.compile(r"([^{};]*)\{([^{}]*)\}")
+HTML_TAG = re.compile(r"""<[a-zA-Z](?:"[^"]*"|'[^']*'|[^'">])*>""")
+HTML_ATTR = re.compile(r"""([^\s=/>"']+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+))?""")
+CLASS_NAME = re.compile(r"\.(-?[_a-zA-Z][\w-]*)")
+PSEUDO_NAME = re.compile(r":([-\w]+)$")
+WIDTH_CLASSES = {"hst-main", "hst-wide"}
+WIDTH_PROPERTIES = {"max-width", "max-inline-size"}
+# Functional pseudo-classes that match the element itself when an argument
+# does: `:is(.hst-main)` is the column, `:has(.hst-main)` and `:not(.hst-main)`
+# are some other element.
+SAME_ELEMENT = {"is", "where", "matches", "-webkit-any", "-moz-any"}
 
 
 def _blank(pattern, text):
     return pattern.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
 
 
-def _targets_main(selectors):
-    """True when a selector in the list styles the main column itself (its last
-    compound names .hst-main or .hst-wide), not something inside it."""
-    for sel in selectors.split(","):
-        parts = [p for p in COMBINATOR.split(sel.strip()) if p]
-        if parts and WIDTH_SELECTOR.search(parts[-1]):
-            return True
-    return False
+def _blank_strings(css):
+    """Strings keep their quotes and lose their contents (newlines kept)."""
+    return CSS_STRING.sub(lambda m: m.group()[0] + re.sub(r"[^\n]", " ", m.group()[1:-1]) + m.group()[-1], css)
+
+
+def _split_top(text, seps):
+    """(offset, part) for each piece of ``text`` split at ``seps`` outside () and []."""
+    depth, start = 0, 0
+    for i, ch in enumerate(text):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(depth - 1, 0)
+        elif not depth and ch in seps:
+            yield start, text[start:i]
+            start = i + 1
+    yield start, text[start:]
+
+
+def _close(text, i):
+    """Index of the bracket closing the one at ``i``."""
+    depth = 0
+    for j in range(i, len(text)):
+        if text[j] in "([":
+            depth += 1
+        elif text[j] in ")]":
+            depth -= 1
+            if not depth:
+                return j
+    return len(text)
+
+
+def _styles_column(selector):
+    """True when ``selector`` styles the Settings column itself: its last
+    compound names .hst-main or .hst-wide (directly or in :is()/:where()),
+    not an element inside it, an ancestor (:has) or another element (:not)."""
+    sel, depth, cut = selector.strip(), 0, 0
+    for i, ch in enumerate(sel):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(depth - 1, 0)
+        elif not depth and (ch.isspace() or ch in ">+~"):
+            cut = i + 1
+    compound, own, i = sel[cut:], [], 0
+    if "::" in compound:
+        return False  # a pseudo-element, not the column
+    while i < len(compound):
+        ch = compound[i]
+        if ch in "([":
+            j = _close(compound, i)
+            if ch == "(":
+                name = PSEUDO_NAME.search("".join(own))
+                if name and name.group(1).lower() in SAME_ELEMENT and any(
+                        _styles_column(s) for _, s in _split_top(compound[i + 1:j], ",")):
+                    return True
+            i = j + 1
+            continue
+        own.append(ch)
+        i += 1
+    return bool(WIDTH_CLASSES.intersection(CLASS_NAME.findall("".join(own))))
+
+
+def _width_declarations(block):
+    """Offsets in a declaration block of each max-width (custom properties such
+    as --max-width aren't one)."""
+    for start, decl in _split_top(block, ";"):
+        name, colon, _ = decl.partition(":")
+        if colon and name.strip().lower() in WIDTH_PROPERTIES:
+            yield start + len(name) - len(name.lstrip())
+
+
+def css_width_overrides(css):
+    """Offsets in a style sheet (comments and template tags already blanked) of
+    each max-width that applies to the Settings column."""
+    css = _blank_strings(css)
+    for rule in CSS_RULE.finditer(css):
+        if any(_styles_column(s) for _, s in _split_top(rule.group(1), ",")):
+            for at in _width_declarations(rule.group(2)):
+                yield rule.start(2) + at
+
+
+def inline_width_overrides(html):
+    """Offsets in markup (comments and template tags already blanked) of each
+    tag whose class list has hst-main or hst-wide and whose style attribute
+    sets a max-width."""
+    for tag in HTML_TAG.finditer(html):
+        attrs = {}
+        for a in HTML_ATTR.finditer(tag.group(), re.match(r"<[a-zA-Z][\w-]*", tag.group()).end()):
+            attrs.setdefault(a.group(1).lower(), (a.group(2) or "").strip("\"'"))
+        if WIDTH_CLASSES.intersection(attrs.get("class", "").split()) and \
+                any(True for _ in _width_declarations(_blank_strings(attrs.get("style", "")))):
+            yield tag.start()
 
 
 def width_overrides(root):
@@ -102,21 +195,14 @@ def width_overrides(root):
         except (OSError, UnicodeDecodeError):
             continue
         raw = text.splitlines()
-        clean = _blank(TEMPLATE_TAG, _blank(re.compile(r"/\*.*?\*/|<!--.*?-->", re.S), text))
+        clean = _blank(TEMPLATE_TAG, _blank(MARKUP_COMMENT, text))
         if path.suffix.lower() == ".css":
             sheets = [(0, clean)]
         else:
             sheets = [(m.start(2), m.group(2)) for m in STYLE_BLOCK.finditer(clean)]
-        hits = set()
-        for offset, css in sheets:
-            for rule in CSS_RULE.finditer(css):
-                if _targets_main(rule.group(1)) and MAX_WIDTH.search(rule.group(2)):
-                    at = offset + rule.start(2) + MAX_WIDTH.search(rule.group(2)).start()
-                    hits.add(clean.count("\n", 0, at) + 1)
+        hits = {clean.count("\n", 0, offset + at) + 1 for offset, css in sheets for at in css_width_overrides(css)}
         if path.suffix.lower() != ".css":
-            for tag in INLINE.finditer(clean):
-                if INLINE_MAIN.search(tag.group()) and INLINE_WIDTH.search(tag.group()):
-                    hits.add(clean.count("\n", 0, tag.start()) + 1)
+            hits |= {clean.count("\n", 0, at) + 1 for at in inline_width_overrides(clean)}
         found += [(str(rel).replace("\\", "/"), n, raw[n - 1].strip()) for n in sorted(hits)]
     return found
 
