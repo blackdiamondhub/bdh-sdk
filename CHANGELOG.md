@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.65.0b2 (unreleased)
+
+- `displays.status()` adds `screens`: each enrolled wall screen by its stable
+  id and name, with its newest signed render sample from BDH Display 1.19
+  (`observed_at`, `received_at`, `data`) or `None`. Only samples whose HMAC
+  checked out on the hub get here; screens are never joined to `clients` by
+  IP. Older hubs read as `screens == []`. `FakeBroker.screens` sets them in
+  tests. For the unifi_screens frozen-screen reboot
+  (BlackDiamondHub `feat/wallscreen-render-telemetry`).
+
 ## 0.64.0 (2026-12-06)
 
 Promotes 0.64.0b4 to stable with no code changes (soaked on Mercer Island

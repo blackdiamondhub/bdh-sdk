@@ -8,6 +8,13 @@ permission.
 ``ready_since`` is when the hub started serving pages. A screen can't have
 checked in before then, so treat a quiet screen as unknown until the hub has
 been up for longer than your staleness limit.
+
+``screens`` lists the hub's enrolled wall screens by their stable id, each
+with its newest **signed** render sample from the BDH Display app (1.19 and
+later), or ``None``. The hub stores only samples whose HMAC checked out, so
+an ordinary page can't add or erase one. Screens are never joined to
+``clients`` by IP: bind to the screen ``id``. Older hubs send no screens,
+which reads as ``[]``.
 """
 from datetime import datetime
 
@@ -15,10 +22,17 @@ __all__ = ["status"]
 
 
 def status():
-    """``{"ready_since", "now", "clients": [{"ip", "last_seen", "age_seconds"}]}``.
+    """``{"ready_since", "now", "clients": [...], "screens": [...]}``.
 
-    ``ready_since``, ``now`` and ``last_seen`` are timezone-aware datetimes;
-    ``age_seconds`` is an int measured on the hub's clock.
+    ``clients``: ``[{"ip", "last_seen", "age_seconds"}]``.
+    ``screens``: ``[{"id", "name", "render"}]``, where ``render`` is ``None``
+    or ``{"observed_at", "received_at", "data"}``: ``received_at`` is the
+    hub's clock when the sample arrived, ``observed_at`` that minus the
+    device's own monotonic age of the sample, and ``data`` the v1 sample dict
+    (``screen_on``, ``visible``, ``fault_lines``, ``frame_age_s``, ...).
+
+    All datetimes are timezone-aware; ``age_seconds`` is an int measured on
+    the hub's clock.
     """
     from . import rpc
 
@@ -31,7 +45,20 @@ def status():
              "age_seconds": c.get("age_seconds")}
             for c in raw.get("clients") or () if isinstance(c, dict)
         ],
+        "screens": [
+            {"id": s.get("id"), "name": s.get("name"), "render": _render(s.get("render"))}
+            for s in raw.get("screens") or () if isinstance(s, dict) and s.get("id")
+        ],
     }
+
+
+def _render(value):
+    if not isinstance(value, dict) or not isinstance(value.get("data"), dict):
+        return None
+    received, observed = _when(value.get("received_at")), _when(value.get("observed_at"))
+    if received is None or observed is None:
+        return None
+    return {"observed_at": observed, "received_at": received, "data": dict(value["data"])}
 
 
 def _when(value):

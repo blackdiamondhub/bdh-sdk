@@ -265,6 +265,34 @@ class InstalledTests(unittest.TestCase):
         self.broker.permissions = ["displays.read"]
         self.assertEqual(displays.status()["clients"], [])
 
+    def test_displays_status_screens(self):
+        """Signed render samples come through keyed by screen id, with aware datetimes."""
+        now = datetime.now(timezone.utc)
+        data = {"v": 1, "screen_on": True, "visible": True, "fault_lines": 3, "fault_kinds": ["adreno"]}
+        self.broker.screens = [
+            {"id": "ad566c", "name": "Kitchen",
+             "render": {"observed_at": now - timedelta(seconds=5), "received_at": now, "data": data}},
+            {"id": "b1", "name": "Hall", "render": None},
+        ]
+        screens = displays.status()["screens"]
+        self.assertEqual([(s["id"], s["name"]) for s in screens], [("ad566c", "Kitchen"), ("b1", "Hall")])
+        self.assertEqual(screens[0]["render"]["data"], data)
+        self.assertEqual(screens[0]["render"]["received_at"], now)
+        self.assertIsNotNone(screens[0]["render"]["observed_at"].tzinfo)
+        self.assertIsNone(screens[1]["render"])
+        self.assertNotIn("ip", screens[0])
+
+    def test_displays_status_screens_tolerate_old_and_bad_hubs(self):
+        from unittest import mock
+
+        with mock.patch.object(rpc.client(), "call", return_value={"clients": []}):
+            self.assertEqual(displays.status()["screens"], [])
+        bad = {"screens": [None, {"name": "no id"}, {"id": "x", "render": {"data": "nope"}},
+                           {"id": "y", "render": {"data": {}, "received_at": "", "observed_at": None}}]}
+        with mock.patch.object(rpc.client(), "call", return_value=bad):
+            self.assertEqual(displays.status()["screens"],
+                             [{"id": "x", "name": None, "render": None}, {"id": "y", "name": None, "render": None}])
+
     def test_stays_current(self):
         import hashlib
 
