@@ -46,10 +46,19 @@ MAX_MEMORY_MB = 256
 # Helper containers the platform knows how to run next to an app.
 COMPANIONS = frozenset({"go2rtc", "aec"})
 
-# What an app is. A connector reads vendor appliances for the hub (bdh_sdk.appliances).
+# What an app is. A connector reads (and may command) vendor appliances for the hub
+# (bdh_sdk.appliances). The kind is derived: "connector" for a connector with no pages, else "app";
+# what an app can do is its manifest's ``capabilities``.
 KIND_APP = "app"
 KIND_CONNECTOR = "connector"
 KINDS = frozenset({KIND_APP, KIND_CONNECTOR})
+# Capabilities (manifest only, derived from the spec).
+CAP_UI = "ui"
+CAP_TOOLS = "tools"
+CAP_CONNECTOR = "connector"
+# Where a connector's appliance data comes from: the hub's device link ("bridge": mapping + decode),
+# the connector itself ("self": it reports and executes), or both ("hybrid").
+SOURCE_KINDS = ("bridge", "self", "hybrid")
 
 # Permissions an app can request; the admin approves a subset.
 #   ha.read:<entity glob>        read states/history, e.g. ha.read:sensor.*
@@ -64,6 +73,7 @@ KINDS = frozenset({KIND_APP, KIND_CONNECTOR})
 #   notify.phone                 push notifications to the admin's phone (bdh_sdk.notify)
 #   prefs.read                   household preferences in admin conversations' run_tool calls (bdh_sdk.prefs)
 #   appliances.report            a connector pushes its appliances' values, events and signals (bdh_sdk.appliances)
+#   appliances.register          a connector proposes devices it found (bdh_sdk.appliances.register)
 #   reads:<contract id>          read other apps' datasets of a contract, e.g. reads:calendar.upcoming/1
 #                                (bdh_sdk.contracts; added for each reads={"contract", "why"} entry)
 _ENTITY_GLOB = r"[a-z0-9_*]+(\.[a-z0-9_*]+)?"
@@ -77,7 +87,7 @@ _PERMISSION_RE = re.compile(
     r"|ha\.call:[a-z0-9_]+\.([a-z0-9_]+|\*)"
     rf"|events\.(publish|subscribe):{_TOPIC_GLOB}"
     r"|alerts|speakers|media|displays\.read|stays\.read|tools|assistant\.control|notify\.phone|prefs\.read"
-    rf"|appliances\.report|reads:{CONTRACT_ID})"
+    rf"|appliances\.report|appliances\.register|reads:{CONTRACT_ID})"
 )
 
 
@@ -560,12 +570,21 @@ class PluginSpec:
     permission ``reads:<id>`` to ``permissions``, and ``why`` is shown to the
     admin who approves it.
 
-    ``kind`` is :data:`KIND_APP` or :data:`KIND_CONNECTOR`. A connector reads
-    vendor appliances for the hub (:mod:`bdh_sdk.appliances`): it lists the
-    ``appliance_types`` it serves (known ids such as ``"water_heater/1"``)
-    and names its ``connector`` module, which provides ``mapping() ->
-    MappingSpec`` and ``decode(appliance, snapshot) -> Decoded``. Both are
-    required for a connector and refused for an app.
+    ``connector`` names the module that serves appliances for the hub
+    (:mod:`bdh_sdk.appliances`); the app then lists the ``appliance_types``
+    it serves (base ids such as ``"water_heater/1"``, plus ids of its own
+    ``extensions``) and needs ``lifecycle="always"``. A bridge-sourced
+    connector's module provides ``mapping() -> MappingSpec`` and
+    ``decode(appliance, snapshot) -> Decoded``; a self-sourced one
+    (``sources=("self",)``) talks to its vendor itself and provides
+    ``execute(appliance, command) -> Accepted | Refused``. A connector may
+    also have pages, tiles and tools (a connector + UI app). ``kind`` is
+    derived (``"connector"`` for a connector without pages, else ``"app"``)
+    and may be left out; the manifest's ``capabilities`` say what the app
+    does. ``extensions`` are :class:`~bdh_sdk.appliance_contracts.Extension`
+    contracts in the app's own namespace (``"<id>.<name>/<major>"``);
+    ``requires`` lists contract ids the app needs some installed connector
+    to serve (recorded by the hub).
 
     ``headless=True`` runs the app in its container without Django: no pages,
     models, templates or websockets, just the hub's ``/_bdh/`` endpoints
@@ -611,11 +630,14 @@ class PluginSpec:
     wake_every: int = 0
     shares: tuple[dict, ...] = field(default_factory=tuple, hash=False)
     reads: tuple = field(default_factory=tuple, hash=False)  # MIME strings and {"contract", "why"} dicts
-    kind: str = KIND_APP
+    kind: str | None = None
     appliance_types: tuple[str, ...] = field(default_factory=tuple)
     connector: str | None = None
     headless: bool = False
     startup: str | None = None
+    extensions: tuple = field(default_factory=tuple, hash=False)
+    sources: tuple[str, ...] | None = None
+    requires: tuple[str, ...] = field(default_factory=tuple)
 
     def __post_init__(self):
         self._check_connector()
@@ -686,28 +708,87 @@ class PluginSpec:
         if not isinstance(self.occupancy_label, str) or not 1 <= len(self.occupancy_label) <= MAX_LABEL:
             raise ValueError(f"plugin {self.id!r} occupancy_label must be 1-{MAX_LABEL} chars")
 
-    def _check_connector(self):
-        from .appliances import TYPES
+    @property
+    def capabilities(self) -> tuple[str, ...]:
+        """What the app does, for the hub and supervisor: ``ui``, ``tools``, ``connector``."""
+        caps = []
+        if self.urls or self.tiles or self.settings_pages:
+            caps.append(CAP_UI)
+        if self.tools:
+            caps.append(CAP_TOOLS)
+        if self.connector:
+            caps.append(CAP_CONNECTOR)
+        return tuple(caps)
 
-        if self.kind not in KINDS:
-            raise ValueError(f"plugin {self.id!r} kind must be one of {sorted(KINDS)}")
+    def _check_connector(self):
+        from .appliance_contracts import BASE, Extension, base_id, is_extension_id, validate_extension
+        from .appliances import register_extension
+
         if isinstance(self.appliance_types, (str, bytes, dict)):
             raise ValueError(f"plugin {self.id!r} appliance_types must be a list")
         types = tuple(self.appliance_types)
         object.__setattr__(self, "appliance_types", types)
-        if self.kind != KIND_CONNECTOR:
-            if types or self.connector:
-                raise ValueError(f"plugin {self.id!r} sets appliance_types or connector but isn't a connector")
+        for name in ("extensions", "requires"):
+            value = getattr(self, name)
+            if isinstance(value, (str, bytes, dict)):
+                raise ValueError(f"plugin {self.id!r} {name} must be a list")
+            object.__setattr__(self, name, tuple(value))
+        is_connector = bool(self.connector)
+        derived = KIND_CONNECTOR if is_connector and CAP_UI not in self.capabilities else KIND_APP
+        if self.kind is not None and self.kind not in KINDS:
+            raise ValueError(f"plugin {self.id!r} kind must be one of {sorted(KINDS)}")
+        if self.kind is not None and self.kind != derived:
+            raise ValueError(f"plugin {self.id!r} kind {self.kind!r} doesn't match what it declares "
+                             f"({derived!r}); kind can be left out")
+        object.__setattr__(self, "kind", derived)
+        for contract_id in self.requires:
+            if base_id(contract_id) is None and not is_extension_id(contract_id):
+                raise ValueError(f"plugin {self.id!r} requires {contract_id!r}, which isn't a contract id")
+        if not is_connector:
+            if types or self.extensions or self.sources:
+                raise ValueError(f"plugin {self.id!r} sets appliance_types, extensions or sources "
+                                 "but names no connector module")
+            object.__setattr__(self, "sources", ())
             return
-        if not types or not self.connector:
-            raise ValueError(f"connector {self.id!r} needs appliance_types and a connector module")
+        if not types:
+            raise ValueError(f"connector {self.id!r} needs appliance_types")
         if not isinstance(self.connector, str) or not _DOTTED_RE.fullmatch(self.connector):
             raise ValueError(f"connector {self.id!r} connector must be a dotted module path")
+        if self.lifecycle != LIFECYCLE_ALWAYS:
+            raise ValueError(f"connector {self.id!r} needs lifecycle 'always'")
+        sources = ("bridge",) if self.sources is None else self.sources
+        if isinstance(sources, (str, bytes, dict)) or not sources:
+            raise ValueError(f"connector {self.id!r} sources must be a non-empty list")
+        sources = tuple(sources)
+        if any(s not in SOURCE_KINDS for s in sources) or len(set(sources)) != len(sources):
+            raise ValueError(f"connector {self.id!r} sources must be distinct values of {', '.join(SOURCE_KINDS)}")
+        object.__setattr__(self, "sources", sources)
+        ext_ids = set()
+        for ext in self.extensions:
+            if not isinstance(ext, Extension):
+                raise ValueError(f"connector {self.id!r} extensions must be Extension objects")
+            try:
+                validate_extension(ext, self.id)
+            except ValueError as exc:
+                raise ValueError(f"connector {self.id!r}: {exc}") from None
+            if ext.id in ext_ids:
+                raise ValueError(f"connector {self.id!r} declares {ext.id} twice")
+            ext_ids.add(ext.id)
         for type_id in types:
-            if type_id not in TYPES:
+            if type_id in ext_ids:
+                ext = next(e for e in self.extensions if e.id == type_id)
+                if ext.extends not in types:
+                    raise ValueError(f"connector {self.id!r} lists {type_id} but not its base {ext.extends}")
+            elif type_id not in BASE:
                 raise ValueError(f"connector {self.id!r} has unknown appliance type {type_id!r}")
         if len(set(types)) != len(types):
             raise ValueError(f"connector {self.id!r} has duplicate appliance_types")
+        unused = ext_ids - set(types)
+        if unused:
+            raise ValueError(f"connector {self.id!r} declares extensions it doesn't list in appliance_types: "
+                             f"{', '.join(sorted(unused))}")
+        for ext in self.extensions:
+            register_extension(ext)
 
     def _check_headless(self):
         if not isinstance(self.headless, bool):
@@ -801,7 +882,7 @@ class PluginSpec:
 
     def manifest(self) -> dict:
         """The container/runtime facts the store and supervisor need."""
-        return {
+        out = {
             "id": self.id,
             "api_version": self.api_version,
             "permissions": sorted(set(self.permissions)),
@@ -818,7 +899,18 @@ class PluginSpec:
             "occupancy_label": self.occupancy_label if self.occupancy else "",
             "kind": self.kind,
             "appliance_types": list(self.appliance_types),
+            "capabilities": list(self.capabilities),
         }
+        if self.connector:
+            out["sources"] = list(self.sources)
+        if self.extensions:
+            from .appliance_contracts import schema_digest
+
+            out["extensions"] = [{"contract": e.to_dict(), "schema_digest": schema_digest(e)}
+                                 for e in self.extensions]
+        if self.requires:
+            out["requires"] = sorted(set(self.requires))
+        return out
 
     @property
     def prefix(self) -> str:

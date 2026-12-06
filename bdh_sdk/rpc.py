@@ -52,17 +52,26 @@ _READ_OPS = frozenset({
     "ha.get_all_states", "ha.get_static", "ha.instances", "ha.registry", "speakers.list", "speakers.devices",
     "secrets.get",
     "displays.status", "stays.current", "tools.list", "assistant.status",
+    "appliances.mine", "appliances.state", "appliances.history", "appliances.command_status",
+    "appliances.next_allowed", "appliances.open_commands",
 })
+# Never in _READ_OPS: appliances.preflight (one answer or fail closed) and appliances.command.
 _RETRY_STATUS = frozenset({502, 503, 504})
 
 
 class BrokerError(Exception):
-    """The broker refused or failed a call."""
+    """The broker refused or failed a call.
 
-    def __init__(self, message, code="error", status=None):
+    ``maybe_sent`` is True when the hub may have acted on it anyway (a 5xx,
+    a timeout or a reset after connecting); False when it answered no or the
+    connection was refused before any byte left.
+    """
+
+    def __init__(self, message, code="error", status=None, maybe_sent=False):
         super().__init__(message)
         self.code = code
         self.status = status
+        self.maybe_sent = maybe_sent
 
 
 class PermissionDenied(BrokerError):
@@ -90,7 +99,7 @@ class Client:
                 return self._send(op, body, timeout or self.timeout)
             except _Retry as exc:
                 if attempt + 1 >= attempts:
-                    raise BrokerError(str(exc), "unavailable", exc.status) from None
+                    raise BrokerError(str(exc), "unavailable", exc.status, exc.maybe_sent) from None
                 time.sleep(self.backoff * (2 ** attempt))
 
     def _send(self, op, body, timeout):
@@ -105,14 +114,16 @@ class Client:
         except urllib.error.HTTPError as exc:
             status, raw = exc.code, exc.read()
         except (urllib.error.URLError, OSError) as exc:
-            raise _Retry(f"broker unreachable: {exc}", None) from None
+            reason = getattr(exc, "reason", exc)
+            refused = isinstance(reason, ConnectionRefusedError) or isinstance(exc, ConnectionRefusedError)
+            raise _Retry(f"broker unreachable: {exc}", None, maybe_sent=not refused) from None
         if status in _RETRY_STATUS:
             raise _Retry(f"broker returned {status}", status)
         try:
             data = json.loads(raw or b"{}")
         except ValueError:
             raise BrokerError(f"broker returned {status} with a non-JSON body",
-                              "bad_response", status) from None
+                              "bad_response", status, maybe_sent=status >= 500) from None
         if status == 200 and data.get("ok"):
             return data.get("result")
         error = data.get("error") or {}
@@ -120,13 +131,14 @@ class Client:
         message = error.get("message") or f"broker returned {status}"
         if status == 403 or code == "forbidden":
             raise PermissionDenied(message, code, status)
-        raise BrokerError(message, code, status)
+        raise BrokerError(message, code, status, maybe_sent=status >= 500)
 
 
 class _Retry(Exception):
-    def __init__(self, message, status):
+    def __init__(self, message, status, maybe_sent=True):
         super().__init__(message)
         self.status = status
+        self.maybe_sent = maybe_sent
 
 
 def _b64(data):
@@ -431,6 +443,22 @@ class AppliancesBackend:
 
     def signal(self, app_id, payload):
         return self._call("signal", payload)
+
+    def register(self, app_id, payload):
+        return self.client.call("appliances.register", payload) or {}
+
+    def mine(self, app_id, payload):
+        return self.client.call("appliances.mine", payload) or {}
+
+    def describe(self, app_id, payload):
+        return self._call("describe", payload)
+
+    def preflight(self, app_id, payload, timeout):
+        # Never retried (not a read op): a lost answer fails closed in ap.preflight.
+        return self.client.call("appliances.preflight", payload, timeout=timeout) or {}
+
+    def consumer(self, op, payload):
+        return self.client.call(f"appliances.{op}", payload)
 
 
 class HABackend:

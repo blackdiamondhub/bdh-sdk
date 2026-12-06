@@ -14,6 +14,8 @@
  *
  * window.bdh: send(type, data), navigate(target), toast(message, level),
  *             confirm(message, opts) -> Promise<bool>, alert(message),
+ *             confirm({key, control, value, request_id?}) -> Promise<{command_id}> (hub hold sheet),
+ *             ticket({key, control, value, request_id?}) -> Promise<{ticket, expires_in}>,
  *             on(type, fn) for messages from the hub,
  *             stats(fn) adds app numbers to the hub's remote `frame state`.
  *
@@ -160,13 +162,89 @@
         });
     }, true);
 
+    /* Hub requests through the shell bridge (page tickets, seam S5; screen confirmation, S14).
+     * The frame posts {bdh: 1, type: 'bdh.ticket' | 'bdh.confirm', ...}; the shell answers this
+     * frame only with {type: '<type>.result', request_id, ok, ...}. Answers are taken only from
+     * our parent at the hub origin, for a request still waiting. */
+    var pendingAsks = {};
+    var askSeq = 0;
+    function askId() {
+        askSeq += 1;
+        var rnd = (window.crypto && crypto.getRandomValues) ? crypto.getRandomValues(new Uint32Array(2)).join('') : String(Math.random()).slice(2);
+        return 'r' + Date.now().toString(36) + askSeq.toString(36) + rnd.slice(0, 10);
+    }
+    function askError(code, message, extra) {
+        var err = new Error(message || code);
+        err.code = code;
+        if (extra) for (var k in extra) if (Object.prototype.hasOwnProperty.call(extra, k)) err[k] = extra[k];
+        return err;
+    }
+    function ask(type, req, timeoutMs, take) {
+        return new Promise(function (resolve, reject) {
+            if (!req || typeof req.key !== 'string' || typeof req.control !== 'string' || !('value' in req)) {
+                reject(askError('bad_request', type + ' needs {key, control, value}'));
+                return;
+            }
+            var id = req.request_id ? String(req.request_id) : askId();
+            if (pendingAsks[id]) { reject(askError('bad_request', 'request_id already waiting')); return; }
+            if (!send(type, {key: req.key, control: req.control, value: req.value, request_id: id})) {
+                reject(askError('no_shell', 'Open this on the hub to do that.'));
+                return;
+            }
+            var timer = setTimeout(function () {
+                if (pendingAsks[id]) { delete pendingAsks[id]; reject(askError('timeout', 'The hub didn\'t answer.')); }
+            }, timeoutMs);
+            pendingAsks[id] = {type: type + '.result', done: function (d) {
+                clearTimeout(timer);
+                delete pendingAsks[id];
+                if (d.ok === true) resolve(take(d, id));
+                else reject(askError(typeof d.error === 'string' ? d.error : 'unavailable', d.message,
+                                     typeof d.retry_after === 'number' ? {retry_after: d.retry_after} : null));
+            }};
+        });
+    }
+    window.addEventListener('message', function (e) {
+        if (!hubOrigin || e.origin !== hubOrigin || e.source !== window.parent) return;
+        var d = e.data;
+        if (!d || typeof d.type !== 'string' || typeof d.request_id !== 'string') return;
+        var p = pendingAsks[d.request_id];
+        if (p && p.type === d.type) p.done(d);
+    });
+
+    /* bdh.ticket({key, control, value, request_id?}) -> Promise<{ticket, request_id, expires_in}>:
+     * a one-use principal ticket for this exact command, for the page's own backend
+     * (send it in the body field bdh_ticket). Rejects with err.code: the hub's refusal
+     * (not_signed_in, not_granted, needs_screen, rate_limited + err.retry_after, ...),
+     * unavailable, timeout (10 s) or no_shell. */
+    function ticket(req) {
+        return ask('bdh.ticket', req, 10000, function (d, id) {
+            return {ticket: d.ticket, request_id: id, expires_in: d.expires_in};
+        });
+    }
+
+    /* bdh.confirm({key, control, value, request_id?}) -> Promise<{command_id, request_id}>:
+     * the hub shows its hold-to-confirm sheet for a control that needs the screen, and
+     * submits the command itself once held. Rejects with err.code: cancelled, refused
+     * (err.message has the hub's words), unavailable, timeout or no_shell (show
+     * "Open on the hub to ..."). The old form bdh.confirm(message, opts) is the in-page
+     * dialog. */
+    function confirmAny(arg, opts) {
+        if (arg && typeof arg === 'object') {
+            return ask('bdh.confirm', arg, 120000, function (d, id) {
+                return {command_id: d.command_id, request_id: id};
+            });
+        }
+        return confirmDialog(arg, opts);
+    }
+
     window.bdh = {
         embedded: framed && !!hubOrigin,
         hubOrigin: hubOrigin,
         send: send,
         navigate: navigate,
         toast: function (message, level) { return send('toast', {message: String(message), level: level || 'info'}); },
-        confirm: confirmDialog,
+        confirm: confirmAny,
+        ticket: ticket,
         alert: function (message) { return confirmDialog(message, {cancel: null, danger: false}); },
         on: on,
         stats: function (fn) { if (typeof fn === 'function') statsProviders.push(fn); },

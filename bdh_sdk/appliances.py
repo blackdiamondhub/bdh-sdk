@@ -43,48 +43,89 @@ through JSON with ``to_dict()`` / ``from_dict()``. Times are epoch seconds
 
 This module does not import Django.
 """
+import contextlib
+import contextvars
+import hashlib
 import json
 import logging
 import math
 import os
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
+from .appliance_contracts import (
+    BASE,
+    BOOL,
+    LIST,
+    NUM,
+    PRINCIPAL_CLASSES,
+    SENSOR_KINDS,
+    STR,
+    CommandError,
+    SensorDef,
+    check_command,
+    check_descriptor,
+    effective,
+    is_extension_id,
+    validate_extension,
+    value_digest,
+)
+
 __all__ = [
     "BOOL",
+    "CAUSES",
     "CHECK",
+    "CONNECTOR_REASONS",
     "CRITICAL",
     "ESPHOME",
+    "FAILED_REASONS",
     "FAMILIES",
+    "FINAL_STATES",
     "GOOD",
     "HA",
     "IDENTITY_FIELDS",
+    "LINK_REASONS",
     "LIST",
     "MAINTENANCE",
     "NOT_HEATING",
     "NUM",
     "OFFLINE",
+    "POLICY_REASONS",
+    "PREFLIGHT_TIMEOUT",
     "PROBLEM",
     "READINESS",
+    "REASONS",
+    "REASON_WORDS",
     "RESERVED_SOURCES",
     "SENSOR_KINDS",
     "SEVERITIES",
     "SOURCES",
     "STALE",
+    "STATES",
     "STR",
     "TYPES",
     "UNKNOWN",
     "VENDOR_ALARM",
     "VERDICTS",
+    "VIAS",
+    "Accepted",
     "ApplianceRef",
     "ApplianceType",
+    "Command",
+    "CommandError",
+    "CommandResult",
     "Decoded",
     "Event",
     "HowTo",
+    "HubError",
     "MappingSpec",
     "MemoryAppliancesBackend",
+    "Refused",
+    "Registration",
+    "ResultText",
     "Role",
     "RoleState",
     "SensorDef",
@@ -93,13 +134,23 @@ __all__ = [
     "check_identity",
     "check_source",
     "check_values",
+    "client",
+    "contract",
+    "describe",
     "event",
+    "execute_scope",
     "get_type",
+    "mine",
+    "preflight",
+    "register",
+    "register_extension",
     "report",
+    "result_text",
     "sent",
     "set_backend",
     "severity_rank",
     "signal",
+    "ticket",
     "valid_family",
     "verdict_for",
 ]
@@ -127,12 +178,8 @@ READINESS = "readiness"
 STALE = "stale"
 FAMILIES = (OFFLINE, VENDOR_ALARM, MAINTENANCE, NOT_HEATING, READINESS, STALE)
 
-# Sensor value kinds. Any sensor may also be None (unavailable).
-BOOL = "bool"
-NUM = "num"
-STR = "str"
-LIST = "list"  # a list of strings
-SENSOR_KINDS = (BOOL, NUM, STR, LIST)
+# Sensor value kinds (BOOL, NUM, STR, LIST; any sensor may also be None) and SensorDef live in
+# appliance_contracts with the rest of the contract format; they are re-exported here.
 
 ESPHOME = "esphome"
 HA = "ha"
@@ -148,6 +195,9 @@ MAX_STEP = 200
 MAX_JSON = 4096
 MAX_STR_VALUE = 200
 MAX_LIST_VALUE = 32
+MAX_LOCAL_ID = 128
+MAX_ID = 64
+MAX_TICKET = 4096
 
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
 _CODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,39}")
@@ -292,7 +342,7 @@ def check_values(values, type_id=None):
     Returns a plain copy. ``ValueError`` names the first bad sensor.
     """
     _dict("values", values)
-    sensors = get_type(type_id).sensors if type_id is not None else None
+    sensors = _sensors_for(type_id) if type_id is not None else None
     out = {}
     for sensor, value in values.items():
         _name("sensor id", sensor)
@@ -305,24 +355,8 @@ def check_values(values, type_id=None):
 # -- appliance types ----------------------------------------------------------------------------
 
 @dataclass(frozen=True)
-class SensorDef:
-    """One standard sensor of an :class:`ApplianceType`."""
-
-    kind: str
-    unit: str = ""
-    required: bool = False
-
-    def __post_init__(self):
-        if self.kind not in SENSOR_KINDS:
-            raise ValueError(f"sensor kind must be one of {', '.join(SENSOR_KINDS)}, got {self.kind!r}")
-
-    def to_dict(self):
-        return {"kind": self.kind, "unit": self.unit, "required": self.required}
-
-
-@dataclass(frozen=True)
 class ApplianceType:
-    """A versioned schema of standard sensors (``water_heater/1``)."""
+    """A versioned schema of standard sensors (``water_heater/1``): the sensor view of a base contract."""
 
     id: str
     title: str
@@ -344,64 +378,44 @@ class ApplianceType:
                 "sensors": {s: d.to_dict() for s, d in self.sensors.items()}}
 
 
-def _types(*types):
-    return {t.id: t for t in types}
-
-
-_C = "°C"
-
-#: Known appliance types by id.
-TYPES = _types(
-    ApplianceType("water_heater/1", "Water heater", {
-        "online": SensorDef(BOOL, required=True),
-        "mode": SensorDef(STR, required=True),
-        "hot_water_pct": SensorDef(NUM, "%", required=True),
-        "upper_tank_temp": SensorDef(NUM, _C, required=True),
-        "lower_tank_temp": SensorDef(NUM, _C),
-        "ambient_temp": SensorDef(NUM, _C),
-        "evaporator_temp": SensorDef(NUM, _C),
-        "suction_temp": SensorDef(NUM, _C),
-        "discharge_temp": SensorDef(NUM, _C),
-        "power_w": SensorDef(NUM, "W"),
-        "compressor_on": SensorDef(BOOL),
-        "element_on": SensorDef(BOOL),
-        "setpoint": SensorDef(NUM, _C),
-        "alarm_codes": SensorDef(LIST),
-    }),
-    ApplianceType("heat_pump/1", "Heat pump", {
-        "online": SensorDef(BOOL, required=True),
-        "working_mode": SensorDef(STR, required=True),
-        "operation": SensorDef(STR, required=True),
-        "compressor_on": SensorDef(BOOL),
-        "compressor_hz": SensorDef(NUM, "Hz"),
-        "supply_temp": SensorDef(NUM, _C),
-        "return_temp": SensorDef(NUM, _C),
-        "delta_t": SensorDef(NUM, "K"),
-        "inlet_temp": SensorDef(NUM, _C),
-        "outlet_temp": SensorDef(NUM, _C),
-        "tank_temp": SensorDef(NUM, _C),
-        "outdoor_temp": SensorDef(NUM, _C),
-        "setpoint": SensorDef(NUM, _C),
-        "power_w": SensorDef(NUM, "W"),
-        "heat_out_w": SensorDef(NUM, "W"),
-        "cop": SensorDef(NUM),
-        "cop_source": SensorDef(STR),
-        "flow_lpm": SensorDef(NUM, "L/min"),
-        "fan_rpm": SensorDef(NUM, "rpm"),
-        "eev_steps": SensorDef(NUM),
-        "defrost_on": SensorDef(BOOL),
-        "fault_codes": SensorDef(LIST),
-    }),
-)
+#: Known base appliance types by id (the sensors of :data:`bdh_sdk.appliance_contracts.BASE`).
+TYPES = {c.id: ApplianceType(c.id, c.title, dict(c.sensors)) for c in BASE.values()}
 
 
 def get_type(type_id):
-    """The :class:`ApplianceType` called ``type_id``; ``ValueError`` if unknown."""
+    """The base :class:`ApplianceType` called ``type_id``; ``ValueError`` if unknown."""
     try:
         return TYPES[type_id]
     except (KeyError, TypeError):
         raise ValueError(f"unknown appliance type {type_id!r}") from None
 
+
+# Extensions this process knows (its own spec's, registered by PluginSpec).
+_EXTENSIONS = {}
+
+
+def register_extension(ext):
+    """Make extension ``ext`` known to :func:`contract` and :func:`check_values`; returns it.
+
+    ``PluginSpec`` does this for the extensions it declares, so app code rarely needs to.
+    """
+    ext = validate_extension(ext, getattr(ext, "owner", None) if not isinstance(ext, dict)
+                             else ext.get("owner"))
+    _EXTENSIONS[ext.id] = ext
+    return ext
+
+
+def contract(contract_id):
+    """The effective :class:`~bdh_sdk.appliance_contracts.Contract` for a base or known extension id."""
+    if contract_id in BASE:
+        return BASE[contract_id]
+    if contract_id in _EXTENSIONS:
+        return effective(_EXTENSIONS[contract_id])
+    raise ValueError(f"unknown appliance type {contract_id!r}")
+
+
+def _sensors_for(type_id):
+    return contract(type_id).sensors if is_extension_id(type_id) else get_type(type_id).sensors
 
 # -- mapping --------------------------------------------------------------------------------------
 
@@ -498,24 +512,49 @@ class MappingSpec:
 
 @dataclass(frozen=True)
 class ApplianceRef:
-    """One appliance the hub registered for the connector's install."""
+    """One appliance the hub registered for the connector's install.
+
+    ``type`` is the base type; ``extends`` is the extension id the binding uses
+    (or None), and ``local_id`` the connector's own id for the device, when it
+    proposed the appliance with :func:`register`.
+    """
 
     key: str
     type: str
     name: str
+    extends: str | None = None
+    local_id: str = ""
 
     def __post_init__(self):
         _name("appliance key", self.key, _KEY_RE)
         get_type(self.type)
         _text("appliance name", self.name, MAX_TITLE)
+        if self.extends is not None:
+            if not is_extension_id(self.extends):
+                raise ValueError(f"appliance extends {self.extends!r} is not an extension id")
+            known = _EXTENSIONS.get(self.extends)
+            if known is not None and known.extends != self.type:
+                raise ValueError(f"{self.extends} extends {known.extends}, not {self.type}")
+        if not isinstance(self.local_id, str) or len(self.local_id) > MAX_LOCAL_ID:
+            raise ValueError(f"appliance local_id must be a string of at most {MAX_LOCAL_ID} characters")
+
+    @property
+    def contract(self):
+        """The contract id commands for this appliance use: the extension when there is one."""
+        return self.extends or self.type
 
     def to_dict(self):
-        return {"key": self.key, "type": self.type, "name": self.name}
+        d = {"key": self.key, "type": self.type, "name": self.name}
+        if self.extends is not None:
+            d["extends"] = self.extends
+        if self.local_id:
+            d["local_id"] = self.local_id
+        return d
 
     @classmethod
     def from_dict(cls, d):
         _dict("appliance", d)
-        return cls(d.get("key"), d.get("type"), d.get("name"))
+        return cls(d.get("key"), d.get("type"), d.get("name"), d.get("extends"), _opt(d, "local_id", ""))
 
 
 @dataclass(frozen=True)
@@ -737,10 +776,311 @@ class Decoded:
         return decoded.check(type_id) if type_id is not None else decoded
 
 
+# -- commands (seam S2, S4) -----------------------------------------------------------------------
+
+STATES = ("accepted", "dispatched", "observed", "timed_out", "refused", "failed")
+FINAL_STATES = ("observed", "timed_out", "refused", "failed")
+VIAS = ("screen", "voice", "tool", "page", "hub")
+CAUSES = ("connector_schedule", "vendor_schedule")
+
+#: ``refused`` reasons a policy gave (nothing was sent; neutral words).
+POLICY_REASONS = (
+    "invalid_value", "unknown_control", "not_granted", "needs_ticket", "bad_ticket",
+    "guest_not_allowed", "not_shared", "needs_screen", "rate_limited", "cap_reached",
+    "control_not_approved", "writes_disabled", "local_override", "request_id_reused", "authority_changed",
+)
+#: ``refused`` reasons the link gave (nothing was sent; red "Not sent").
+LINK_REASONS = (
+    "no_connector", "connector_changed", "stale_attempt", "not_bound", "hub_unreachable",
+    "not_admitted", "source_unavailable", "not_ready", "deadline", "handoff_timeout",
+    "send_error", "invalid_translation", "fence_mismatch", "already_permitted",
+    "offline", "busy", "device_refused",
+)
+FAILED_REASONS = ("not_applied", "superseded")
+#: The closed S2 reason enum.
+REASONS = POLICY_REASONS + LINK_REASONS + FAILED_REASONS
+#: The reasons a connector's ``execute`` (and :func:`preflight`) may answer with (S4, S15.4).
+CONNECTOR_REASONS = (
+    "offline", "busy", "device_refused", "invalid_value", "deadline", "connector_changed",
+    "fence_mismatch", "stale_attempt", "authority_changed", "not_bound", "hub_unreachable",
+    "already_permitted",
+)
+# The policy reasons that read "Not allowed" (who may do it) rather than "Not changed".
+_NOT_ALLOWED = frozenset({"not_granted", "needs_ticket", "bad_ticket", "guest_not_allowed", "not_shared",
+                          "needs_screen", "control_not_approved", "writes_disabled"})
+
+# Plain words for each reason: the second line under the result (rule 43; never a code).
+REASON_WORDS = {
+    "invalid_value": "That value isn't allowed.",
+    "unknown_control": "This control isn't available.",
+    "not_granted": "This app can't control it.",
+    "needs_ticket": "Nobody is signed in to approve it.",
+    "bad_ticket": "The approval ran out. Try again.",
+    "guest_not_allowed": "Guests can't change this.",
+    "not_shared": "It isn't shared with guests.",
+    "needs_screen": "Hold the button on the hub screen to do this.",
+    "rate_limited": "Too many changes. Try again shortly.",
+    "cap_reached": "Limit reached for now.",
+    "control_not_approved": "An admin hasn't allowed this control yet.",
+    "writes_disabled": "Control is off for this hub.",
+    "local_override": "Someone changed it on the device.",
+    "request_id_reused": "A different change was already sent.",
+    "authority_changed": "Who can change it was updated just now.",
+    "no_connector": "No connector is set up for it.",
+    "connector_changed": "Its connector changed. Try again.",
+    "stale_attempt": "A newer try replaced this one.",
+    "not_bound": "Its connector isn't connected.",
+    "hub_unreachable": "The connector couldn't reach the hub. Try again.",
+    "not_admitted": "Its connector isn't approved.",
+    "source_unavailable": "The link to the device is down.",
+    "not_ready": "The connector is starting. Try again shortly.",
+    "deadline": "Took too long. Try again.",
+    "handoff_timeout": "The hub was busy. Try again.",
+    "send_error": "Couldn't reach the connector. Try again.",
+    "invalid_translation": "The connector couldn't send that value.",
+    "fence_mismatch": "The connector was just updated. Try again.",
+    "already_permitted": "It was already sent once.",
+    "offline": "The device is offline.",
+    "busy": "The device is busy. Try again shortly.",
+    "device_refused": "The device refused it.",
+    "not_applied": "The device shows another value.",
+    "superseded": "Replaced by a newer change.",
+}
+
+
+def _id(what, value, *, optional=False):
+    if value is None and optional:
+        return None
+    if not isinstance(value, str) or not value or len(value) > MAX_ID or not value.isprintable():
+        raise ValueError(f"{what} must be a string of 1-{MAX_ID} printable characters")
+    return value
+
+
+def _gen(what, value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{what} must be a whole number >= 0")
+    return value
+
+
+def _canon(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+@dataclass(frozen=True)
+class Command:
+    """One attempt of a hub command as the connector's ``execute`` gets it (seam S2/S4 envelope)."""
+
+    command_id: str
+    attempt_id: str
+    key: str
+    contract: str
+    control: str
+    value: object
+    principal_class: str
+    via: str
+    issued_at: float
+    send_by: float
+    binding_gen: int
+    auth_epoch: int
+    correlation_id: str | None = None
+    request_id: str | None = None
+    confirmation: str | None = None
+    observe_by: float | None = None
+    seam: int = 1
+
+    def __post_init__(self):
+        if self.seam != 1:
+            raise ValueError(f"command seam must be 1, got {self.seam!r}")
+        _id("command_id", self.command_id)
+        _id("attempt_id", self.attempt_id)
+        _id("correlation_id", self.correlation_id, optional=True)
+        _id("request_id", self.request_id, optional=True)
+        _id("confirmation", self.confirmation, optional=True)
+        _name("appliance key", self.key, _KEY_RE)
+        if not isinstance(self.contract, str) or not (self.contract in BASE or is_extension_id(self.contract)
+                                                      or _TYPE_RE.fullmatch(self.contract)):
+            raise ValueError(f"command contract {self.contract!r} is not a contract id")
+        _name("control", self.control)
+        try:
+            _canon(self.value)
+        except (TypeError, ValueError):
+            raise ValueError("command value must be JSON") from None
+        if self.principal_class not in PRINCIPAL_CLASSES:
+            raise ValueError(f"principal_class must be one of {', '.join(PRINCIPAL_CLASSES)}")
+        if self.via not in VIAS:
+            raise ValueError(f"via must be one of {', '.join(VIAS)}")
+        object.__setattr__(self, "issued_at", _time("issued_at", self.issued_at))
+        object.__setattr__(self, "send_by", _time("send_by", self.send_by))
+        object.__setattr__(self, "observe_by", _time("observe_by", self.observe_by, optional=True))
+        _gen("binding_gen", self.binding_gen)
+        _gen("auth_epoch", self.auth_epoch)
+
+    @property
+    def payload_digest(self):
+        """SHA-256 over key, contract, control and value: what the connector's claim is bound to (S4)."""
+        return hashlib.sha256(_canon({"contract": self.contract, "control": self.control,
+                                      "key": self.key, "value": self.value}).encode()).hexdigest()
+
+    @property
+    def value_digest(self):
+        """The S1 canonical value digest of this command's value."""
+        return value_digest(self.key, self.control, self.value)
+
+    _FIELDS = ("command_id", "attempt_id", "request_id", "correlation_id", "key", "contract", "control",
+               "value", "principal_class", "via", "confirmation", "issued_at", "send_by", "observe_by",
+               "binding_gen", "auth_epoch")
+
+    def to_dict(self):
+        return {"seam": self.seam, **{k: getattr(self, k) for k in self._FIELDS}}
+
+    @classmethod
+    def from_dict(cls, d):
+        _dict("command", d)
+        if "value" not in d:
+            raise ValueError("command needs a value")
+        return cls(**{k: d.get(k) for k in cls._FIELDS}, seam=d.get("seam"))
+
+
+@dataclass(frozen=True)
+class Accepted:
+    """``execute``'s answer when the vendor write was made, or may have been (S16.2)."""
+
+    note: str = ""
+
+    def __post_init__(self):
+        _text("accepted note", self.note, MAX_TEXT, required=False)
+
+    def to_dict(self):
+        return {"result": "accepted", "note": self.note}
+
+
+@dataclass(frozen=True)
+class Refused:
+    """``execute``'s answer when **no** vendor write byte left (S16.2); ``reason`` from :data:`CONNECTOR_REASONS`."""
+
+    reason: str
+    message: str = ""
+
+    def __post_init__(self):
+        if self.reason not in CONNECTOR_REASONS:
+            raise ValueError(f"a connector refuses with one of {', '.join(CONNECTOR_REASONS)}, "
+                             f"got {self.reason!r}")
+        _text("refused message", self.message, MAX_TEXT, required=False)
+
+    def to_dict(self):
+        return {"result": "refused", "reason": self.reason, "message": self.message}
+
+
+@dataclass(frozen=True)
+class Registration:
+    """The hub's answer to :func:`register`: ``proposed`` (an admin must Connect it), ``connected`` or ``refused``."""
+
+    status: str
+    key: str | None = None
+    reason: str = ""
+
+    @property
+    def connected(self):
+        return self.status == "connected"
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """A command's state as consumers see it (seam S9)."""
+
+    command_id: str | None
+    state: str
+    reason: str | None = None
+    at: float | None = None
+    value_observed: object = None
+
+    def __post_init__(self):
+        if self.state not in STATES:
+            raise ValueError(f"command state must be one of {', '.join(STATES)}, got {self.state!r}")
+        if self.reason is not None and self.reason not in REASONS:
+            raise ValueError(f"unknown command reason {self.reason!r}")
+
+    @property
+    def final(self):
+        return self.state in FINAL_STATES
+
+    def to_dict(self):
+        return {"command_id": self.command_id, "state": self.state, "reason": self.reason, "at": self.at,
+                "value_observed": self.value_observed}
+
+    @classmethod
+    def from_dict(cls, d):
+        _dict("command result", d)
+        return cls(d.get("command_id") or d.get("id"), d.get("state"), d.get("reason"), d.get("at"),
+                   d.get("value_observed"))
+
+
+@dataclass(frozen=True)
+class ResultText:
+    """What a UI shows for a command result: ``icon``, ``words`` (the first line), ``tone`` and ``detail``.
+
+    ``tone`` is ``pending`` (outlined, not a result colour), ``good`` (green),
+    ``warn`` (amber), ``bad`` (red) or ``neutral`` (an ⓘ note).
+    """
+
+    icon: str
+    words: str
+    tone: str
+    detail: str = ""
+
+    def to_dict(self):
+        return {"icon": self.icon, "words": self.words, "tone": self.tone, "detail": self.detail}
+
+
+def result_text(state, reason=None, *, done="Set", waiting="", observed=""):
+    """The words for a command ``state`` and ``reason`` (seam S2 groups, UX rule 43).
+
+    ``done`` is the green word for ``observed`` ("Set"; PetKit says "Fed").
+    ``waiting`` and ``observed`` are optional second lines the app formats
+    ("Waiting for the water heater", "55 °C · 2:05 PM"). Every state and every
+    reason in :data:`REASONS` has words; anything else raises ``ValueError``,
+    so a new code can't reach a screen as a code.
+    """
+    if state not in STATES:
+        raise ValueError(f"unknown command state {state!r}")
+    if reason is not None and reason not in REASON_WORDS:
+        raise ValueError(f"no words for reason {reason!r}")
+    if state == "accepted":
+        return ResultText("spinner", "Sending", "pending")
+    if state == "dispatched":
+        return ResultText("check", "Sent", "good", waiting)
+    if state == "observed":
+        return ResultText("check", done, "good", observed)
+    if state == "timed_out":
+        return ResultText("clock", "Not confirmed", "warn",
+                          "It may still change. This shows the next reading.")
+    if state == "failed":
+        if reason == "superseded":
+            return ResultText("info", REASON_WORDS["superseded"].rstrip("."), "neutral")
+        if reason != "not_applied":
+            raise ValueError(f"failed needs reason not_applied or superseded, got {reason!r}")
+        return ResultText("x", "Not set", "bad", REASON_WORDS["not_applied"])
+    # refused
+    if reason is None:
+        raise ValueError("refused needs a reason")
+    if reason in FAILED_REASONS:
+        raise ValueError(f"{reason!r} is not a refusal reason")
+    if reason in LINK_REASONS:
+        return ResultText("x", "Not sent", "bad", REASON_WORDS[reason])
+    lead = "Not allowed" if reason in _NOT_ALLOWED else "Not changed"
+    return ResultText("info", f"{lead}: {REASON_WORDS[reason][0].lower()}{REASON_WORDS[reason][1:].rstrip('.')}",
+                      "neutral")
+
 # -- pushing from the connector --------------------------------------------------------------------
 
 class MemoryAppliancesBackend:
-    """Records what would be sent: the default, and what tests get."""
+    """Records what would be sent: the default, and what tests get.
+
+    Connector ops answer as a hub with nothing connected would: ``register``
+    proposes, ``mine`` is empty, ``preflight`` passes. Consumer ops
+    (:data:`client`) need a hub and raise; tests install
+    :class:`bdh_sdk.testing.FakeAppliances` for those.
+    """
 
     def __init__(self):
         self.sent = []
@@ -757,6 +1097,23 @@ class MemoryAppliancesBackend:
 
     def signal(self, app_id, payload):
         return self._keep("signal", app_id, payload)
+
+    def register(self, app_id, payload):
+        self._keep("register", app_id, payload)
+        return {"status": "proposed"}
+
+    def mine(self, app_id, payload):
+        return {"appliances": []}
+
+    def describe(self, app_id, payload):
+        return self._keep("describe", app_id, payload)
+
+    def preflight(self, app_id, payload, timeout):
+        self._keep("preflight", app_id, payload)
+        return {"ok": True}
+
+    def consumer(self, op, payload):
+        raise RuntimeError(f"appliances.{op} needs a hub; in tests use bdh_sdk.testing.install_fake_appliances()")
 
 
 _backend = MemoryAppliancesBackend()
@@ -789,18 +1146,36 @@ def _send(op, payload):
         return False
 
 
-def report(key, values, observed_at=None, source=None):
+def report(key, values, observed_at=None, source=None, *, cause=None, command=None):
     """Current sensor values for appliance ``key``; True when the hub took them.
 
     ``observed_at`` defaults to now. The hub checks the values against the
-    appliance's type. ``source`` names the connector's own vendor connection
-    (``"arctic"``) when it read the values directly; the hub records it.
+    appliance's contract (base type plus extension sensors). ``source`` names
+    the connector's own vendor connection (``"arctic"``) when it read the
+    values directly; the hub records it.
+
+    ``command`` (the :class:`Command` being executed) binds the report to that
+    attempt as evidence (seam S16.3): pass it only for a reading your own
+    write caused, such as the feed record the write created. ``cause``
+    (``connector_schedule`` or ``vendor_schedule``) explains a change the
+    connector made on its own (S10).
     """
     _name("appliance key", key, _KEY_RE)
     payload = {"key": key, "values": check_values(values),
                "observed_at": _time("observed_at", time.time() if observed_at is None else observed_at)}
     if source is not None:
         payload["source"] = check_source(source)
+    if cause is not None:
+        if cause not in CAUSES:
+            raise ValueError(f"cause must be one of {', '.join(CAUSES)}, got {cause!r}")
+        payload["cause"] = cause
+    if command is not None:
+        if not isinstance(command, Command):
+            raise ValueError("command must be the Command being executed")
+        if command.key != key:
+            raise ValueError(f"command {command.command_id} is for {command.key!r}, not {key!r}")
+        payload["command_id"] = command.command_id
+        payload["attempt_id"] = command.attempt_id
     return _send("report", payload)
 
 
@@ -829,3 +1204,333 @@ def signal(key, signal):
     if not isinstance(signal, Signal):
         raise ValueError("signal must be a Signal")
     return _send("signal", {"key": key, "signal": signal.to_dict()})
+
+
+# -- connector ops (seam S4) ----------------------------------------------------------------------
+
+def _ask(op, payload):
+    """``op`` through the backend; its answer, or None when the hub couldn't be asked (logged)."""
+    app_id = "" if getattr(_backend, "app_from_token", False) else os.environ.get(_APP_ENV, "")
+    try:
+        return getattr(_backend, op)(app_id, payload)
+    except Exception as exc:
+        log.warning("appliances.%s not done: %s", op, getattr(exc, "code", None) or type(exc).__name__)
+        return None
+
+
+def register(local_id, type, name, identity=None, extends=None):
+    """Propose a device the connector found to the hub; a :class:`Registration`.
+
+    ``local_id`` is the connector's own stable id for the device (a serial
+    number, say). The hub assigns the key and lists the device under Settings
+    -> Connectors; it is ``proposed`` until an admin connects it, and only then
+    ``connected`` (with ``key``). Calling it again for the same ``local_id`` is
+    safe. ``refused`` carries a ``reason`` (``too_many``, ``unknown_type``,
+    ``hub_unreachable``...). Needs the ``appliances.register`` permission.
+    """
+    if not isinstance(local_id, str) or not local_id.strip() or len(local_id) > MAX_LOCAL_ID:
+        raise ValueError(f"local_id must be a string of 1-{MAX_LOCAL_ID} characters")
+    get_type(type)
+    _text("appliance name", name, MAX_TITLE)
+    payload = {"local_id": local_id, "type": type, "name": name}
+    if extends is not None:
+        if not is_extension_id(extends):
+            raise ValueError(f"extends {extends!r} is not an extension id")
+        payload["extends"] = extends
+    if identity is not None:
+        payload["identity"] = check_identity(identity)
+    res = _ask("register", payload)
+    if not isinstance(res, dict) or res.get("status") not in ("proposed", "connected", "refused"):
+        return Registration("refused", None, "hub_unreachable")
+    return Registration(res["status"], res.get("key"), res.get("reason") or "")
+
+
+def mine():
+    """This install's connected appliances as :class:`ApplianceRef` objects; None if the hub couldn't say."""
+    res = _ask("mine", {})
+    if not isinstance(res, dict) or not isinstance(res.get("appliances"), list):
+        return None
+    return [ApplianceRef.from_dict(a) for a in res["appliances"]]
+
+
+def describe(key, descriptor, contract_id=None):
+    """Tell the hub what appliance ``key`` allows right now (seam S1 dynamic descriptor); True when taken.
+
+    ``{"<control>": [{"id", "label"}, ...]}`` for a dynamic enum, or
+    ``{"<control>": {"min"?, "max"?}}`` narrowing a static range. With
+    ``contract_id`` (``"petkit.feeder/1"``) the descriptor is checked here
+    too; the hub always checks it.
+    """
+    _name("appliance key", key, _KEY_RE)
+    if contract_id is not None:
+        descriptor = check_descriptor(contract(contract_id), descriptor)
+    elif not isinstance(descriptor, dict):
+        raise ValueError("descriptor must be a dict")
+    return bool(_ask("describe", {"key": key, "descriptor": descriptor}))
+
+
+#: How long :func:`preflight` waits for the hub before it fails closed.
+PREFLIGHT_TIMEOUT = 1.0
+
+
+class _ExecuteScope:
+    """One ``execute`` call: the command, how many preflights ran, and the runtime's permit hook."""
+
+    def __init__(self, command, on_permit=None):
+        self.command = command
+        self.on_permit = on_permit
+        self.preflights = 0
+        self.passed = False
+        self.refused = None
+
+
+_SCOPE = contextvars.ContextVar("bdh_appliances_execute", default=None)
+
+
+@contextlib.contextmanager
+def execute_scope(command, on_permit=None):
+    """Run a connector's ``execute`` for ``command`` (used by the runtime and the test harness).
+
+    ``on_permit()`` runs after the hub granted the write permit and before
+    :func:`preflight` returns; it returns a :class:`Refused` to stop the write
+    (the runtime's local write guard) or None.
+    """
+    scope = _ExecuteScope(command, on_permit)
+    token = _SCOPE.set(scope)
+    try:
+        yield scope
+    finally:
+        _SCOPE.reset(token)
+
+
+def preflight(command):
+    """The pre-write check (seam S15.4 plus the S4 write permit). Call it right before the vendor write.
+
+    Returns None when the write may go ahead, or a :class:`Refused` to return
+    from ``execute`` as it is, with **no** vendor write::
+
+        def execute(appliance, cmd):
+            feeder = client.read_feeder(appliance.local_id)      # reads first
+            if not feeder.online:
+                return ap.Refused("offline")
+            refused = ap.preflight(cmd)
+            if refused:
+                return refused
+            client.feed(feeder.id, cmd.value)                  # the single write
+            return ap.Accepted()
+
+    It fails closed: a hub error or no answer within 1 s is
+    ``Refused("hub_unreachable")``. It may be called once per ``execute``;
+    a second call raises (one write per dispatch).
+    """
+    scope = _SCOPE.get()
+    if scope is None:
+        raise RuntimeError("ap.preflight runs only inside execute (tests: bdh_sdk.testing.ExecuteHarness)")
+    if not isinstance(command, Command) or command.attempt_id != scope.command.attempt_id:
+        raise ValueError("ap.preflight needs the Command this execute was given")
+    if scope.preflights:
+        raise RuntimeError("ap.preflight already ran in this execute: one vendor write per dispatch")
+    scope.preflights += 1
+
+    def refuse(reason, message=""):
+        scope.refused = Refused(reason, message)
+        return scope.refused
+
+    if time.time() >= command.send_by:
+        return refuse("deadline", "The command's send-by time passed.")
+    started = time.monotonic()
+    res = _ask_preflight({"attempt_id": command.attempt_id, "binding_gen": command.binding_gen,
+                          "auth_epoch": command.auth_epoch})
+    if res is None or time.monotonic() - started > PREFLIGHT_TIMEOUT:
+        return refuse("hub_unreachable", "The hub didn't answer the pre-write check.")
+    if res.get("ok") is not True:
+        reason = res.get("reason")
+        if reason not in CONNECTOR_REASONS:
+            log.warning("appliances.preflight answered an unknown reason %r; refusing", reason)
+            reason = "hub_unreachable"
+        return refuse(reason)
+    if scope.on_permit is not None:
+        try:
+            refused = scope.on_permit()
+        except Exception:
+            log.exception("recording the write permit failed; refusing the write")
+            refused = Refused("busy", "The connector couldn't record the command.")
+        if refused is not None:
+            scope.refused = refused
+            return refused
+    scope.passed = True
+    return None
+
+
+def _ask_preflight(payload):
+    app_id = "" if getattr(_backend, "app_from_token", False) else os.environ.get(_APP_ENV, "")
+    try:
+        res = _backend.preflight(app_id, payload, PREFLIGHT_TIMEOUT)
+    except Exception as exc:
+        log.warning("appliances.preflight failed closed: %s", getattr(exc, "code", None) or type(exc).__name__)
+        return None
+    return res if isinstance(res, dict) else None
+
+
+# -- consumer side (seam S5, S6, S9) ---------------------------------------------------------------
+
+_TICKET_RE = re.compile(r"bdhpt1\.[A-Za-z0-9_=.-]{1,4000}")
+
+
+def ticket(request):
+    """The principal ticket a page sent its backend in the body field ``bdh_ticket``, or None.
+
+    The page gets it from ``bdh.ticket({key, control, value, request_id})`` in
+    ``embed.js`` and posts it with the action, in JSON or a form. Pass it to
+    :meth:`client.command` with the same ``request_id``; never log or store it.
+    """
+    value = None
+    post = getattr(request, "POST", None)
+    if post is not None and hasattr(post, "get"):
+        value = post.get("bdh_ticket")
+    if value is None:
+        content_type = getattr(request, "content_type", "") or ""
+        if "json" in content_type:
+            try:
+                body = json.loads(request.body or b"{}")
+            except (ValueError, TypeError):
+                body = None
+            if isinstance(body, dict):
+                value = body.get("bdh_ticket")
+    if isinstance(value, str) and len(value) <= MAX_TICKET and _TICKET_RE.fullmatch(value):
+        return value
+    return None
+
+
+class HubError(Exception):
+    """A consumer call the hub couldn't answer (``code`` is the broker's error code).
+
+    ``maybe_sent`` is True when the hub may have acted on it anyway.
+    """
+
+    def __init__(self, message, code="error", maybe_sent=False):
+        super().__init__(message)
+        self.code = code
+        self.maybe_sent = maybe_sent
+
+
+#: How long ``client.command`` waits before its one retry.
+COMMAND_RETRY_DELAY = 0.5
+
+
+class _Client:
+    """``ap.client``: read and command appliances through the hub (seam S6).
+
+    Needs the matching grants (``appliances.read|history|control:<contract>``)
+    or the app's own binding (S13). Commands need a principal ``ticket``.
+    """
+
+    def _call(self, op, payload):
+        try:
+            return _backend.consumer(op, payload)
+        except HubError:
+            raise
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            raise HubError(f"appliances.{op} failed", getattr(exc, "code", None) or "error",
+                           bool(getattr(exc, "maybe_sent", False))) from None
+
+    def state(self, key=None, ticket=None):
+        """Current state of ``key`` (or of every appliance the caller may see) as the hub returns it."""
+        payload = {}
+        if key is not None:
+            payload["key"] = _name("appliance key", key, _KEY_RE)
+        if ticket is not None:
+            payload["ticket"] = ticket
+        return self._call("state", payload)
+
+    def history(self, key, sensor, since, until, step=None, ticket=None):
+        """Readings of one sensor between ``since`` and ``until`` (31 days, 5000 points at most)."""
+        payload = {"key": _name("appliance key", key, _KEY_RE), "sensor": _name("sensor id", sensor),
+                   "since": _time("since", since), "until": _time("until", until)}
+        if step is not None:
+            payload["step"] = step
+        if ticket is not None:
+            payload["ticket"] = ticket
+        return self._call("history", payload)
+
+    def command(self, key, control, value, ticket, request_id=None, correlation_id=None, deadline_s=None):
+        """Ask the hub to set ``control`` of ``key`` to ``value``; a :class:`CommandResult` (usually ``accepted``).
+
+        It never waits for the device: follow it with :meth:`wait` or
+        :meth:`status`. When the hub can't be reached it tries once more with
+        the same ``request_id`` (made up here when not given; the hub answers a
+        replay with the original command). Then:
+
+        - the hub answered no: ``refused`` with its reason (``hub_unreachable``
+          when the reason isn't a command reason);
+        - nothing reached the hub (connection refused both times):
+          ``refused(hub_unreachable)``;
+        - the hub may have taken it: ``timed_out`` with no ``command_id``,
+          shown as "Not confirmed"; the appliance's next reading settles it.
+        """
+        payload = {"key": _name("appliance key", key, _KEY_RE), "control": _name("control", control),
+                   "value": value, "ticket": ticket,
+                   "request_id": _id("request_id", request_id) if request_id is not None
+                   else "sdk-" + uuid.uuid4().hex}
+        if correlation_id is not None:
+            payload["correlation_id"] = _id("correlation_id", correlation_id)
+        if deadline_s is not None:
+            if isinstance(deadline_s, bool) or not isinstance(deadline_s, (int, float)) or not 1 <= deadline_s <= 300:
+                raise ValueError("deadline_s must be 1-300 seconds")
+            payload["deadline_s"] = deadline_s
+        maybe = False
+        for attempt in range(2):
+            try:
+                return CommandResult.from_dict(self._call("command", payload))
+            except HubError as exc:
+                if not exc.maybe_sent and exc.code != "unavailable":
+                    # The hub answered: with idempotent accept, a replay of a taken command
+                    # would have returned it, so this is a real no.
+                    reason = exc.code if exc.code in REASONS else "hub_unreachable"
+                    return CommandResult(None, "refused", reason, time.time())
+                maybe = maybe or exc.maybe_sent
+                if attempt == 0:
+                    log.warning("appliances.command %s: hub unreachable (%s); retrying once",
+                                payload["request_id"], exc.code)
+                    time.sleep(COMMAND_RETRY_DELAY)
+        if maybe:
+            return CommandResult(None, "timed_out", None, time.time())
+        return CommandResult(None, "refused", "hub_unreachable", time.time())
+
+    def status(self, command_id):
+        """The :class:`CommandResult` of a command this install submitted."""
+        return CommandResult.from_dict(self._call("command_status", {"id": _id("command id", command_id)}))
+
+    def wait(self, command_id, timeout=30.0):
+        """Wait up to ``timeout`` seconds for a final state; the latest :class:`CommandResult`."""
+        native = getattr(_backend, "wait", None)
+        if native is not None:
+            return native(command_id, timeout)
+        end = time.monotonic() + timeout
+        while True:
+            res = self.status(command_id)
+            if res.final or time.monotonic() >= end:
+                return res
+            time.sleep(min(2.0, max(0.0, end - time.monotonic())))
+
+    def next_allowed(self, key, control, ticket=None):
+        """When the caller may next send ``control`` (epoch seconds), or None when it may now."""
+        payload = {"key": _name("appliance key", key, _KEY_RE), "control": _name("control", control)}
+        if ticket is not None:
+            payload["ticket"] = ticket
+        res = self._call("next_allowed", payload) or {}
+        return res.get("next_allowed_at")
+
+    def open_commands(self, key, ticket=None):
+        """This install's open (or just-finished) commands on ``key`` as :class:`CommandResult` objects."""
+        payload = {"key": _name("appliance key", key, _KEY_RE)}
+        if ticket is not None:
+            payload["ticket"] = ticket
+        res = self._call("open_commands", payload) or {}
+        return [CommandResult.from_dict(c) for c in res.get("commands", [])]
+
+
+#: The consumer client (seam S6).
+client = _Client()

@@ -125,11 +125,46 @@ def connector(spec):
     """The connector module of this app, or None when the app isn't a connector."""
     from importlib import import_module
 
-    from ..plugins import KIND_CONNECTOR
-
-    if spec.kind != KIND_CONNECTOR or not spec.connector:
+    if not spec.connector:
         return None
     return import_module(spec.connector)
+
+
+def appliances_execute(spec, body):
+    """Run one signed hub command attempt (seam S4): ``{"seam", "appliance", "command", "fence"}``.
+
+    Answers 200 with ``accepted``, ``refused`` or ``uncertain``. A 4xx means
+    the handler didn't run.
+    """
+    from .. import appliances as ap
+    from . import commands
+
+    try:
+        module = connector(spec)
+    except Exception:
+        log.exception("appliances connector failed to load")
+        return 500, {"error": "execute failed"}
+    if module is None:
+        return 404, {"error": "not a connector"}
+    if not callable(getattr(module, "execute", None)):
+        return 404, {"error": "this connector takes no commands"}
+    try:
+        if body is None:
+            raise ValueError("body must be a JSON object")
+        if body.get("seam") != 1:
+            raise ValueError("seam must be 1")
+        appliance = ap.ApplianceRef.from_dict(body.get("appliance"))
+        command = ap.Command.from_dict(body.get("command"))
+        if appliance.key != command.key:
+            raise ValueError("the command is for another appliance")
+        if appliance.type not in spec.appliance_types and appliance.extends not in spec.appliance_types:
+            raise ValueError(f"this connector doesn't serve {appliance.type!r}")
+    except (TypeError, ValueError) as exc:
+        return 400, {"error": "bad request", "message": str(exc)[:300]}
+    fence = commands.check_fence(body.get("fence"))
+    if fence is not None:
+        return 200, fence
+    return 200, commands.execute(module, appliance, command, body["fence"]["binding"])
 
 
 def appliances_mapping(spec):
