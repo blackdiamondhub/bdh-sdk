@@ -245,6 +245,14 @@ Wrap other running text on a wide page in `class="hst-prose"` to keep it at
 900 px. Pages never set their own `max-width` on `.hst-main`;
 `python -m bdh_sdk.lint` fails on one.
 
+A `.hst-btn` label stays on one line. When the label is built from data (an
+appliance or connector name), add `wrap` so it wraps inside its column
+instead of running off a phone screen:
+
+```django
+<a class="hst-btn ghost wrap" href="{{ connect_url }}">Connect {{ appliance.name }} ›</a>
+```
+
 ## App state and media
 
 Apps that need to remember something between runs (not a setting a person

@@ -94,6 +94,30 @@ WIDTH_CASES = [
     ('<main class="hst-main" style="--max-width:1px">', False),
     ('<main class="hst-mainx" style="max-width:1px">', False),
     ('<main class="hst-main" title="style=max-width:1px">', False),
+    # A comment is nothing: inside a selector it doesn't make a descendant.
+    ("<style>.hst-main/* c */.page { max-width: 1200px; }</style>", True),
+    ("<style>.hst-main/* a\nb */.page { max-width: 1px }</style>", True),
+    ("<style>.hst-main { max-width/* x */: 1px }</style>", True),
+    ("<style>.hst-main /* c */ .page { max-width: 1px }</style>", False),
+    # CSS nesting: the parent's own declarations, before or after a nested
+    # rule, and nested rules that resolve to the column through &.
+    ("<style>.hst-main { max-width: 1200px; & > p { color: red; } }</style>", True),
+    ("<style>.hst-main { & > p { color: red } max-width: 1px }</style>", True),
+    ("<style>.hst-main { @media (min-width: 761px) { max-width: 1px } }</style>", True),
+    ("<style>.page { & .hst-main { max-width: 1px } }</style>", True),
+    ("<style>.hst-main { &.hst-wide { max-width: 1px } }</style>", True),
+    ("<style>.a, .b { .hst-main { max-width: 1px } }</style>", True),
+    ("<style>.hst-main { & > p { max-width: 900px } }</style>", False),
+    ("<style>.hst-main { p { max-width: 900px } }</style>", False),
+    ("<style>.hst-main { &::before { max-width: 1px } }</style>", False),
+    # CSS 2's one-colon pseudo-elements are pseudo-elements; a pseudo-class
+    # is still the column.
+    ("<style>.hst-main:before { max-width: 1px }</style>", False),
+    ("<style>.hst-main:AFTER { max-width: 1px }</style>", False),
+    ("<style>.hst-main:first-line, .hst-main:first-letter { max-width: 1px }</style>", False),
+    ("<style>.hst-main { &:before { max-width: 1px } }</style>", False),
+    ("<style>.hst-main:hover { max-width: 1px }</style>", True),
+    ("<style>.hst-main:first-child { max-width: 1px }</style>", True),
 ]
 
 
@@ -149,6 +173,11 @@ class WidthOverrideTests(unittest.TestCase):
                 if text.startswith("<style>"):
                     css = text[len("<style>"):-len("</style>")]
                     self.assertEqual(bool(self.check({"app/static/app/page.css": css + "\n"})), flagged)
+
+    def test_line_numbers_count_lines_inside_comments(self):
+        self.assertEqual(self.check({"app/static/app/page.css":
+                                     "/* one\n   two\n*/\n.hst-main {\n  & p { color: red; }\n  max-width: 1px;\n}\n"}),
+                         [("app/static/app/page.css", 6)])
 
     def test_exit_code(self):
         with tempfile.TemporaryDirectory() as d:

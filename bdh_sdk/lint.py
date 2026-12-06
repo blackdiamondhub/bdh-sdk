@@ -74,7 +74,12 @@ STYLE_BLOCK = re.compile(r"(<style\b[^>]*>)(.*?)</style>", re.S | re.I)
 # A quoted CSS string: its contents are blanked before parsing, so a brace,
 # comma, semicolon or space inside one never splits anything.
 CSS_STRING = re.compile(r""""(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'""", re.S)
-CSS_RULE = re.compile(r"([^{};]*)\{([^{}]*)\}")
+# A CSS comment is nothing at all (`.a/**/.b` is the one compound `.a.b`), so
+# it's filled with NULs, which are dropped before a selector or property name
+# is read; a markup comment becomes spaces. Either way offsets don't move.
+GONE = "\0"
+# The four pseudo-elements CSS 2 wrote with one colon.
+LEGACY_PSEUDO = re.compile(r"(?<!:):(?:before|after|first-line|first-letter)(?![\w-])", re.I)
 HTML_TAG = re.compile(r"""<[a-zA-Z](?:"[^"]*"|'[^']*'|[^'">])*>""")
 HTML_ATTR = re.compile(r"""([^\s=/>"']+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+))?""")
 CLASS_NAME = re.compile(r"\.(-?[_a-zA-Z][\w-]*)")
@@ -89,6 +94,12 @@ SAME_ELEMENT = {"is", "where", "matches", "-webkit-any", "-moz-any"}
 
 def _blank(pattern, text):
     return pattern.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+
+
+def _hide_comments(text):
+    return MARKUP_COMMENT.sub(
+        lambda m: re.sub(r".", GONE, m.group(), flags=re.S) if m.group().startswith("/*")
+        else re.sub(r"[^\n]", " ", m.group()), text)
 
 
 def _blank_strings(css):
@@ -135,23 +146,28 @@ def _styles_column(selector):
             depth = max(depth - 1, 0)
         elif not depth and (ch.isspace() or ch in ">+~"):
             cut = i + 1
-    compound, own, i = sel[cut:], [], 0
-    if "::" in compound:
-        return False  # a pseudo-element, not the column
+    compound, own, args, i = sel[cut:], [], [], 0
     while i < len(compound):
         ch = compound[i]
         if ch in "([":
             j = _close(compound, i)
             if ch == "(":
-                name = PSEUDO_NAME.search("".join(own))
-                if name and name.group(1).lower() in SAME_ELEMENT and any(
-                        _styles_column(s) for _, s in _split_top(compound[i + 1:j], ",")):
-                    return True
+                args.append(("".join(own), compound[i + 1:j]))
             i = j + 1
             continue
         own.append(ch)
         i += 1
-    return bool(WIDTH_CLASSES.intersection(CLASS_NAME.findall("".join(own))))
+    own = "".join(own)
+    if "::" in own or LEGACY_PSEUDO.search(own):
+        return False  # a pseudo-element, not the column
+    if WIDTH_CLASSES.intersection(CLASS_NAME.findall(own)):
+        return True
+    for before, inner in args:
+        name = PSEUDO_NAME.search(before)
+        if name and name.group(1).lower() in SAME_ELEMENT and any(
+                _styles_column(s) for _, s in _split_top(inner, ",")):
+            return True
+    return False
 
 
 def _width_declarations(block):
@@ -159,18 +175,47 @@ def _width_declarations(block):
     as --max-width aren't one)."""
     for start, decl in _split_top(block, ";"):
         name, colon, _ = decl.partition(":")
-        if colon and name.strip().lower() in WIDTH_PROPERTIES:
-            yield start + len(name) - len(name.lstrip())
+        if colon and name.replace(GONE, "").strip().lower() in WIDTH_PROPERTIES:
+            yield start + len(name) - len(name.lstrip(" \t\r\n\f" + GONE))
+
+
+def _resolve(prelude, parents):
+    """The selectors a rule's prelude names. A nested rule is relative to its
+    parent: `&` is the parent (as :is() would be), and with no `&` the rule is
+    a descendant of it."""
+    parts = [p.strip() for _, p in _split_top(prelude, ",")]
+    if parents is None:
+        return parts
+    return [p.replace("&", f":is({parent})") if "&" in p else f"{parent} {p}" for p in parts for parent in parents]
+
+
+def _declarations(css):
+    """(selectors, offset, text) for each declaration in a style sheet, nested
+    rules (CSS nesting, at-rules inside a rule) included. A rule's own
+    declarations are the ones outside its nested blocks, before or after them.
+    selectors is None outside any style rule."""
+    stack, start = [None], 0
+    for i, ch in enumerate(css):
+        if ch == "{":
+            prelude, parents = css[start:i].replace(GONE, "").strip(), stack[-1]
+            stack.append(parents if prelude.startswith("@") else _resolve(prelude, parents))
+            start = i + 1
+        elif ch in ";}":
+            if stack[-1] is not None:
+                yield stack[-1], start, css[start:i]
+            if ch == "}" and len(stack) > 1:
+                stack.pop()
+            start = i + 1
 
 
 def css_width_overrides(css):
-    """Offsets in a style sheet (comments and template tags already blanked) of
+    """Offsets in a style sheet (comments hidden and template tags blanked) of
     each max-width that applies to the Settings column."""
     css = _blank_strings(css)
-    for rule in CSS_RULE.finditer(css):
-        if any(_styles_column(s) for _, s in _split_top(rule.group(1), ",")):
-            for at in _width_declarations(rule.group(2)):
-                yield rule.start(2) + at
+    for selectors, start, decl in _declarations(css):
+        if any(_styles_column(s) for s in selectors):
+            for at in _width_declarations(decl):
+                yield start + at
 
 
 def inline_width_overrides(html):
@@ -195,14 +240,14 @@ def width_overrides(root):
         except (OSError, UnicodeDecodeError):
             continue
         raw = text.splitlines()
-        clean = _blank(TEMPLATE_TAG, _blank(MARKUP_COMMENT, text))
+        clean = _blank(TEMPLATE_TAG, _hide_comments(text))
         if path.suffix.lower() == ".css":
             sheets = [(0, clean)]
         else:
             sheets = [(m.start(2), m.group(2)) for m in STYLE_BLOCK.finditer(clean)]
-        hits = {clean.count("\n", 0, offset + at) + 1 for offset, css in sheets for at in css_width_overrides(css)}
+        hits = {text.count("\n", 0, offset + at) + 1 for offset, css in sheets for at in css_width_overrides(css)}
         if path.suffix.lower() != ".css":
-            hits |= {clean.count("\n", 0, at) + 1 for at in inline_width_overrides(clean)}
+            hits |= {text.count("\n", 0, at) + 1 for at in inline_width_overrides(clean)}
         found += [(str(rel).replace("\\", "/"), n, raw[n - 1].strip()) for n in sorted(hits)]
     return found
 

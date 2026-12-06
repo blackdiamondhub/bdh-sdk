@@ -81,9 +81,13 @@ PAGE = """{% extends 'hub_settings/_layout.html' %}
     <a class="hst-btn ghost" id="aria-off" href="#older" aria-disabled="true" tabindex="-1">Older</a>
     <button type="button" class="hst-btn ghost" id="icon-on"><i class="fas fa-download" aria-hidden="true"></i> Download</button>
     <button type="button" class="hst-btn ghost" id="icon-off" disabled><i class="fas fa-download" aria-hidden="true"></i> Download</button></div></div>
+  <div class="hst-row"><div class="lbl"><b>Connector</b><small>A label built from data.</small></div>
+    <div class="ctl"><a class="hst-btn ghost wrap" id="long-row" href="#connect">Connect {{ long_name }} ›</a></div></div>
 </div>
 <div class="hst-card"><h3>Apps</h3>
   <div class="hst-app"><div class="ph">V</div><div class="lbl"><b>Voice</b><small>0.3.0</small></div><a href="#manage">Manage</a></div></div>
+<div class="hst-head" id="long-head"><div class="act"><a class="hst-btn ghost wrap" id="long-act" href="#connect">Connect {{ long_name }} ›</a>
+  <button type="button" class="hst-btn" disabled>Connect it first</button></div></div>
 </form>
 {% endblock %}"""
 
@@ -92,7 +96,9 @@ PAGES = {
     "wide": (PAGE.replace("@@WIDE@@", "{% block hst_main_class %} hst-wide{% endblock %}"), {}),
     "blank": (sh.BLANK, {}),
 }
-CTX = {"times": [f"{h}:{m:02d} PM" for h in range(1, 9) for m in (5, 35)], "transcript": TRANSCRIPT}
+# A 64-character appliance name, as the hub's "Connect <name> ›" shows it (#100 review).
+LONG_NAME = "Rheem ProTerra hybrid heat pump water heater, upstairs plant rm."
+CTX = {"times": [f"{h}:{m:02d} PM" for h in range(1, 9) for m in (5, 35)], "transcript": TRANSCRIPT, "long_name": LONG_NAME}
 
 # In the hub's iframe an app page has no scrollbar (the frame is as tall as the page).
 NO_SCROLLBAR = "html, body { scrollbar-width: none; } ::-webkit-scrollbar { display: none; }"
@@ -109,6 +115,22 @@ const contrast = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y
 """
 
 
+BUTTON = re.compile(r"""<(a|button)\b((?:"[^"]*"|'[^']*'|[^'">])*)>(.*?)</\1\s*>""", re.S | re.I)
+CLASS_ATTR = re.compile(r"""\bclass\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)""", re.I)
+
+
+def labels_without_wrap(text):
+    """Line numbers of .hst-btn elements whose label holds a {{ value }} and that
+    aren't .wrap (the hub's test_settings_width.py has the same scan)."""
+    found = []
+    for m in BUTTON.finditer(text):
+        cls = CLASS_ATTR.search(m.group(2))
+        classes = cls.group(1).strip("\"'").split() if cls else []
+        if "hst-btn" in classes and "wrap" not in classes and "{{" in re.sub(r"<[^>]*>", "", m.group(3)):
+            found.append(text.count("\n", 0, m.start()) + 1)
+    return found
+
+
 def render(pages):
     out = subprocess.run([sys.executable, "-c", sh.RENDER, str(sh.RUNTIME / "templates")],
                          input=json.dumps({k: (src, {**CTX, **ctx}) for k, (src, ctx) in pages.items()}),
@@ -123,6 +145,27 @@ class StaticTests(unittest.TestCase):
         self.assertRegex(LAYOUT, r"\.hst-btn\s*\{[^}]*white-space:\s*nowrap")
         self.assertRegex(LAYOUT, r"\.hst-head:has\(> div:first-child:not\(\.act\)\)\s*\{\s*flex-wrap:\s*wrap")
         self.assertRegex(LAYOUT, r"\.hst-head \.act\s*\{[^}]*flex-wrap:\s*wrap")
+
+    def test_a_label_built_from_data_wraps(self):
+        # #100 review: every .hst-btn nowrap ran "Connect <appliance name> ›"
+        # 609 px wide in a 342 px column. Fixed labels stay on one line, capped
+        # at the column; a label built from data carries .wrap.
+        self.assertRegex(LAYOUT, r"\.hst-btn\s*\{[^}]*white-space:\s*nowrap;\s*max-width:\s*100%")
+        rule = re.search(r"\.hst-btn\.wrap\s*\{([^}]*)\}", LAYOUT)
+        self.assertIsNotNone(rule)
+        for decl in ("white-space: normal", "overflow-wrap: anywhere", "height: auto", "min-height: 48px"):
+            self.assertIn(decl, rule.group(1))
+        found = [f"{p.relative_to(sh.RUNTIME)}:{n}" for p in sorted((sh.RUNTIME / "templates").rglob("*.html"))
+                 for n in labels_without_wrap(p.read_text(encoding="utf-8"))]
+        self.assertEqual(found, [])
+
+    def test_the_label_scan_finds_a_data_label(self):
+        self.assertEqual(labels_without_wrap('<a class="hst-btn ghost" href="x">Connect {{ appliance.name }} ›</a>'), [1])
+        self.assertEqual(labels_without_wrap('<p>\n<button\n class="x hst-btn">To {{ n|default:"a" }}</button>'), [2])
+        self.assertEqual(labels_without_wrap('<a class="hst-btn ghost wrap">Connect {{ appliance.name }}</a>'), [])
+        self.assertEqual(labels_without_wrap('<a class="hst-btn" title="{{ a.name }}">Open</a>'), [])
+        self.assertEqual(labels_without_wrap('<a class="link">{{ a.name }}</a>'), [])
+        self.assertEqual(labels_without_wrap(PAGE), [])
 
     def test_rows_wrap_rather_than_overflow_the_card(self):
         self.assertRegex(LAYOUT, r"\.hst-row\s*\{[^}]*flex-wrap:\s*wrap")
@@ -236,7 +279,7 @@ const head = document.querySelector('.hst-head'), block = head.firstElementChild
 const box = (e) => { const r = e.getBoundingClientRect(); return {left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width}; };
 const wrapped = [];
 for (const b of document.querySelectorAll('.hst-btn')) {
-    if (!b.checkVisibility()) continue;
+    if (!b.checkVisibility() || b.classList.contains('wrap')) continue;  // .wrap labels may wrap
     // The label's text lines (an icon's own box sits at its own height, so it doesn't count).
     const tops = new Set(), walk = document.createTreeWalker(b, NodeFilter.SHOW_TEXT);
     for (let t; (t = walk.nextNode());) {
@@ -327,6 +370,57 @@ class HeaderTests(_Page):
                 with self.subTest(page=name, size=(width, height)):
                     self.show(name, width, height)
                     self.assertEqual(self.js(CLIPPED), [])
+
+
+# A .wrap button with a long label from data: its box and its text inside its
+# column (and its card, in a row), at least 48 px tall.
+DATA_LABEL = """
+const out = {}, main = document.querySelector('.hst-main').getBoundingClientRect();
+for (const id of ['long-row', 'long-act']) {
+    const b = document.getElementById(id), r = b.getBoundingClientRect(), range = document.createRange();
+    range.selectNodeContents(b);
+    const t = Array.from(range.getClientRects()).filter(q => q.width > 0);
+    const box = (b.closest('.hst-card') || b.closest('.hst-main')).getBoundingClientRect();
+    out[id] = {btn: [r.left, r.right, r.height], text: [Math.min(...t.map(q => q.left)), Math.max(...t.map(q => q.right))],
+               col: [Math.max(main.left, box.left), Math.min(main.right, box.right)],
+               lines: new Set(t.map(q => Math.round(q.top))).size, cut: b.scrollWidth - b.clientWidth};
+}
+out.page = document.documentElement.scrollWidth - innerWidth;
+return out;
+"""
+
+
+class DataLabelTests(_Page):
+    """#100 review: a label built from data (.wrap) wraps inside its column."""
+
+    def check(self, name, width, height):
+        self.show(name, width, height)
+        got = self.js(DATA_LABEL)
+        self.assertLessEqual(got.pop("page"), 0, "no sideways scroll")
+        for id_, d in got.items():
+            with self.subTest(button=id_):
+                left, right = d["col"]
+                self.assertGreaterEqual(d["btn"][0], left - 1, d)
+                self.assertLessEqual(d["btn"][1], right + 1, d)
+                self.assertGreaterEqual(d["text"][0], d["btn"][0], d)
+                self.assertLessEqual(d["text"][1], d["btn"][1], d)
+                self.assertLessEqual(d["cut"], 1, d)
+                self.assertGreaterEqual(d["btn"][2], 48, d)
+        return got
+
+    def test_long_name_stays_in_its_column_on_a_phone_and_the_wall(self):
+        self.assertEqual(len(LONG_NAME), 64)
+        for name in ("form", "wide"):
+            for width, height in ((390, 844), (1920, 1080)):
+                with self.subTest(page=name, size=(width, height)):
+                    got = self.check(name, width, height)
+                    if width == 390:
+                        self.assertGreater(got["long-act"]["lines"], 1, "wraps on a phone")
+
+    def test_long_name_sweep(self):
+        for width in (360, 601, 761, 1024, 1440):
+            with self.subTest(width=width):
+                self.check("form", width, 900)
 
 
 # Every control a person can tap, measured by what takes the tap: a checkbox

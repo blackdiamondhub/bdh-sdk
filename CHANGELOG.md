@@ -12,11 +12,18 @@
   before this reaches `v0`). It reads selectors and declarations: a rule
   whose last compound is the column (`.hst-main[data-x]`, `:is(.hst-main)`)
   counts, and one that styles another element (`:has(.hst-main)`,
-  `:not(.hst-main)`, `.hst-main p`) or sets `--max-width` doesn't.
+  `:not(.hst-main)`, `.hst-main p`) or sets `--max-width` doesn't. A comment
+  inside a selector is nothing (`.hst-main/**/.page` is one compound), nested
+  CSS counts (the parent's own declarations and `&` rules), and one-colon
+  pseudo-elements (`:before`, `:after`, `:first-line`, `:first-letter`) are
+  not the column.
 - Settings buttons: a disabled `.hst-btn` has no fill, grey text and a grey
   outline instead of 40 % opacity; an enabled ghost button uses the full text
   colour; a link styled `.hst-btn` centres its label (#95).
-- Settings header: button labels never wrap (`.hst-btn` is `nowrap`). A
+- Settings header: fixed button labels never wrap (`.hst-btn` is `nowrap`
+  and at most its column wide). A label built from data, such as
+  `Connect {{ appliance.name }}`, takes `.hst-btn.wrap`: it wraps inside its
+  column and the button grows from 48 px to fit. A
   `.hst-head` that starts with its title block wraps: the actions sit
   top-right beside the title, or on their own row below it, left-aligned,
   when they don't fit (phones), so the paragraph keeps the full width.
