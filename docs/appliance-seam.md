@@ -127,9 +127,14 @@ generic Appliances UI or the assistant needs it. Everything else goes in an exte
 - `refused`, link [red "Not sent"]:
   - `no_connector`, `connector_changed`, `stale_attempt`, `not_bound`, `hub_unreachable`;
   - `not_admitted`, `source_unavailable`, `not_ready`, `deadline`, `handoff_timeout`;
-  - `send_error`, `invalid_translation`, `fence_mismatch`;
+  - `send_error`, `invalid_translation`, `fence_mismatch`, `already_permitted`;
   - the connector's `offline`, `busy`, `device_refused`.
 - `failed`: `not_applied` [red "Not set"], `superseded` [neutral]. `timed_out` [amber "Not confirmed"].
+- **`already_permitted` is attempt-level only** (S4). It is never a command's reason and never
+  replaces one, and it's not in the reason-priority list. The command resolves through the permit
+  holder's result or S16. `result_text` still maps it ("Not sent").
+- **Only the current permit holder may write, for both transports** (S4 write permit). Execute grants
+  the permit in `appliances.preflight`. The in-hub transport grants it in txn B (S3 step 4).
 - `send_error` is only for nothing having left the hub (connection refused, DNS or TLS failure before
   the request was written). Any error after bytes may have left makes the attempt `uncertain` (S16.5).
 - **Reason priority** when several checks fail at one step:
@@ -157,14 +162,21 @@ generic Appliances UI or the assistant needs it. Everything else goes in an exte
    `CommandAttempt(claimed)`, which becomes the current attempt.
 4. **Final check** (txn B, appliance lock, epoch row `FOR SHARE`): re-run the claim's checks, then
    hand off:
-   - **In-hub:** mark the attempt `sending`, run the S15.4 checks 1–3, hand off synchronously with
-     a wait of 1 s or less, and commit. The handoff returning `sent` is the ack.
+   - **In-hub:** mark the attempt `sending`, run the S15.4 checks 1–3, and grant the write permit
+     (S4: compare-and-set `Command.permit_attempt` from NULL; if another attempt holds it, the
+     attempt is `not_sent` and makes no write). Then hand off synchronously with a wait of 1 s or
+     less, and commit. The handoff returning `sent` is the ack.
    - **`ExecuteTransport` (self-sourced, M5):** mark the attempt `sending` and commit. Then send the
      signed execute (S4), with no lock held during network I/O. The response is the ack (S15.3,
-     S16.2).
-     - It retries only when the connection was refused before any byte was sent; each retry is a
-       new attempt from step 3.
-     - A timeout is a lost ack (S16.5).
+     S16.2). The permit is granted by the connector's `appliances.preflight`.
+     - **Execute never retries automatically, with one exception.** ExecuteTransport makes one signed
+       request, with its own error mapping (S4 "HTTP status"), not M2's `connector._call` retry path.
+     - **The one retry case:** the local connection was refused before any byte was written, **and**
+       no permit was granted for that attempt (`Command.permit_attempt` is not that attempt, read
+       under the command row lock). A retry is a new attempt from step 3.
+     - **Never retried:** every other error, including a 502 or any other 5xx, a timeout, a reset, or
+       a `ConnectionError` after connect. The attempt is `uncertain`, the command resolves through
+       S16.5, and no new attempt is made.
 - Lock order everywhere: appliance, then command, then attempt. A report never deadlocks dispatch.
 - Exactly one physical write per dispatch.
 - M3's in-hub write gate (`BDH_DEVICE_WRITE_HOSTS`) applies to in-hub links only, not to execute.
@@ -197,8 +209,34 @@ app token. The hub calls it through the supervisor, pinned to the admitted image
   `device_refused`, `invalid_value`, `deadline`, `connector_changed`, `fence_mismatch` and the S15.4
   reasons.
 - **HTTP status:** a 4xx (unsigned, a bad body, not a connector) means the handler didn't run; the
-  hub records `refused(send_error)`. A 5xx or no response is indeterminate: the attempt is
-  `uncertain` (S16.5).
+  hub records `refused(send_error)`. A 5xx (including the supervisor's 502), a timeout or no response
+  is indeterminate: the attempt is `uncertain` (S16.5), and it is never retried (S3).
+
+**Write permit (one per command, granted by the hub, the authority):**
+- **Storage:** `Command.permit_attempt` (nullable FK to the attempt) and `Command.permitted_at` live in
+  M3's `Command` table and are added by M3's migration.
+  - M5's `appliances.preflight` writes them, in the same transaction as the S15.4 checks: the command
+    row is locked, then compare-and-set from NULL to the caller's attempt, with `permitted_at = now`.
+  - The in-hub transport writes them the same way in txn B (S3).
+  - Nothing ever clears them, including the startup sweep.
+- Only the attempt holding the permit may make a vendor write.
+- **Preflight outcomes:**
+  - S15.4 checks fail: the S15.4 reason, and no permit is granted.
+  - S15.4 checks pass, and the permit is NULL or already this attempt's: `{ok: true}`, and the permit
+    is this attempt's.
+  - S15.4 checks pass, and another attempt holds the permit: `{ok: false, reason: "already_permitted"}`.
+    The connector makes zero writes.
+- **The permit never reopens,** whatever happens: a timeout, a restart, a late ack, a lost preflight
+  answer, a lost result, or a `refused` from the holder.
+  - A command whose permit is held resolves through the holder's execute result and S16 (`observed`
+    or `timed_out`), never through a second write.
+  - A permit-holding attempt that answers `refused` (zero writes) ends the command `refused(reason)`,
+    with no new attempt.
+- **A stalled read never takes the permit.** Only a passing preflight grants it, and preflight is
+  called immediately before the write.
+- **A lost preflight answer** (the SDK's 1 s timeout) is `refused(hub_unreachable)` with zero writes,
+  even if the hub granted the permit. The command then ends through S16 (`timed_out`) and is never
+  re-sent. This fails closed.
 
 **SDK steps, in order:**
 1. **Verify:** signature, body shape, `seam == 1`, and `appliance.key == command.key`.
@@ -222,18 +260,49 @@ app token. The hub calls it through the supervisor, pinned to the admitted image
      - `done`: the stored result is returned;
      - `started` in this boot: wait until `send_by` + 5 s, then return the stored result, or `uncertain`;
      - `started` from an old boot: `uncertain`. It is never re-run.
-   - **Another attempt of the same command:**
-     - if one is `done` with `accepted`, or `started` from an old boot, the stored result is returned
-       (`uncertain` for the old boot) and the handler doesn't run;
-     - otherwise the new attempt is claimed and runs. Only the hub's current attempt can pass the
-       preflight (S15.4), so at most one attempt of a command reaches a vendor write.
+   - **Another attempt of the same command:** the new attempt is claimed and runs its reads. Claims
+     are per attempt, so a stalled earlier attempt never blocks it. The write is still guarded by the
+     hub permit (step 5) and the local guard below.
+   - **Local write guard** (a second guard; the hub permit is the authority): the handler is not run,
+     and the stored result is returned, when any attempt of (key, command_id) has:
+     - a stored `accepted` or `uncertain`;
+     - a `permitted` row;
+     - a `started` row from an old boot (answered `uncertain`).
+
+     A stored `refused` (zero writes) doesn't block a later attempt.
 5. **Handler:** run `<connector>.execute(appliance, command) -> Accepted | Refused`.
-   - The connector does its reads, then calls `ap.preflight(command)` (S15.4) **immediately before
-     the first vendor write**.
-   - A refusal from the preflight is returned as the execute result.
-   - An `Accepted` without a passed preflight for that command is logged as an error, and the
-     `ExecuteHarness` fails the test.
-6. **Store** the result (`done`) and answer. Rows are pruned 24 h after `send_by`, swept hourly.
+   - The connector does its reads, then calls `ap.preflight(command)` (S15.4 plus the write permit)
+     **immediately before its single vendor write**.
+   - **On `ok`:** the SDK first re-checks the local guard. It then sets the row to `permitted` and
+     commits (`synchronous=FULL`) before returning to the handler, so a restart after the permit
+     finds a `permitted` row and never writes again.
+   - A refusal from the preflight (including `already_permitted`) is returned as the execute result,
+     with zero writes.
+   - A second `ap.preflight` in one execute call raises, and the harness fails the test: one write per
+     dispatch.
+   - An `Accepted` without a passed preflight is logged as an error, and the `ExecuteHarness` fails the
+     test.
+6. **Store** the result (`done`) and answer. An exception after `permitted` is stored and answered as
+   `uncertain`. Rows are pruned 24 h after `send_by`, swept hourly.
+
+**Permit tests** (through the real broker, with no mock of preflight; a vendor double counts writes):
+- **(a)** Attempt 1 stalls in its reads, before preflight. The harness makes attempt 2 current through
+  the hub's one retry case (a local connection refused before any byte, with no permit). Attempt 2
+  takes the permit and writes once. Attempt 1 is then released, and its preflight gives `stale_attempt`.
+  Total: 1 write.
+- **(b)** Attempt 1 takes the permit and writes, and its execute result is delayed, then dropped. The
+  harness forces attempt 2 current. Attempt 2's preflight gives `already_permitted`. Total: 1 write.
+  The command ends `observed` (a bound report) or `timed_out`, per S16.
+- **(c)** The connector is killed between the permit and the write, then restarted. A replay of
+  attempt 1 gives `uncertain` with no write. A forced attempt 2 gives `already_permitted`. Total: 0
+  writes, and the command ends `timed_out`.
+- **(d)** Execute gets a supervisor 502, a read timeout, or a `ConnectionError` after the send: exactly
+  one HTTP request, no second attempt, the attempt is `uncertain`, and the command ends through S16.
+  The negative control routes execute through M2's `connector._call`, and (d) fails (two requests).
+- **(e)** A lost preflight answer (the hub grants the permit, and the answer is dropped): 0 writes,
+  `timed_out`, and no new attempt.
+- **(f)** Local guard: with the hub permit check disabled in a test build, a replay after `accepted`
+  still makes 0 writes.
 
 **Connector-side ops** (broker, token-authenticated, permission `appliances.register` or
 `appliances.report`):
@@ -243,7 +312,7 @@ app token. The hub calls it through the supervisor, pinned to the admitted image
 | `appliances.register` | `{local_id, type, extends?, name, identity?}` | `{status: proposed\|connected\|refused, key?, reason?}`; idempotent per (install, local_id); at most 50 open proposals, then `refused(too_many)` |
 | `appliances.mine` | `{}` | `{appliances: [ApplianceRef]}`, this install's connected appliances |
 | `appliances.describe` | `{key, descriptor}` | `{accepted}` |
-| `appliances.preflight` | `{attempt_id, binding_gen, auth_epoch}` | `{ok: true}` or `{ok: false, reason}` (S15.4); the SDK times out at 1 s → `hub_unreachable` |
+| `appliances.preflight` | `{attempt_id, binding_gen, auth_epoch}` | `{ok: true}` (the S15.4 checks passed and the write permit is granted to this attempt) or `{ok: false, reason}` (an S15.4 reason, or `already_permitted`); the SDK times out at 1 s → `hub_unreachable` |
 | `appliances.report` | as today, plus `command_id?`, `attempt_id?`, `cause?` | `{accepted}`; bound reports per S16.3 |
 
 ## S5. Principal tickets (owner M3)
@@ -351,7 +420,7 @@ app token. The hub calls it through the supervisor, pinned to the admitted image
   - the control must have `guest: true`, or a per-appliance guest switch set by an admin. For
     example, "Guests can feed" is off by default, and seeing PetKit never grants feeding.
   - Otherwise `not_shared` or `guest_not_allowed`.
-- **Kinds:** `kind: state` commands from admins become 24 h intents. `kind: action` commands are
+- **Kinds:** `kind: state` commands from admins or guests become 24 h intents. `kind: action` commands are
   one-shot and logged.
 - `confirm: "screen"` controls go through S14 only.
 
@@ -605,4 +674,4 @@ with a headless SDK connector and the vendor double.
 
 ## Change log
 
-- seam 1: first version (M3 + M5).
+- seam 1: first version (M3 + M5). Before co-sign: S4 write permit (lead ruling); M3 edits 1–5 (already_permitted in S2, permit for both transports, permit columns in M3's Command, the one retry case, guest intents).
