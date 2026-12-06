@@ -32,9 +32,11 @@ runtime = ["django>=5.1", "uvicorn>=0.30", "whitenoise>=6.6", "requests>=2.28", 
 Homepage = "https://github.com/blackdiamondhub/bdh-sdk"
 
 [tool.setuptools]
-packages = ["bdh_sdk", "bdh_sdk.runtime", "bdh_sdk.runtime.management", "bdh_sdk.runtime.management.commands"]
+packages = ["bdh_sdk", "bdh_sdk.runtime", "bdh_sdk.runtime.management", "bdh_sdk.runtime.management.commands",
+            "bdh_sdk.testing"]
 
 [tool.setuptools.package-data]
 bdh_sdk = ["*.svg", "chimes/*.wav", "_app_template/**/*.tmpl",
            "_app_template/.github/workflows/*.tmpl", "_app_template/.gitignore.tmpl"]
 "bdh_sdk.runtime" = ["templates/*.html", "templates/*/*.html", "static/bdh/*"]
+"bdh_sdk.testing" = ["*.json"]

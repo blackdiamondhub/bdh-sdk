@@ -105,17 +105,18 @@ class RoleTests(unittest.TestCase):
 
         # (file, a piece of the line): the unrelated "owner" of a share blob. An appliance contract's
         # "owner" (seam S1) is the app that owns it, not a mode: the whole registry module may say it.
-        allowed = {("testing.py", "(owner, sha256)")}
+        allowed = {("testing/__init__.py", "(owner, sha256)")}
         allowed_files = {"appliance_contracts.py"}
         root = Path(bdh_sdk.__file__).parent
         bad = []
         for path in sorted(root.rglob("*")):
             if path.suffix not in {".py", ".html", ".js", ".css", ".txt"} or path.name == "qr.py":
                 continue
+            rel = path.relative_to(root).as_posix()
             words = r"dashboard" if path.name in allowed_files else r"owner|dashboard"
             for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                 if re.search(words, line, re.I) and not any(
-                        name == path.name and piece in line for name, piece in allowed):
+                        name == rel and piece in line for name, piece in allowed):
                     bad.append(f"{path.relative_to(root)}:{n}: {line.strip()}")
         self.assertEqual(bad, [])
 

@@ -9,7 +9,20 @@ import subprocess
 import sys
 import time
 
-__all__ = ["FakeBroker", "PluginImportError", "assert_plugin_importable", "probe_plugin_import"]
+__all__ = ["ExecuteHarness", "FakeAppliances", "FakeBroker", "PluginImportError", "VendorDouble",
+           "assert_plugin_importable", "install_fake_appliances", "load_seam_vectors", "probe_plugin_import"]
+
+_APPLIANCE_FAKES = frozenset({"ExecuteHarness", "FakeAppliances", "FakeHubError", "VendorDouble",
+                              "install_fake_appliances", "load_seam_vectors", "run_seam_vector"})
+
+
+def __getattr__(name):
+    # The appliance fakes load on first use, so importing bdh_sdk.testing stays light.
+    if name in _APPLIANCE_FAKES:
+        from . import appliances
+
+        return getattr(appliances, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 DEFAULT_FORBIDDEN = ("requests",)
 
@@ -137,12 +150,12 @@ def _settings_rule(grants, app_id, p):
 
 
 def _alerts_rule(grants, app_id, p):
-    from . import grants as g
+    from .. import grants as g
     return _require(g.ALERTS)(grants, app_id, p) or _own_app(grants, app_id, p)
 
 
 def _publish_rule(grants, app_id, p):
-    from . import grants as g
+    from .. import grants as g
     topic = p.get("topic")
     if not isinstance(topic, str) or topic.startswith("_"):
         return f"may not publish {topic!r}"
@@ -150,31 +163,31 @@ def _publish_rule(grants, app_id, p):
 
 
 def _subscribe_rule(grants, app_id, p):
-    from . import grants as g
+    from .. import grants as g
     patterns = [x for x in p.get("patterns") or () if isinstance(x, str) and not x.startswith("_")]
     refused = [x for x in patterns if not g.can_subscribe(grants, app_id, x)]
     return f"may not subscribe to {', '.join(refused)}" if refused else None
 
 
 def _read_one(grants, app_id, p):
-    from . import grants as g
+    from .. import grants as g
     eid = p.get("entity_id")
     return None if g.can_read(grants, eid) else f"may not read {eid}"
 
 
 def _read_many(grants, app_id, p):
-    from . import grants as g
+    from .. import grants as g
     refused = [i for i in p.get("entity_ids") or () if not g.can_read(grants, i)]
     return f"may not read {', '.join(map(str, refused[:5]))}" if refused else None
 
 
 def _read_any(grants, app_id, p):
-    from . import grants as g
+    from .. import grants as g
     return None if g.can_read_any(grants) else "needs an ha.read permission"
 
 
 def _call_rule(grants, app_id, p):
-    from . import grants as g
+    from .. import grants as g
     domain, service = p.get("domain"), p.get("service")
     return None if g.can_call(grants, domain, service) else f"may not call {domain}.{service}"
 
@@ -228,6 +241,17 @@ PERMISSION_RULES = {
     "appliances.report": _require("appliances.report"),
     "appliances.event": _require("appliances.report"),
     "appliances.signal": _require("appliances.report"),
+    "appliances.register": _require("appliances.register"),
+    # The hub checks these itself (binding, grants, the own-binding rule, tickets), per appliance.
+    "appliances.mine": _anyone,
+    "appliances.describe": _anyone,
+    "appliances.preflight": _anyone,
+    "appliances.state": _anyone,
+    "appliances.history": _anyone,
+    "appliances.command": _anyone,
+    "appliances.command_status": _anyone,
+    "appliances.next_allowed": _anyone,
+    "appliances.open_commands": _anyone,
     "tools.open": _require("tools"),
     "tools.list": _require("tools"),
     "tools.call": _require("tools"),
@@ -358,6 +382,9 @@ class FakeBroker:
         self.phone_notifications = []  # notify.phone payloads with the caller's "app"
         self.appliance_keys = None  # keys this install registered; None = any key
         self.appliance_reports = []  # appliances.* payloads with "op" and the caller's "app"
+        # A bdh_sdk.testing.FakeAppliances answering every appliances.* op (register, preflight,
+        # the consumer ops...) with this broker's app_id as the caller; None = reports only.
+        self.appliance_hub = None
         self.handlers = {}
         self._install = install
         self._server = None
@@ -427,7 +454,7 @@ class FakeBroker:
         self.contract_reads.get(consumer, set()).discard(contract)
 
     def _contract_allowed(self, contract, provider):
-        from . import contracts
+        from .. import contracts
         if contract in self.contract_providers:
             return provider in self.contract_providers[contract]
         known = contracts.CONTRACTS.get(contract)
@@ -453,20 +480,20 @@ class FakeBroker:
     def session_mode(self, session=None):
         """The mode the hub gives a voice session now: admin on a screen in
         :attr:`staff_screens`, else guest."""
-        from .plugins import ADMIN, GUEST
+        from ..plugins import ADMIN, GUEST
         if session and session.get("screen") and session["screen"] in self.staff_screens:
             return ADMIN
         return GUEST
 
     def _offered_tools(self, mode):
-        from .plugins import GUEST
+        from ..plugins import GUEST
         return {name: (tool, fn) for name, (tool, fn) in self.assistant_tools.items()
                 if mode in tool.modes
                 and (tool.readonly or mode != GUEST or self.stay is not None
                      or self.assistant_between_stays_control)}
 
     def _tools(self, op, p):
-        from . import hooks, tools
+        from .. import hooks, tools
         if op == "tools.open":
             if p.get("kind", tools.VOICE) not in tools.KINDS:
                 raise FakeBroker.Error("invalid", f"unknown session kind {p.get('kind')!r}")
@@ -552,13 +579,13 @@ class FakeBroker:
                                         daemon=True)
         self._thread.start()
         if self._install:
-            from . import rpc
+            from .. import rpc
             rpc.install(rpc.Client(self.url, self.token, retries=0))
         return self
 
     def stop(self):
         if self._install:
-            from . import rpc
+            from .. import rpc
             rpc.flush()
             rpc.uninstall()
         if self._server:
@@ -635,6 +662,8 @@ class FakeBroker:
             return self._lifecycle(op, p)
         elif op == "notify.phone":
             return self._notify(p)
+        elif op.startswith("appliances.") and self.appliance_hub is not None:
+            return self._appliance_hub(op, p)
         elif op in ("appliances.report", "appliances.event", "appliances.signal"):
             return self._appliances(op, p)
         elif op == "ha.registry":
@@ -650,12 +679,12 @@ class FakeBroker:
         return None
 
     def _readable(self, entity_id):
-        from . import grants
+        from .. import grants
         return self.permissions is None or grants.can_read(self.permissions, entity_id)
 
     def _notify(self, p):
         """``notify.phone``: checked like the hub does, then kept in :attr:`phone_notifications`."""
-        from . import notify
+        from .. import notify
 
         try:
             note = notify.check(p.get("title"), p.get("message"), p.get("key"),
@@ -665,9 +694,29 @@ class FakeBroker:
         self.phone_notifications.append({"app": self.app_id, **note})
         return {"delivered": True}
 
+    def _appliance_hub(self, op, p):
+        """``appliances.*`` through :attr:`appliance_hub`, errors as the hub's broker sends them."""
+        from .appliances import FakeHubError
+
+        hub, name = self.appliance_hub, op.split(".", 1)[1]
+        try:
+            if name in ("report", "event", "signal", "register", "mine", "describe", "preflight"):
+                args = (self.app_id, p, None) if name == "preflight" else (self.app_id, p)
+                out = getattr(hub, name)(*args)
+                if name in ("report", "event", "signal", "describe"):
+                    self.appliance_reports.append({"op": name, "app": self.app_id, **p})
+                    return {"accepted": bool(out)}
+                return out
+            return hub.consumer(name, p)
+        except FakeHubError as exc:
+            status = {"not_found": 404, "unavailable": 503, "bad_response": 502}.get(exc.code, 400)
+            raise FakeBroker.Error(exc.code, str(exc), status) from None
+        except ValueError as exc:
+            raise FakeBroker.Error("invalid", str(exc)) from None
+
     def _appliances(self, op, p):
         """``appliances.*``: checked like the hub does, then kept in :attr:`appliance_reports`."""
-        from . import appliances as ap
+        from .. import appliances as ap
 
         try:
             key = ap._name("appliance key", p.get("key"), ap._KEY_RE)
@@ -693,7 +742,7 @@ class FakeBroker:
 
     def _speakers(self, op, p):
         """``speakers.*`` from :attr:`speakers`, the way the hub answers them."""
-        from . import speakers as sdk
+        from .. import speakers as sdk
 
         if op == "speakers.devices":
             return [dict(d) for d in self.speakers]
@@ -755,7 +804,7 @@ class FakeBroker:
         }
 
     def _stay(self):
-        from . import stays
+        from .. import stays
         s = self.stay
         if s is None or (s.checkout is not None and s.checkout <= _utcnow()):
             return {"stay": None}
@@ -802,7 +851,7 @@ class FakeBroker:
         return {"supervised": True, "holds": wire(self.holds), "wakes": wire(self.wakes)}
 
     def _registry(self, platform, instance=None):
-        from . import grants
+        from .. import grants
         reg = self.registries.get(instance or self._default_instance()) or {}
         if self.permissions is not None:
             return grants.filter_registry(self.permissions, reg, platform)
@@ -945,7 +994,7 @@ class FakeBroker:
         raise FakeBroker.Error("unknown_op", op, status=404)
 
     def _check_contract_publish(self, provider, contract, data, attachments, revs):
-        from . import contracts
+        from .. import contracts
         if not self._contract_allowed(contract, provider):
             raise FakeBroker.Error("invalid", f"{provider} may not publish {contract}")
         if attachments:
