@@ -11,8 +11,9 @@
   decorative `aria-hidden` and fixed art (#512), keeps one side of the page
   (right preferred) without crossing a card edge, with only content that can
   scroll under it deciding the side (a top toolbar's switch doesn't push it
-  left), falls back to a bottom fade when no gutter fits, never shows on
-  phones and hides at the end of the scroll (#105).
+  left; the side is picked once per page and viewport width, so scrolling
+  and rescans never move it), falls back to a bottom fade when no gutter
+  fits, never shows on phones and hides at the end of the scroll (#105).
 
 ## 0.64.0b3 (2026-12-05)
 

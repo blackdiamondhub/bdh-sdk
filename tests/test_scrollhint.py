@@ -260,6 +260,9 @@ class StaticTests(unittest.TestCase):
             self.assertIn(needle, SCROLLHINT_JS)
         # A query container doesn't hold fixed boxes (#105 review).
         self.assertNotIn("containerType", SCROLLHINT_JS)
+        # The side is latched: rescans don't clear it (#105 review).
+        self.assertIn("if (found.content.length) sides.set(", SCROLLHINT_JS)
+        self.assertNotIn("sides.clear();\n        var want", SCROLLHINT_JS.replace("\r\n", "\n"))
 
     def test_the_runtime_copy_skips_only_graphic_decorative_layers(self):
         for needle in ("function decor(", "function graphicOnly(", "function inControl(",
@@ -367,9 +370,10 @@ window.hubScrollHint.refresh();
 
 # hitControls(hint): the controls painted under a hint, found by hit-testing
 # points across its box (the hint itself takes no pointer events), every
-# layer at each down to the first opaque background, below which nothing is
-# painted. This checks what the browser paints, not the geometry
-# scrollhint.js works from (#105).
+# layer at each, down to a fixture marked data-test-cover (the hub's tests lay
+# opaque test pages over its login form). Nothing else ends the search: an
+# opaque-looking layer can be see-through (an opacity:.25 parent). This checks
+# what the browser paints, not the geometry scrollhint.js works from (#105).
 HIT = """
 const HIT_CONTROL = 'a[href], button, summary, input, select, textarea, label, audio[controls], '
     + 'video[controls], [role=button], [role=link], [role=switch], [role=checkbox], '
@@ -382,8 +386,7 @@ const hitControls = (hint) => {
         for (const e of document.elementsFromPoint(x, y)) {
             const c = e.closest(HIT_CONTROL);
             if (c && !out.includes(c)) out.push(c);
-            const bg = (getComputedStyle(e).backgroundColor.match(/[\\d.]+/g) || []).map(Number);
-            if (bg.length === 3 || (bg.length === 4 && bg[3] === 1)) break;
+            if (e.hasAttribute('data-test-cover')) break;
         }
     }
     return out.map(c => c.id || c.getAttribute('aria-label') || c.textContent.trim() || c.tagName);
@@ -583,6 +586,83 @@ class HubScrollHintTests(_Browser):
 
     def page_hint(self):
         return self.js(self.PAGE_HINT)
+
+    def test_the_hit_check_sees_through_a_faded_layer(self):
+        # #105 review: a solid child of an opacity:.25 parent lets the button
+        # under it show through, so hit-testing reports the button. Only a
+        # fixture marked data-test-cover ends the search.
+        found = self.js(HIT + """
+        const at = (l) => `position:fixed;z-index:60;left:${l}px;top:200px;width:120px;height:44px`;
+        document.body.insertAdjacentHTML('beforeend',
+            `<button id="sh-faded" style="${at(20)}">Faded</button>`
+            + `<div style="${at(10)};z-index:61;width:140px;height:64px;top:190px;opacity:.25">`
+            + '<div style="width:100%;height:100%;background:#123"></div></div>'
+            + `<button id="sh-covered" style="${at(180)}">Covered</button>`
+            + `<div data-test-cover style="${at(170)};z-index:61;width:140px;height:64px;top:190px;background:#123"></div>`);
+        const probe = (l) => {
+            const p = document.createElement('div');
+            p.style.cssText = at(l) + ';z-index:62;width:64px;pointer-events:none';
+            document.body.appendChild(p);
+            return hitControls(p);
+        };
+        return [probe(30), probe(190)];
+        """)
+        self.assertIn("sh-faded", found[0])
+        self.assertNotIn("sh-covered", found[1])
+
+    # Rows down the middle, both gutters free, and a Save button stuck to the
+    # bottom of the window in the right gutter until its section (the first
+    # 1500 px) scrolls away.
+    STICKY = """
+    const wrap = document.createElement('div');
+    wrap.id = 'sh-page';
+    wrap.style.cssText = 'position:absolute;z-index:30;top:70px;left:calc(50% - 300px);width:600px';
+    wrap.innerHTML = Array.from({length: 40}, (_, i) =>
+        `<p class="sh-row" style="margin:0 0 20px;line-height:40px;background:#234;color:#fff">Line ${i}</p>`).join('');
+    const sec = document.createElement('div');
+    sec.style.cssText = 'position:absolute;z-index:31;top:70px;left:0;right:0;height:1500px;pointer-events:none';
+    sec.innerHTML = '<div style="height:1400px"></div><div style="position:sticky;bottom:0;display:flex;'
+        + 'justify-content:flex-end;padding:6px 10px"><button class="sh-block" style="pointer-events:auto;'
+        + 'width:120px;height:44px">Save</button></div>';
+    document.body.append(wrap, sec);
+    window.hubScrollHint.refresh();
+    """
+
+    def test_scrolling_and_rescans_never_move_the_chevron_to_the_other_side(self):
+        # #105 review: the side is picked once per page and width. The sticky
+        # button takes the right gutter at the top, so the chevron starts on
+        # the left; once the button has scrolled away, a rescan keeps it there.
+        self.js(self.STICKY)
+        self.frames(3)
+        self.until(lambda: self.page_hint()["on"], "chevron at the top")
+        width = self.js("return innerWidth")
+        sides = []
+
+        def side(where):
+            hint = self.page_hint()
+            self.assertEqual((hint["over"], hint["hit"]), ([], []), (where, hint))
+            if hint["on"] and hint["gutter"]:
+                sides.append((where, "left" if hint["box"][0] + hint["box"][2] / 2 < width / 2 else "right"))
+            return hint
+
+        top = side("top")
+        self.assertTrue(top["gutter"], top)
+        for y in (300, 700, 1000, 1200):
+            self.js(SCROLL_TO, y)
+            self.frames()
+            self.js("window.hubScrollHint.refresh()")
+            self.frames(3)
+            side(f"rescan at {y}")
+        bottom = self.js("return document.querySelector('.sh-block').getBoundingClientRect().bottom")
+        self.assertGreater(bottom, 0)
+        self.assertLess(bottom, self.js("return innerHeight") - 200, "the button has scrolled up out of the band")
+        self.js(SCROLL_TO, 0)
+        self.frames()
+        self.js("window.hubScrollHint.refresh()")
+        self.frames(3)
+        side("back at the top")
+        self.assertGreaterEqual(len(sides), 3, sides)
+        self.assertEqual(len({s for _, s in sides}), 1, sides)
 
     def test_fixed_decorative_art_does_not_hide_the_page_chevron(self):
         self.js(self.PAGE, True, False, None)
