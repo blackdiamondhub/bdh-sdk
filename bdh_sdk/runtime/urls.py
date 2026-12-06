@@ -11,6 +11,7 @@ urlpatterns = [
     path("_bdh/events", views.events, name="bdh_events"),
     path("_bdh/appliances/decode", views.appliances_decode, name="bdh_appliances_decode"),
     path("_bdh/appliances/execute", views.appliances_execute, name="bdh_appliances_execute"),
+    path("_bdh/appliances/translate", views.appliances_translate, name="bdh_appliances_translate"),
     path("_bdh/appliances/mapping", views.appliances_mapping, name="bdh_appliances_mapping"),
     path("_bdh/manifest", views.manifest, name="bdh_manifest"),
     path("_bdh/push/authorize", views.push_authorize, name="bdh_push_authorize"),

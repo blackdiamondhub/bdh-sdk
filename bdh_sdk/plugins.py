@@ -74,6 +74,11 @@ SOURCE_KINDS = ("bridge", "self", "hybrid")
 #   prefs.read                   household preferences in admin conversations' run_tool calls (bdh_sdk.prefs)
 #   appliances.report            a connector pushes its appliances' values, events and signals (bdh_sdk.appliances)
 #   appliances.register          a connector proposes devices it found (bdh_sdk.appliances.register)
+#   appliances.read:<contract|*>     read appliances of a contract (bdh_sdk.appliances.client.state)
+#   appliances.history:<contract|*>  read their history (client.history)
+#   appliances.control:<contract>[.<control|*>]
+#                                command them, with a principal's ticket (client.command); a bare
+#                                contract means every control. "*" never covers a sensitive contract.
 #   reads:<contract id>          read other apps' datasets of a contract, e.g. reads:calendar.upcoming/1
 #                                (bdh_sdk.contracts; added for each reads={"contract", "why"} entry)
 _ENTITY_GLOB = r"[a-z0-9_*]+(\.[a-z0-9_*]+)?"
@@ -82,12 +87,16 @@ _TOPIC_GLOB = r"[A-Za-z0-9_./*#+-]+"
 CONTRACT_ID = r"[a-z][a-z0-9_]*(\.[a-z0-9_]+)+/[0-9]+"
 _CONTRACT_ID_RE = re.compile(CONTRACT_ID)
 READS_PREFIX = "reads:"
+# An appliance contract id: a base type (water_heater/1) or an extension (gemstone.lights/1).
+APPLIANCE_CONTRACT_ID = r"[a-z][a-z0-9_]{0,39}(\.[a-z][a-z0-9_]{0,39})?/[1-9][0-9]{0,3}"
+_APPLIANCE_PERMISSION = (rf"appliances\.(read|history):({APPLIANCE_CONTRACT_ID}|\*)"
+                         rf"|appliances\.control:{APPLIANCE_CONTRACT_ID}(\.([a-z][a-z0-9_]{{0,39}}|\*))?")
 _PERMISSION_RE = re.compile(
     rf"(ha\.read:{_ENTITY_GLOB}"
     r"|ha\.call:[a-z0-9_]+\.([a-z0-9_]+|\*)"
     rf"|events\.(publish|subscribe):{_TOPIC_GLOB}"
     r"|alerts|speakers|media|displays\.read|stays\.read|tools|assistant\.control|notify\.phone|prefs\.read"
-    rf"|appliances\.report|appliances\.register|reads:{CONTRACT_ID})"
+    rf"|appliances\.report|appliances\.register|{_APPLIANCE_PERMISSION}|reads:{CONTRACT_ID})"
 )
 
 
@@ -97,6 +106,43 @@ def valid_contract_id(contract: str) -> bool:
 
 def valid_permission(perm: str) -> bool:
     return isinstance(perm, str) and bool(_PERMISSION_RE.fullmatch(perm))
+
+
+_APPLIANCE_PERM_RE = re.compile(
+    rf"appliances\.(?P<op>read|history|control):(?P<contract>{APPLIANCE_CONTRACT_ID}|\*)"
+    r"(\.(?P<control>[a-z][a-z0-9_]{0,39}|\*))?")
+
+
+def parse_appliance_permission(perm):
+    """``(op, contract, control)`` of an ``appliances.read|history|control:`` grant, else None.
+
+    ``contract`` is an id or ``"*"`` (read and history only); ``control`` is a
+    name, ``"*"`` or None (every control) and only ever set for ``control``.
+    """
+    m = _APPLIANCE_PERM_RE.fullmatch(perm) if isinstance(perm, str) else None
+    if m is None or not valid_permission(perm):
+        return None
+    return m.group("op"), m.group("contract"), m.group("control")
+
+
+def appliance_permission_covers(perm, op, contract_id, control=None, sensitivity="normal"):
+    """Whether grant ``perm`` lets an app ``op`` (``read``, ``history``, ``control``) ``contract_id``.
+
+    For ``control`` it must name the contract, and either no control, ``*`` or
+    ``control``. A ``*`` contract covers normal-sensitivity contracts only.
+    """
+    parsed = parse_appliance_permission(perm)
+    if parsed is None or parsed[0] != op:
+        return False
+    _, contract, ctl = parsed
+    if contract == "*":
+        if sensitivity != "normal":
+            return False
+    elif contract != contract_id:
+        return False
+    if op != "control":
+        return True
+    return ctl is None or ctl == "*" or ctl == control
 
 # Shares an app publishes for other apps (see bdh_sdk.shares).
 _SHARE_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")

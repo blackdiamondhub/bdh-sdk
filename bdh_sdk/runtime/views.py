@@ -106,6 +106,17 @@ def appliances_decode(request):
 
 
 @csrf_exempt
+@require_POST
+def appliances_translate(request):
+    """``{"appliance", "control", "value", "snapshot"}`` -> the device commands the hub should send."""
+    from . import app_spec
+
+    if not _internal(request):
+        return _answer(endpoints.FORBIDDEN)
+    return _answer(endpoints.appliances_translate(app_spec(), endpoints.json_body(request.body)))
+
+
+@csrf_exempt
 async def appliances_execute(request):
     """One signed hub command attempt (seam S4), run off the request thread so pages stay responsive."""
     import asyncio

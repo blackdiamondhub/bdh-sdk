@@ -613,18 +613,20 @@ BASE = {c.id: c for c in (
         "mode_setting": SensorDef(STR),
         "vacation_on": SensorDef(BOOL),
     }, controls={
-        # M3's data (plan §2B). The device grid narrows setpoint through the descriptor.
+        # M3's data (plan §2B). The device's own grid (the Rheem board: 110-140 °F in whole °F) is
+        # the connector's to enforce in translate, so the contract has no step; the readback
+        # tolerance is half the board's 1 °C step. An unexplained change raises the local override.
         "mode": _ctl(type="enum", kind="state", label="Mode",
                      values=["off", "eco", "heat_pump", "high_demand", "electric"],
                      observe={"sensor": "mode_setting", "equals": "value", "within": 60},
-                     rate={"admin": "6/h", "hub": "6/h"}),
-        "setpoint": _ctl(type="num", kind="state", label="Temperature", unit=_C, min=40, max=70, step=0.5,
-                         observe={"sensor": "setpoint", "equals": "value", "tolerance": "half_step",
+                     rate={"admin": "6/h", "hub": "6/h"}, alert_external=True),
+        "setpoint": _ctl(type="num", kind="state", label="Temperature", unit=_C, min=40, max=70,
+                         observe={"sensor": "setpoint", "equals": "value", "tolerance": 0.5,
                                   "within": 60},
-                         rate={"admin": "12/h", "hub": "6/h"}),
+                         rate={"admin": "12/h", "hub": "6/h"}, alert_external=True),
         "vacation": _ctl(type="bool", kind="state", label="Vacation",
                          observe={"sensor": "vacation_on", "equals": "value", "within": 60},
-                         rate={"admin": "6/h", "hub": "6/h"}),
+                         rate={"admin": "6/h", "hub": "6/h"}, alert_external=True),
     }),
     Contract("heat_pump/1", "Heat pump", sensors={
         "online": SensorDef(BOOL, required=True),

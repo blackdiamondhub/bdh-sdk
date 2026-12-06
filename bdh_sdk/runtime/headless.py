@@ -12,7 +12,8 @@ It answers the hub exactly like the Django runtime (the same
 - ``GET|HEAD /_bdh/health``: unsigned liveness for the supervisor.
 - ``GET /_bdh/manifest``, ``POST /_bdh/hook``, ``POST /_bdh/events``,
   ``GET /_bdh/push/authorize``, ``GET /_bdh/appliances/mapping``,
-  ``POST /_bdh/appliances/decode`` and ``POST /_bdh/appliances/execute``.
+  ``POST /_bdh/appliances/decode``, ``POST /_bdh/appliances/execute`` and
+  ``POST /_bdh/appliances/translate``.
 
 Every other request must carry the hub's signature like
 :class:`bdh_sdk.identity.IdentityMiddleware` checks it (method, full path,
@@ -81,6 +82,8 @@ def _routes():
             "POST", lambda spec, req: endpoints.appliances_decode(spec, endpoints.json_body(req.body))),
         "/_bdh/appliances/execute": (
             "POST", lambda spec, req: endpoints.appliances_execute(spec, endpoints.json_body(req.body))),
+        "/_bdh/appliances/translate": (
+            "POST", lambda spec, req: endpoints.appliances_translate(spec, endpoints.json_body(req.body))),
     }
 
 
