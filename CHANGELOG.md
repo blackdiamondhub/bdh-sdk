@@ -2,16 +2,19 @@
 
 ## 0.64.0b3 (2026-12-05)
 
-- When the runtime's database fails to open at startup, it logs the SQLite
-  extended code and the free space on the data volume before the traceback,
-  e.g. `SQLite error at startup: disk I/O error (SQLITE_IOERR_SHMSIZE);
-  /data has 0 bytes and 1200 inodes free; the data volume (or the disk under
-  it) is full`. A stopped app leaves its WAL and `-shm` files (uvicorn
-  re-raises SIGTERM, so nothing closes the database), and the next start's
-  WAL recovery truncates `-shm` and grows it again, so a full disk shows up
-  there as a bare `disk I/O error` in `migrate`. Tests restart the runtime 20
-  times with each start overlapping the last one's shutdown, and fail a WAL
-  recovery with a write cap to check the message.
+- When the runtime's database fails to open at startup (in Django setup or
+  `migrate`), it logs one line with the SQLite extended code and the free
+  space and inodes on the data volume before the original traceback, e.g.
+  `SQLite error at startup: SQLITE_IOERR_SHMSIZE; /data: 0 bytes and 1200
+  inodes free; the data volume (or the disk under it) is full` ("possible
+  cause: low space" under 1 MiB; no exception text). The report is best
+  effort and never replaces the original error. A stopped app leaves its WAL
+  and `-shm` files (uvicorn re-raises SIGTERM, so nothing closes the
+  database), and the next start's WAL recovery truncates `-shm` and grows it
+  again, so a full disk shows up there as a bare `disk I/O error` in
+  `migrate`. Tests hand the database over between runtimes 20 times while
+  the old one still has it open, and fail a WAL recovery with a write cap to
+  check the message.
 
 ## 0.64.0b2 (2026-12-05)
 
