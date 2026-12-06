@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.65.0b2 (unreleased)
+## 0.65.0b3 (unreleased)
 
 - `displays.status()` adds `screens`: each enrolled wall screen by its stable
   id and name, with its newest signed render sample from BDH Display 1.19
