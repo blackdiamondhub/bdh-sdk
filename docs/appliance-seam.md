@@ -235,8 +235,9 @@ app token. The hub calls it through the supervisor, pinned to the admitted image
 - **A stalled read never takes the permit.** Only a passing preflight grants it, and preflight is
   called immediately before the write.
 - **A lost preflight answer** (the SDK's 1 s timeout) is `refused(hub_unreachable)` with zero writes,
-  even if the hub granted the permit. The command then ends through S16 (`timed_out`) and is never
-  re-sent. This fails closed.
+  even if the hub granted the permit. Like any permit-holding refusal, the command ends
+  `refused(hub_unreachable)` and is never re-sent. This is truthful, because the connector never writes
+  without a preflight answer, so there were zero writes.
 
 **SDK steps, in order:**
 1. **Verify:** signature, body shape, `seam == 1`, and `appliance.key == command.key`.
@@ -300,7 +301,7 @@ app token. The hub calls it through the supervisor, pinned to the admitted image
   one HTTP request, no second attempt, the attempt is `uncertain`, and the command ends through S16.
   The negative control routes execute through M2's `connector._call`, and (d) fails (two requests).
 - **(e)** A lost preflight answer (the hub grants the permit, and the answer is dropped): 0 writes,
-  `timed_out`, and no new attempt.
+  the command ends `refused(hub_unreachable)`, and no new attempt.
 - **(f)** Local guard: with the hub permit check disabled in a test build, a replay after `accepted`
   still makes 0 writes.
 
