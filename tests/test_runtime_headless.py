@@ -45,6 +45,20 @@ def decode(appliance, snapshot):
     return ap.Decoded({"upper_tank_temp": float(upper.state)},
                       signals=[ap.Signal("S131", ap.MAINTENANCE, ap.MAINTENANCE, True, "Filter due.")],
                       observed_at=upper.observed_at)
+
+
+def translate(appliance, control, value, snapshot):
+    if control == "setpoint":
+        if value == 99:
+            raise ap.CommandError("invalid_value", "Not on the board's grid.")
+        return [ap.ClimateCmd("heater", target_c=value)]
+    if control == "crash":
+        raise RuntimeError("secret detail")
+    if control == "wrong_reason":
+        raise ap.CommandError("not_granted", "not a translate reason")
+    if control == "junk":
+        return ["climate"]
+    return [ap.SelectCmd("vacation", "Permanent" if value else "Off")]
 '''
 PLUGIN = '''
 from bdh_sdk.plugins import PluginSpec
@@ -119,6 +133,14 @@ out["bad_ref"] = signed("POST", "/_bdh/appliances/decode",
 out["bad_json"] = signed("POST", "/_bdh/appliances/decode", b"[1")[0]
 out["crash"] = signed("POST", "/_bdh/appliances/decode", {"appliance": REF, "snapshot": snap("crash")})
 out["bad_values"] = signed("POST", "/_bdh/appliances/decode", {"appliance": REF, "snapshot": snap("bad")})
+for name, control, value in (("tr_ok", "setpoint", 55), ("tr_vac", "vacation", True),
+                             ("tr_refused", "setpoint", 99), ("tr_crash", "crash", 1),
+                             ("tr_wrong_reason", "wrong_reason", 1), ("tr_junk", "junk", 1)):
+    out[name] = signed("POST", "/_bdh/appliances/translate",
+                       {"appliance": REF, "control": control, "value": value, "snapshot": snap("1")})
+out["tr_no_value"] = signed("POST", "/_bdh/appliances/translate",
+                            {"appliance": REF, "control": "setpoint", "snapshot": snap("1")})[0]
+out["tr_unsigned"] = call("POST", "/_bdh/appliances/translate", b"{}")[0]
 raw = json.dumps({"appliance": REF, "snapshot": snap("1")}).encode()
 h = identity.signed_headers(TOKEN, "POST", "/_bdh/appliances/decode")
 out["unsigned_body"] = call("POST", "/_bdh/appliances/decode", raw, h)[0]
@@ -204,6 +226,18 @@ class HeadlessRuntimeTests(unittest.TestCase):
         self.assertEqual(out["bad_json"], 400)
         self.assertEqual(out["crash"], [500, {"error": "decode failed"}])
         self.assertEqual(out["bad_values"], [500, {"error": "decode failed"}])
+        # translate: typed commands, a connector's refusal, and nothing of a crash leaks.
+        self.assertEqual(out["tr_ok"], [200, {"commands": [{"kind": "climate", "role": "heater",
+                                                            "target_c": 55.0}]}])
+        self.assertEqual(out["tr_vac"], [200, {"commands": [{"kind": "select", "role": "vacation",
+                                                             "option": "Permanent"}]}])
+        self.assertEqual(out["tr_refused"], [200, {"refused": "invalid_value",
+                                                   "message": "Not on the board's grid."}])
+        self.assertEqual(out["tr_crash"], [500, {"error": "translate failed"}])
+        self.assertEqual(out["tr_wrong_reason"], [500, {"error": "translate failed"}])
+        self.assertEqual(out["tr_junk"], [500, {"error": "translate failed"}])
+        self.assertEqual(out["tr_no_value"], 400)
+        self.assertEqual(out["tr_unsigned"], 403)
         # /_bdh/ requests must sign the body; a replayed or re-aimed signature fails.
         self.assertEqual(out["unsigned_body"], 403)
         self.assertEqual(out["tampered"], 403)

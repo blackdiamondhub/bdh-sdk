@@ -78,7 +78,10 @@ __all__ = [
     "BOOL",
     "CAUSES",
     "CHECK",
+    "CLIMATE_MODES",
+    "COMMAND_DOMAINS",
     "CONNECTOR_REASONS",
+    "CONTROL_FAILED",
     "CRITICAL",
     "ESPHOME",
     "FAILED_REASONS",
@@ -90,6 +93,7 @@ __all__ = [
     "LINK_REASONS",
     "LIST",
     "MAINTENANCE",
+    "MAX_COMMANDS",
     "NOT_HEATING",
     "NUM",
     "OFFLINE",
@@ -106,6 +110,7 @@ __all__ = [
     "STALE",
     "STATES",
     "STR",
+    "TRANSLATE_REASONS",
     "TYPES",
     "UNKNOWN",
     "VENDOR_ALARM",
@@ -114,6 +119,7 @@ __all__ = [
     "Accepted",
     "ApplianceRef",
     "ApplianceType",
+    "ClimateCmd",
     "Command",
     "CommandError",
     "CommandResult",
@@ -128,6 +134,7 @@ __all__ = [
     "ResultText",
     "Role",
     "RoleState",
+    "SelectCmd",
     "SensorDef",
     "Signal",
     "Snapshot",
@@ -137,6 +144,7 @@ __all__ = [
     "client",
     "contract",
     "describe",
+    "device_command_from_dict",
     "event",
     "execute_scope",
     "get_type",
@@ -151,6 +159,8 @@ __all__ = [
     "severity_rank",
     "signal",
     "ticket",
+    "translation_from_dict",
+    "translation_to_dict",
     "valid_family",
     "verdict_for",
 ]
@@ -176,7 +186,8 @@ VENDOR_ALARM = "vendor_alarm"
 NOT_HEATING = "not_heating"
 READINESS = "readiness"
 STALE = "stale"
-FAMILIES = (OFFLINE, VENDOR_ALARM, MAINTENANCE, NOT_HEATING, READINESS, STALE)
+CONTROL_FAILED = "control_failed"  # the hub's: repeated commands on one control didn't take
+FAMILIES = (OFFLINE, VENDOR_ALARM, MAINTENANCE, NOT_HEATING, READINESS, STALE, CONTROL_FAILED)
 
 # Sensor value kinds (BOOL, NUM, STR, LIST; any sensor may also be None) and SensorDef live in
 # appliance_contracts with the rest of the contract format; they are re-exported here.
@@ -208,6 +219,11 @@ _SOURCE_RE = re.compile(r"[a-z][a-z0-9_]{0,11}")
 RESERVED_SOURCES = (ESPHOME, HA, "connector")
 _KEY_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 _DOMAIN_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
+#: Entity domains a connector's ``translate`` may write to (typed commands only).
+COMMAND_DOMAINS = ("climate", "select")
+#: ESPHome climate modes a :class:`ClimateCmd` may set.
+CLIMATE_MODES = ("off", "heat_cool", "cool", "heat", "fan_only", "dry", "auto")
+MAX_COMMANDS = 4
 _MATCH_RE = re.compile(r"[a-z0-9][a-z0-9_]{0,99}")
 
 _APP_ENV = "BDH_APP_ID"
@@ -425,12 +441,18 @@ class Role:
 
     The hub suggests ``<domain>.<match>`` or ``<domain>.<anything>_<match>``
     (HA entity ids and ESPHome object ids alike) and the admin approves.
+
+    ``command=True`` marks a role the connector's ``translate`` may write to
+    (a ``climate`` or ``select`` entity, :data:`COMMAND_DOMAINS`); the hub
+    sends a :class:`ClimateCmd` or :class:`SelectCmd` only to such a role of
+    the approved mapping. Adding it is a mapping change the admin approves.
     """
 
     domain: str
     match: str
     required: bool = True
     help: str = ""
+    command: bool = False
 
     def __post_init__(self):
         _name("role domain", self.domain, _DOMAIN_RE)
@@ -438,6 +460,11 @@ class Role:
         if not isinstance(self.required, bool):
             raise ValueError("role required must be True or False")
         _text("role help", self.help, MAX_TEXT, required=False)
+        if not isinstance(self.command, bool):
+            raise ValueError("role command must be True or False")
+        if self.command and self.domain not in COMMAND_DOMAINS:
+            raise ValueError(f"a command role's domain must be one of {', '.join(COMMAND_DOMAINS)}, "
+                             f"got {self.domain!r}")
 
     def matches(self, entity_id):
         """Whether ``entity_id`` (``domain.object_id``) fits this role."""
@@ -447,12 +474,17 @@ class Role:
         return domain == self.domain and (object_id == self.match or object_id.endswith("_" + self.match))
 
     def to_dict(self):
-        return {"domain": self.domain, "match": self.match, "required": self.required, "help": self.help}
+        d = {"domain": self.domain, "match": self.match, "required": self.required, "help": self.help}
+        if self.command:
+            # Only when set, so a read-only mapping's approved digest doesn't change.
+            d["command"] = True
+        return d
 
     @classmethod
     def from_dict(cls, d):
         _dict("role", d)
-        return cls(d.get("domain"), d.get("match"), d.get("required", True), d.get("help", ""))
+        return cls(d.get("domain"), d.get("match"), d.get("required", True), d.get("help", ""),
+                   d.get("command", False))
 
 
 @dataclass(frozen=True)
@@ -776,6 +808,135 @@ class Decoded:
         return decoded.check(type_id) if type_id is not None else decoded
 
 
+# -- typed device commands: what a bridge connector's ``translate`` returns ------------------------
+#
+# A bridge connector never writes. The hub owns the device link; it asks the connector's
+# ``translate(appliance, control, value, snapshot)`` (signed ``POST /_bdh/appliances/translate``) what
+# to send and sends it itself, to a ``command=True`` role of the approved mapping only. There is no
+# generic "call a service" command: each type says exactly which entity fields it sets.
+
+def _opt_text(what, value, limit):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value or len(value) > limit or not value.isprintable():
+        raise ValueError(f"{what} must be a string of 1-{limit} printable characters")
+    return value
+
+
+@dataclass(frozen=True)
+class ClimateCmd:
+    """Set a ``climate`` role: its ``mode``, a ``preset`` (the board's custom preset name), and/or
+    ``target_c`` (°C). At least one; the hub sends them in one device command."""
+
+    role: str
+    mode: str | None = None
+    preset: str | None = None
+    target_c: float | None = None
+
+    kind = "climate"
+    domain = "climate"
+
+    def __post_init__(self):
+        _name("command role", self.role)
+        if self.mode is not None and self.mode not in CLIMATE_MODES:
+            raise ValueError(f"climate mode must be one of {', '.join(CLIMATE_MODES)}, got {self.mode!r}")
+        _opt_text("climate preset", self.preset, MAX_TITLE)
+        if self.target_c is not None:
+            t = self.target_c
+            if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t) \
+                    or not -50 <= t <= 150:
+                raise ValueError("climate target_c must be a number of °C between -50 and 150")
+            object.__setattr__(self, "target_c", float(t))
+        if self.mode is None and self.preset is None and self.target_c is None:
+            raise ValueError("a ClimateCmd sets at least one of mode, preset or target_c")
+
+    def to_dict(self):
+        d = {"kind": self.kind, "role": self.role}
+        for k in ("mode", "preset", "target_c"):
+            if getattr(self, k) is not None:
+                d[k] = getattr(self, k)
+        return d
+
+
+@dataclass(frozen=True)
+class SelectCmd:
+    """Choose ``option`` on a ``select`` role (one of the entity's own options)."""
+
+    role: str
+    option: str
+
+    kind = "select"
+    domain = "select"
+
+    def __post_init__(self):
+        _name("command role", self.role)
+        if _opt_text("select option", self.option, MAX_STR_VALUE) is None:
+            raise ValueError("a SelectCmd needs an option")
+
+    def to_dict(self):
+        return {"kind": self.kind, "role": self.role, "option": self.option}
+
+
+_COMMAND_TYPES = {ClimateCmd.kind: ClimateCmd, SelectCmd.kind: SelectCmd}
+_COMMAND_FIELDS = {ClimateCmd.kind: ("role", "mode", "preset", "target_c"), SelectCmd.kind: ("role", "option")}
+#: Why a connector's ``translate`` may refuse (raise ``CommandError(reason, message)``): the value
+#: isn't one the device takes, or the device hasn't told what it takes yet.
+TRANSLATE_REASONS = ("invalid_value", "not_ready")
+
+
+def device_command_from_dict(d):
+    """A :class:`ClimateCmd` or :class:`SelectCmd` from its ``to_dict()``; ``ValueError`` otherwise."""
+    _dict("device command", d)
+    cls = _COMMAND_TYPES.get(d.get("kind"))
+    if cls is None:
+        raise ValueError(f"device command kind must be one of {', '.join(_COMMAND_TYPES)}, got {d.get('kind')!r}")
+    extra = set(d) - {"kind", *_COMMAND_FIELDS[cls.kind]}
+    if extra:
+        raise ValueError(f"{cls.kind} command has unknown keys {sorted(extra)}")
+    return cls(**{k: d[k] for k in _COMMAND_FIELDS[cls.kind] if k in d})
+
+
+def translation_to_dict(commands):
+    """``translate``'s answer as the endpoint sends it: ``{"commands": [...]}``."""
+    if isinstance(commands, (ClimateCmd, SelectCmd)):
+        commands = [commands]
+    if not isinstance(commands, (list, tuple)) or len(commands) > MAX_COMMANDS:
+        raise TypeError(f"translate() must return a list of at most {MAX_COMMANDS} ClimateCmd/SelectCmd")
+    for c in commands:
+        if not isinstance(c, (ClimateCmd, SelectCmd)):
+            raise TypeError(f"translate() returned a {type(c).__name__}, not a ClimateCmd or SelectCmd")
+    return {"commands": [c.to_dict() for c in commands]}
+
+
+def translation_from_dict(body, mapping=None):
+    """The hub's side of ``translate``'s answer: the device commands, checked.
+
+    Raises :class:`CommandError` with the connector's reason for
+    ``{"refused": reason}`` (one of :data:`TRANSLATE_REASONS`), and
+    ``ValueError`` for anything malformed. With ``mapping`` (the approved
+    :class:`MappingSpec`), each command must name a ``command=True`` role of
+    the matching domain. How many commands one control may send is the
+    hub's rule, not checked here.
+    """
+    _dict("translation", body)
+    if "refused" in body:
+        reason = body.get("refused")
+        if reason not in TRANSLATE_REASONS:
+            raise ValueError(f"translate refused with {reason!r}, not one of {', '.join(TRANSLATE_REASONS)}")
+        raise CommandError(reason, str(body.get("message") or "")[:MAX_TEXT])
+    commands = body.get("commands")
+    if not isinstance(commands, list) or len(commands) > MAX_COMMANDS:
+        raise ValueError(f"translation commands must be a list of at most {MAX_COMMANDS}")
+    out = [device_command_from_dict(c) for c in commands]
+    if mapping is not None:
+        for c in out:
+            role = mapping.roles.get(c.role)
+            if role is None or not role.command:
+                raise ValueError(f"role {c.role!r} isn't a command role of the approved mapping")
+            if role.domain != c.domain:
+                raise ValueError(f"a {c.kind} command can't go to {role.domain} role {c.role!r}")
+    return out
+
 # -- commands (seam S2, S4) -----------------------------------------------------------------------
 
 STATES = ("accepted", "dispatched", "observed", "timed_out", "refused", "failed")
@@ -836,7 +997,7 @@ REASON_WORDS = {
     "not_ready": "The connector is starting. Try again shortly.",
     "deadline": "Took too long. Try again.",
     "handoff_timeout": "The hub was busy. Try again.",
-    "send_error": "Couldn't reach the connector. Try again.",
+    "send_error": "Couldn't send it. Try again.",
     "invalid_translation": "The connector couldn't send that value.",
     "fence_mismatch": "The connector was just updated. Try again.",
     "already_permitted": "It was already sent once.",
@@ -1032,14 +1193,28 @@ class ResultText:
         return {"icon": self.icon, "words": self.words, "tone": self.tone, "detail": self.detail}
 
 
-def result_text(state, reason=None, *, done="Set", waiting="", observed=""):
+def _split_words(text):
+    """``"Too many changes. Try again shortly."`` -> ``("too many changes", "Try again shortly.")``."""
+    first, _, rest = text.partition(". ")
+    first = first.rstrip(".")
+    return first[0].lower() + first[1:], rest.strip()
+
+
+def result_text(state, reason=None, *, done="Set", waiting="", observed="", device="", unconfirmed=""):
     """The words for a command ``state`` and ``reason`` (seam S2 groups, UX rule 43).
 
     ``done`` is the green word for ``observed`` ("Set"; PetKit says "Fed").
     ``waiting`` and ``observed`` are optional second lines the app formats
-    ("Waiting for the water heater", "55 °C · 2:05 PM"). Every state and every
-    reason in :data:`REASONS` has words; anything else raises ``ValueError``,
-    so a new code can't reach a screen as a code.
+    ("Waiting for the water heater", "55 °C · 2:05 PM"); for
+    ``failed(not_applied)`` ``observed`` says what the device shows instead
+    ("The heater is on Energy Saver"). ``device`` names the device in the
+    ``timed_out`` line ("heater": "This shows the heater's next reading."),
+    and ``unconfirmed`` replaces that line outright ("Check the bowl.").
+    Every state and every reason in :data:`REASONS` has words; anything else
+    raises ``ValueError``, so a new code can't reach a screen as a code.
+
+    A policy refusal reads "Not changed: <reason>" (or "Not allowed: ..."
+    when it's about who may do it), with what to do next as the second line.
     """
     if state not in STATES:
         raise ValueError(f"unknown command state {state!r}")
@@ -1052,14 +1227,16 @@ def result_text(state, reason=None, *, done="Set", waiting="", observed=""):
     if state == "observed":
         return ResultText("check", done, "good", observed)
     if state == "timed_out":
-        return ResultText("clock", "Not confirmed", "warn",
-                          "It may still change. This shows the next reading.")
+        if unconfirmed:
+            return ResultText("clock", "Not confirmed", "warn", unconfirmed)
+        whose = f"the {device}'s" if device else "the"
+        return ResultText("clock", "Not confirmed", "warn", f"It may still change. This shows {whose} next reading.")
     if state == "failed":
         if reason == "superseded":
             return ResultText("info", REASON_WORDS["superseded"].rstrip("."), "neutral")
         if reason != "not_applied":
             raise ValueError(f"failed needs reason not_applied or superseded, got {reason!r}")
-        return ResultText("x", "Not set", "bad", REASON_WORDS["not_applied"])
+        return ResultText("x", "Not set", "bad", observed or REASON_WORDS["not_applied"])
     # refused
     if reason is None:
         raise ValueError("refused needs a reason")
@@ -1068,8 +1245,8 @@ def result_text(state, reason=None, *, done="Set", waiting="", observed=""):
     if reason in LINK_REASONS:
         return ResultText("x", "Not sent", "bad", REASON_WORDS[reason])
     lead = "Not allowed" if reason in _NOT_ALLOWED else "Not changed"
-    return ResultText("info", f"{lead}: {REASON_WORDS[reason][0].lower()}{REASON_WORDS[reason][1:].rstrip('.')}",
-                      "neutral")
+    first, rest = _split_words(REASON_WORDS[reason])
+    return ResultText("info", f"{lead}: {first}", "neutral", rest)
 
 # -- pushing from the connector --------------------------------------------------------------------
 
