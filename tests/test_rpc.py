@@ -273,10 +273,15 @@ class InstalledTests(unittest.TestCase):
             {"id": "ad566c", "name": "Kitchen",
              "render": {"observed_at": now - timedelta(seconds=5), "received_at": now, "data": data}},
             {"id": "b1", "name": "Hall", "render": None},
+            {"id": "c2", "name": "Slow", "render": {"observed_at": now - timedelta(seconds=20),
+                                                     "received_at": now, "eligible": False, "data": data}},
         ]
         screens = displays.status()["screens"]
-        self.assertEqual([(s["id"], s["name"]) for s in screens], [("ad566c", "Kitchen"), ("b1", "Hall")])
+        self.assertEqual([(s["id"], s["name"]) for s in screens],
+                         [("ad566c", "Kitchen"), ("b1", "Hall"), ("c2", "Slow")])
         self.assertEqual(screens[0]["render"]["data"], data)
+        self.assertIs(screens[0]["render"]["eligible"], True)
+        self.assertIs(screens[2]["render"]["eligible"], False)
         self.assertEqual(screens[0]["render"]["received_at"], now)
         self.assertIsNotNone(screens[0]["render"]["observed_at"].tzinfo)
         self.assertIsNone(screens[1]["render"])
@@ -292,6 +297,13 @@ class InstalledTests(unittest.TestCase):
         with mock.patch.object(rpc.client(), "call", return_value=bad):
             self.assertEqual(displays.status()["screens"],
                              [{"id": "x", "name": None, "render": None}, {"id": "y", "name": None, "render": None}])
+        # Anything but a real true is not eligible (fails closed).
+        when = datetime.now(timezone.utc).isoformat()
+        for value in (1, "true", None):
+            odd = {"screens": [{"id": "z", "render": {"data": {}, "received_at": when, "observed_at": when,
+                                                      "eligible": value}}]}
+            with mock.patch.object(rpc.client(), "call", return_value=odd):
+                self.assertIs(displays.status()["screens"][0]["render"]["eligible"], False)
 
     def test_stays_current(self):
         import hashlib

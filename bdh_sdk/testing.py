@@ -119,7 +119,7 @@ def _wire_render(r):
     if not r:
         return None
     return {"observed_at": r["observed_at"].isoformat(), "received_at": r["received_at"].isoformat(),
-            "data": dict(r["data"])}
+            "eligible": r.get("eligible", True), "data": dict(r["data"])}
 
 
 def _utcnow():
