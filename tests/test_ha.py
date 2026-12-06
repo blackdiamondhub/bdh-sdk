@@ -71,6 +71,7 @@ class HAClientTests(unittest.TestCase):
         self.assertEqual(mid, "media-source://media_source/local/x/a.wav")
         self.assertEqual(post.call_args.kwargs["data"], {"media_content_id": "media-source://media_source/local/x"})
         self.assertEqual(post.call_args.kwargs["files"]["file"], ("a.wav", b"RIFF", "audio/wav"))
+        self.assertIs(post.call_args.kwargs["allow_redirects"], False)
         post.return_value = _resp(status=401, text="admin only")
         with self.assertRaises(ha.HAError):
             ha.upload_media("x", "a.wav", b"", "audio/wav")

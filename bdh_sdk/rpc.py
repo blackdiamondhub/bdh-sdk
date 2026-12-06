@@ -497,8 +497,10 @@ class HABackend:
 
     def allowed_targets(self, domain, service, instance=None):
         try:
+            # None (a legacy grant: the hub can't list what it reaches) stays
+            # None, so the app falls back to its own list until the admin saves.
             return self._call("targets", self._with({"domain": domain, "service": service},
-                                                    instance)) or []
+                                                    instance))
         except BrokerError as exc:
             if exc.code != "unknown_op":
                 raise

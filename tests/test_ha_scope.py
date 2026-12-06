@@ -5,6 +5,7 @@ grant doesn't name, whatever field the app puts it in.
 """
 import json
 import unittest
+from unittest import mock
 
 from bdh_sdk import ha, ha_scope, plugins, rpc
 from bdh_sdk.ha_scope import ScopeError, allowed, authorize, call_grant_problem, check_call, parse_call_grant
@@ -665,6 +666,21 @@ class FakeBrokerTests(unittest.TestCase):
             got = ha.allowed_targets("switch", "turn_on")
         self.assertEqual(got, [{"entity_id": "switch.a", "name": "A"},
                                {"entity_id": "switch.office_tv_socket_1", "name": "switch.office_tv_socket_1"}])
+
+    def test_allowed_targets_under_a_legacy_grant_is_none(self):
+        # The hub answers null: the app must see None (use its own list), not [].
+        with FakeBroker(permissions=["ha.call:switch.turn_on"], install=True):
+            self.assertIsNone(ha.allowed_targets("switch", "turn_on"))
+        client = rpc.HABackend(mock.Mock())
+        with mock.patch.object(client, "_call", return_value=None):
+            self.assertIsNone(client.allowed_targets("switch", "turn_on"))
+        with mock.patch.object(client, "_call", return_value=[]):
+            self.assertEqual(client.allowed_targets("switch", "turn_on"), [])
+
+    def test_no_ha_ws_permission_anywhere(self):
+        from bdh_sdk import grants
+        self.assertFalse(plugins.valid_permission("ha.ws"))
+        self.assertFalse(hasattr(grants, "HA_WS"))
 
     def test_ws_commands_unavailable(self):
         with FakeBroker(permissions=["ha.read:*"], install=True):
