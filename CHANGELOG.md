@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.65.0b2 (2026-12-06)
+
+- Settings: an opt-in wide layout for table-heavy pages (#100, UI rule 45).
+  Fill `{% block hst_main_class %} hst-wide{% endblock %}` and the content
+  fills the shell at 1920 (up to 1864 px), left-aligned; the heading
+  paragraph, `.hst-note` and `.hst-prose` stay at most 900 px. Form pages keep
+  900 px, and below 761 px both are the same.
+- `python -m bdh_sdk.lint` also fails on a page that sets its own `max-width`
+  on `.hst-main` (cameras popups, gemstone settings: move them to `hst-wide`
+  before this reaches `v0`).
+- Settings buttons: a disabled `.hst-btn` has no fill, grey text and a grey
+  outline instead of 40 % opacity; an enabled ghost button uses the full text
+  colour; a link styled `.hst-btn` centres its label (#95).
+- Touch targets are at least 48x48 like the hub's (UI rule 1): `.hst-btn`,
+  `.hst-in`, the `.hst-tog` tap box, `.hst-reset`, `.hst-app` links, the
+  toolbar's `.navbar-toggle-btn`, `bdh.confirm` buttons and the copied
+  navbar styles were 34-44 px.
+- The scroll-down chevron treats a viewport at most 600 px wide **or at most
+  500 px tall** as a phone, so a phone turned sideways gets no chevron (#111,
+  UI rule 23). `bdh/scrollhint.js` is byte-identical to the hub's again
+  (BlackDiamondHub `fix/scrollhint-landscape-phone`).
+
 ## 0.64.0 (2026-12-06)
 
 Promotes 0.64.0b4 to stable with no code changes (soaked on Mercer Island

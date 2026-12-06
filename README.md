@@ -232,6 +232,19 @@ settings_pages=(SettingsPage("Feeds", "calendar:feeds", subtitle="iCal links"),)
 itself. Its template can `{% extends "hub_settings/_layout.html" %}` and fill
 `{% block section %}` to sit inside the hub's Settings navigation.
 
+Settings pages have two widths (UI rule 45). The default, 900 px, is for forms,
+toggles and short lists. A table-heavy page opts in to the wide layout, which
+fills the shell on the 1920x1080 wall display (up to 1864 px), left-aligned,
+with its heading paragraph and notes still at most 900 px:
+
+```django
+{% block hst_main_class %} hst-wide{% endblock %}
+```
+
+Wrap other running text on a wide page in `class="hst-prose"` to keep it at
+900 px. Pages never set their own `max-width` on `.hst-main`;
+`python -m bdh_sdk.lint` fails on one.
+
 ## App state and media
 
 Apps that need to remember something between runs (not a setting a person
