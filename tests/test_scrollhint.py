@@ -263,6 +263,9 @@ class StaticTests(unittest.TestCase):
         # The side is latched: rescans don't clear it (#105 review).
         self.assertIn("if (found.content.length) sides.set(", SCROLLHINT_JS)
         self.assertNotIn("sides.clear();\n        var want", SCROLLHINT_JS.replace("\r\n", "\n"))
+        # ...and outlives the hint element: removing a hint keeps it.
+        self.assertIn("var sides = new WeakMap();", SCROLLHINT_JS)
+        self.assertNotIn("sides.delete(el); }", SCROLLHINT_JS)
 
     def test_the_runtime_copy_skips_only_graphic_decorative_layers(self):
         for needle in ("function decor(", "function graphicOnly(", "function inControl(",
@@ -631,7 +634,8 @@ class HubScrollHintTests(_Browser):
     def test_scrolling_and_rescans_never_move_the_chevron_to_the_other_side(self):
         # #105 review: the side is picked once per page and width. The sticky
         # button takes the right gutter at the top, so the chevron starts on
-        # the left; once the button has scrolled away, a rescan keeps it there.
+        # the left; once the button has scrolled away, a rescan (or turning
+        # the hint off and on) keeps it there.
         self.js(self.STICKY)
         self.frames(3)
         self.until(lambda: self.page_hint()["on"], "chevron at the top")
@@ -656,6 +660,15 @@ class HubScrollHintTests(_Browser):
         bottom = self.js("return document.querySelector('.sh-block').getBoundingClientRect().bottom")
         self.assertGreater(bottom, 0)
         self.assertLess(bottom, self.js("return innerHeight") - 200, "the button has scrolled up out of the band")
+        # #105 review: turning the hint off and on again (a rescan each way)
+        # keeps the side; the latch outlives the hint element.
+        self.js("document.body.setAttribute('data-scroll-hint', 'off'); window.hubScrollHint.refresh()")
+        self.frames(3)
+        self.assertEqual(self.js("return document.querySelectorAll('.hub-scroll-hint').length"), 0)
+        self.js("document.body.removeAttribute('data-scroll-hint'); window.hubScrollHint.refresh()")
+        self.frames(3)
+        again = side("off and on again at 1200")
+        self.assertTrue(again["on"] and again["gutter"], again)
         self.js(SCROLL_TO, 0)
         self.frames()
         self.js("window.hubScrollHint.refresh()")
