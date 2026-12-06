@@ -26,7 +26,6 @@ ASSISTANT_CONTROL = "assistant.control"
 NOTIFY_PHONE = "notify.phone"
 PREFS_READ = "prefs.read"
 APPLIANCES_REPORT = "appliances.report"
-HA_WS = "ha.ws"  # no longer granted (raw WebSocket commands aren't available to apps)
 
 # Topics only the hub publishes (the assistant's audit trail), whatever an
 # app is granted or named.

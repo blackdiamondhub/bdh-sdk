@@ -317,6 +317,7 @@ def upload_media(folder, filename, data, content_type, instance=None):
             data={"media_content_id": target},
             files={"file": (filename, data, content_type)},
             timeout=TIMEOUT,
+            allow_redirects=False,  # the token goes to HA's own upload endpoint only
         )
     except requests.RequestException as exc:
         raise HAError(f"upload {filename} failed: {exc}") from exc

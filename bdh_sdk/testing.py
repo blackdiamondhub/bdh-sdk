@@ -442,10 +442,18 @@ class FakeBroker:
         self.ha_picks.setdefault((inst, cap), set()).update(entity_ids)
 
     def _targets(self, p):
-        """``ha.targets``: the exact grants, picks and approvals for one service."""
-        from .ha_scope import allowed, parse_call_grant
+        """``ha.targets``: the exact grants, picks and approvals for one service
+        (None when only a legacy grant names it, as on the hub)."""
+        from .ha_scope import ScopeError, allowed, governing, parse_call_grant
         domain, svc = p.get("domain"), p.get("service")
         inst = self._instance(p)
+        try:
+            how = governing(self.permissions or (), domain, svc, instance=inst,
+                            default=self._default_instance())
+        except ScopeError:
+            return []
+        if how == "legacy":
+            return None
         names = {s.get("entity_id"): (s.get("attributes") or {}).get("friendly_name")
                  for s in self.ha_states.get(inst) or ()}
         found = set()
