@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.64.0b4 (2026-12-05)
+
+- The runtime's scroll-down chevron (`bdh/scrollhint.js`) is byte-identical
+  to the hub's again (BlackDiamondHub `fix/scrollhint-placement`): it is
+  never placed over text or a control (the hub's #487 overlap check, now
+  including `audio[controls]`, `video[controls]` and fixed controls inside an
+  `overflow:hidden` wrapper), ignores decorative `aria-hidden` and fixed art
+  (#512), keeps one side of the page (right preferred) without crossing a
+  card edge, falls back to a bottom fade when no gutter fits, never shows on
+  phones and hides at the end of the scroll (#105).
+
 ## 0.64.0b3 (2026-12-05)
 
 - When the runtime's database fails to open at startup (in Django setup or
