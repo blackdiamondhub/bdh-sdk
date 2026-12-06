@@ -124,6 +124,10 @@ class StaticTests(unittest.TestCase):
         self.assertRegex(LAYOUT, r"\.hst-head:has\(> div:first-child:not\(\.act\)\)\s*\{\s*flex-wrap:\s*wrap")
         self.assertRegex(LAYOUT, r"\.hst-head \.act\s*\{[^}]*flex-wrap:\s*wrap")
 
+    def test_rows_wrap_rather_than_overflow_the_card(self):
+        self.assertRegex(LAYOUT, r"\.hst-row\s*\{[^}]*flex-wrap:\s*wrap")
+        self.assertRegex(LAYOUT, r"\.hst-row \.ctl\s*\{[^}]*flex-wrap:\s*wrap[^}]*max-width:\s*100%")
+
     def test_the_layout_has_the_wide_hook(self):
         self.assertIn('<main class="hst-main{% block hst_main_class %}{% endblock %}">', LAYOUT)
         self.assertRegex(LAYOUT, r"\.hst-main\s*\{[^}]*max-width:\s*900px")
@@ -233,8 +237,14 @@ const box = (e) => { const r = e.getBoundingClientRect(); return {left: r.left, 
 const wrapped = [];
 for (const b of document.querySelectorAll('.hst-btn')) {
     if (!b.checkVisibility()) continue;
-    const r = document.createRange(); r.selectNodeContents(b);
-    const lines = new Set(Array.from(r.getClientRects(), q => Math.round(q.top))).size;
+    // The label's text lines (an icon's own box sits at its own height, so it doesn't count).
+    const tops = new Set(), walk = document.createTreeWalker(b, NodeFilter.SHOW_TEXT);
+    for (let t; (t = walk.nextNode());) {
+        if (!t.textContent.trim()) continue;
+        const r = document.createRange(); r.selectNodeContents(t);
+        for (const q of r.getClientRects()) if (q.width > 0) tops.add(Math.round(q.top));
+    }
+    const lines = tops.size;
     if (lines > 1 || b.scrollWidth > b.clientWidth + 1) wrapped.push(`${b.textContent.trim()} (${lines} lines)`);
 }
 const main = document.querySelector('.hst-main');

@@ -20,6 +20,10 @@
   `.hst-head` that starts with its title block wraps: the actions sit
   top-right beside the title, or on their own row below it, left-aligned,
   when they don't fit (phones), so the paragraph keeps the full width.
+- Settings rows wrap at every width: controls wider than the row drop below
+  the label and wrap among themselves (the label still gives way first, as
+  before). `.hst-card` hides overflow, so a long row of buttons used to be
+  cut off on a phone.
 - Touch targets are at least 48x48 like the hub's (UI rule 1): `.hst-btn`,
   `.hst-in`, the `.hst-tog` tap box, `.hst-reset`, `.hst-app` links, the
   toolbar's `.navbar-toggle-btn`, `bdh.confirm` buttons and the copied
