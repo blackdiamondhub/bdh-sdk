@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.65.0b2 (2026-12-06)
+
+- Settings: an opt-in wide layout for table-heavy pages (#100, UI rule 45).
+  Fill `{% block hst_main_class %} hst-wide{% endblock %}` and the content
+  fills the shell at 1920 (up to 1864 px), left-aligned; the heading
+  paragraph, `.hst-note` and `.hst-prose` stay at most 900 px. Form pages keep
+  900 px, and below 761 px both are the same.
+- `python -m bdh_sdk.lint` also fails on a page that sets its own `max-width`
+  on `.hst-main` (cameras popups, gemstone settings: move them to `hst-wide`
+  before this reaches `v0`). It reads selectors and declarations: a rule
+  whose last compound is the column (`.hst-main[data-x]`, `:is(.hst-main)`)
+  counts, and one that styles another element (`:has(.hst-main)`,
+  `:not(.hst-main)`, `.hst-main p`) or sets `--max-width` doesn't. A comment
+  inside a selector is nothing (`.hst-main/**/.page` is one compound), nested
+  CSS counts (the parent's own declarations and `&` rules), and one-colon
+  pseudo-elements (`:before`, `:after`, `:first-line`, `:first-letter`) are
+  not the column.
+- Settings buttons: a disabled `.hst-btn` has no fill, grey text and a grey
+  outline instead of 40 % opacity; an enabled ghost button uses the full text
+  colour; a link styled `.hst-btn` centres its label (#95).
+- Settings header: fixed button labels never wrap (`.hst-btn` is `nowrap`
+  and at most its column wide). A label built from data, such as
+  `Connect {{ appliance.name }}`, takes `.hst-btn.wrap`: it wraps inside its
+  column and the button grows from 48 px to fit. A
+  `.hst-head` that starts with its title block wraps: the actions sit
+  top-right beside the title, or on their own row below it, left-aligned,
+  when they don't fit (phones), so the paragraph keeps the full width.
+- Settings rows wrap at every width: controls wider than the row drop below
+  the label and wrap among themselves (the label still gives way first, as
+  before). `.hst-card` hides overflow, so a long row of buttons used to be
+  cut off on a phone.
+- Touch targets are at least 48x48 like the hub's (UI rule 1): `.hst-btn`,
+  `.hst-in`, the `.hst-tog` tap box, `.hst-reset`, `.hst-app` links, the
+  toolbar's `.navbar-toggle-btn`, `bdh.confirm` buttons and the copied
+  navbar styles were 34-44 px.
+- The scroll-down chevron treats a viewport at most 600 px wide **or at most
+  500 px tall** as a phone, so a phone turned sideways gets no chevron (#111,
+  UI rule 23). `bdh/scrollhint.js` is byte-identical to the hub's again
+  (BlackDiamondHub `fix/scrollhint-landscape-phone`).
+
 ## 0.64.0 (2026-12-06)
 
 Promotes 0.64.0b4 to stable with no code changes (soaked on Mercer Island

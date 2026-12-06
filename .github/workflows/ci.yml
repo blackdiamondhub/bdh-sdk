@@ -75,11 +75,11 @@ jobs:
           python -m playwright install --with-deps chromium
           python -m unittest tests.test_hold -v
 
-      - name: Run scroll hint browser tests
+      - name: Run scroll hint and Settings layout browser tests
         # Renders the runtime's own templates, so it needs Django.
         run: |
           python -m pip install -e ".[runtime]"
-          python -m unittest tests.test_scrollhint -v
+          python -m unittest tests.test_scrollhint tests.test_settings_layout -v
 
   stack-e2e:
     # This SDK installed into the app runtime and building the apps, with the

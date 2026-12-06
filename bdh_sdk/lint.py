@@ -8,6 +8,13 @@ Native dialogs: the hub shows apps in a sandboxed iframe without
 button does nothing at all. Use ``data-bdh-confirm="..."`` on the button,
 ``bdh.confirm(message)`` (a Promise) or ``bdh.toast(message, 'error')`` from
 bdh/embed.js instead. Add ``bdh-lint: allow-dialog`` to a line to skip it.
+
+Settings widths (UI rule 45): a Settings page is 900 px (forms) or, with
+``{% block hst_main_class %} hst-wide{% endblock %}``, the wide layout for
+table-heavy pages (up to 1864 px). hub_settings/_layout.html owns both; a page
+that sets its own ``max-width`` on ``.hst-main`` (a ``<style>`` rule, a .css
+file or an inline style) drifts from every other page. Widths on things inside
+the column (``.hst-main table``) are fine.
 """
 
 import re
@@ -23,7 +30,7 @@ DIALOG = re.compile(r"(?:\b(?:window|self|top|parent)\s*\.\s*|(?<![\w.$]))(confi
 COMMENT = re.compile(r"/\*.*?\*/|<!--.*?-->|(?<![:'\"\\])//[^\n]*", re.S)
 
 
-def _files(root):
+def _files(root, suffixes=SUFFIXES):
     root = Path(root)
     try:
         out = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, check=True).stdout
@@ -32,8 +39,8 @@ def _files(root):
         paths = [p for p in root.rglob("*") if p.is_file()]
     for p in sorted(paths):
         rel = p.relative_to(root)
-        if p.suffix.lower() in SUFFIXES and not (set(rel.parts[:-1]) & SKIP_PARTS) \
-                and not p.name.endswith(".min.js"):
+        if p.suffix.lower() in suffixes and not (set(rel.parts[:-1]) & SKIP_PARTS) \
+                and not p.name.endswith((".min.js", ".min.css")):
             yield p, rel
 
 
@@ -59,19 +66,215 @@ def native_dialogs(root):
     return found
 
 
+CSS_SUFFIXES = {".css", ".html", ".htm"}
+# Django template tags hold braces that would break the CSS rule scan below.
+TEMPLATE_TAG = re.compile(r"\{%.*?%\}|\{\{.*?\}\}|\{#.*?#\}", re.S)
+MARKUP_COMMENT = re.compile(r"/\*.*?\*/|<!--.*?-->", re.S)
+STYLE_BLOCK = re.compile(r"(<style\b[^>]*>)(.*?)</style>", re.S | re.I)
+# A quoted CSS string: its contents are blanked before parsing, so a brace,
+# comma, semicolon or space inside one never splits anything.
+CSS_STRING = re.compile(r""""(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'""", re.S)
+# A CSS comment is nothing at all (`.a/**/.b` is the one compound `.a.b`), so
+# it's filled with NULs, which are dropped before a selector or property name
+# is read; a markup comment becomes spaces. Either way offsets don't move.
+GONE = "\0"
+# The four pseudo-elements CSS 2 wrote with one colon.
+LEGACY_PSEUDO = re.compile(r"(?<!:):(?:before|after|first-line|first-letter)(?![\w-])", re.I)
+HTML_TAG = re.compile(r"""<[a-zA-Z](?:"[^"]*"|'[^']*'|[^'">])*>""")
+HTML_ATTR = re.compile(r"""([^\s=/>"']+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+))?""")
+CLASS_NAME = re.compile(r"\.(-?[_a-zA-Z][\w-]*)")
+PSEUDO_NAME = re.compile(r":([-\w]+)$")
+WIDTH_CLASSES = {"hst-main", "hst-wide"}
+WIDTH_PROPERTIES = {"max-width", "max-inline-size"}
+# Functional pseudo-classes that match the element itself when an argument
+# does: `:is(.hst-main)` is the column, `:has(.hst-main)` and `:not(.hst-main)`
+# are some other element.
+SAME_ELEMENT = {"is", "where", "matches", "-webkit-any", "-moz-any"}
+
+
+def _blank(pattern, text):
+    return pattern.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+
+
+def _hide_comments(text):
+    return MARKUP_COMMENT.sub(
+        lambda m: re.sub(r".", GONE, m.group(), flags=re.S) if m.group().startswith("/*")
+        else re.sub(r"[^\n]", " ", m.group()), text)
+
+
+def _blank_strings(css):
+    """Strings keep their quotes and lose their contents (newlines kept)."""
+    return CSS_STRING.sub(lambda m: m.group()[0] + re.sub(r"[^\n]", " ", m.group()[1:-1]) + m.group()[-1], css)
+
+
+def _split_top(text, seps):
+    """(offset, part) for each piece of ``text`` split at ``seps`` outside () and []."""
+    depth, start = 0, 0
+    for i, ch in enumerate(text):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(depth - 1, 0)
+        elif not depth and ch in seps:
+            yield start, text[start:i]
+            start = i + 1
+    yield start, text[start:]
+
+
+def _close(text, i):
+    """Index of the bracket closing the one at ``i``."""
+    depth = 0
+    for j in range(i, len(text)):
+        if text[j] in "([":
+            depth += 1
+        elif text[j] in ")]":
+            depth -= 1
+            if not depth:
+                return j
+    return len(text)
+
+
+def _styles_column(selector):
+    """True when ``selector`` styles the Settings column itself: its last
+    compound names .hst-main or .hst-wide (directly or in :is()/:where()),
+    not an element inside it, an ancestor (:has) or another element (:not)."""
+    sel, depth, cut = selector.strip(), 0, 0
+    for i, ch in enumerate(sel):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(depth - 1, 0)
+        elif not depth and (ch.isspace() or ch in ">+~"):
+            cut = i + 1
+    compound, own, args, i = sel[cut:], [], [], 0
+    while i < len(compound):
+        ch = compound[i]
+        if ch in "([":
+            j = _close(compound, i)
+            if ch == "(":
+                args.append(("".join(own), compound[i + 1:j]))
+            i = j + 1
+            continue
+        own.append(ch)
+        i += 1
+    own = "".join(own)
+    if "::" in own or LEGACY_PSEUDO.search(own):
+        return False  # a pseudo-element, not the column
+    if WIDTH_CLASSES.intersection(CLASS_NAME.findall(own)):
+        return True
+    for before, inner in args:
+        name = PSEUDO_NAME.search(before)
+        if name and name.group(1).lower() in SAME_ELEMENT and any(
+                _styles_column(s) for _, s in _split_top(inner, ",")):
+            return True
+    return False
+
+
+def _width_declarations(block):
+    """Offsets in a declaration block of each max-width (custom properties such
+    as --max-width aren't one)."""
+    for start, decl in _split_top(block, ";"):
+        name, colon, _ = decl.partition(":")
+        if colon and name.replace(GONE, "").strip().lower() in WIDTH_PROPERTIES:
+            yield start + len(name) - len(name.lstrip(" \t\r\n\f" + GONE))
+
+
+def _resolve(prelude, parents):
+    """The selectors a rule's prelude names. A nested rule is relative to its
+    parent: `&` is the parent (as :is() would be), and with no `&` the rule is
+    a descendant of it."""
+    parts = [p.strip() for _, p in _split_top(prelude, ",")]
+    if parents is None:
+        return parts
+    return [p.replace("&", f":is({parent})") if "&" in p else f"{parent} {p}" for p in parts for parent in parents]
+
+
+def _declarations(css):
+    """(selectors, offset, text) for each declaration in a style sheet, nested
+    rules (CSS nesting, at-rules inside a rule) included. A rule's own
+    declarations are the ones outside its nested blocks, before or after them.
+    selectors is None outside any style rule."""
+    stack, start = [None], 0
+    for i, ch in enumerate(css):
+        if ch == "{":
+            prelude, parents = css[start:i].replace(GONE, "").strip(), stack[-1]
+            stack.append(parents if prelude.startswith("@") else _resolve(prelude, parents))
+            start = i + 1
+        elif ch in ";}":
+            if stack[-1] is not None:
+                yield stack[-1], start, css[start:i]
+            if ch == "}" and len(stack) > 1:
+                stack.pop()
+            start = i + 1
+
+
+def css_width_overrides(css):
+    """Offsets in a style sheet (comments hidden and template tags blanked) of
+    each max-width that applies to the Settings column."""
+    css = _blank_strings(css)
+    for selectors, start, decl in _declarations(css):
+        if any(_styles_column(s) for s in selectors):
+            for at in _width_declarations(decl):
+                yield start + at
+
+
+def inline_width_overrides(html):
+    """Offsets in markup (comments and template tags already blanked) of each
+    tag whose class list has hst-main or hst-wide and whose style attribute
+    sets a max-width."""
+    for tag in HTML_TAG.finditer(html):
+        attrs = {}
+        for a in HTML_ATTR.finditer(tag.group(), re.match(r"<[a-zA-Z][\w-]*", tag.group()).end()):
+            attrs.setdefault(a.group(1).lower(), (a.group(2) or "").strip("\"'"))
+        if WIDTH_CLASSES.intersection(attrs.get("class", "").split()) and \
+                any(True for _ in _width_declarations(_blank_strings(attrs.get("style", "")))):
+            yield tag.start()
+
+
+def width_overrides(root):
+    """[(relative path, line number, line text)] for each page-level width on .hst-main (UI rule 45)."""
+    found = []
+    for path, rel in _files(root, CSS_SUFFIXES):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        raw = text.splitlines()
+        clean = _blank(TEMPLATE_TAG, _hide_comments(text))
+        if path.suffix.lower() == ".css":
+            sheets = [(0, clean)]
+        else:
+            sheets = [(m.start(2), m.group(2)) for m in STYLE_BLOCK.finditer(clean)]
+        hits = {text.count("\n", 0, offset + at) + 1 for offset, css in sheets for at in css_width_overrides(css)}
+        if path.suffix.lower() != ".css":
+            hits |= {text.count("\n", 0, at) + 1 for at in inline_width_overrides(clean)}
+        found += [(str(rel).replace("\\", "/"), n, raw[n - 1].strip()) for n in sorted(hits)]
+    return found
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     root = argv[0] if argv else "."
+    status = 0
     found = native_dialogs(root)
     for rel, n, name, line in found:
         print(f"{rel}:{n}: {name}() is ignored in the hub's sandboxed iframe: {line[:120]}")
     if found:
         print("\nUse data-bdh-confirm=\"...\" on the button, bdh.confirm(message) or bdh.toast(message, 'error') "
-              "(bdh/embed.js). See bdh_sdk/lint.py.")
-        return 1
-    print("No native dialogs.")
-    return 0
-
+              "(bdh/embed.js). See bdh_sdk/lint.py.\n")
+        status = 1
+    else:
+        print("No native dialogs.")
+    widths = width_overrides(root)
+    for rel, n, line in widths:
+        print(f"{rel}:{n}: sets the Settings column's width itself: {line[:120]}")
+    if widths:
+        print("\nSettings pages have two widths (UI rule 45). Drop the max-width and, for a table-heavy page, "
+              "add {% block hst_main_class %} hst-wide{% endblock %}. See bdh_sdk/lint.py.")
+        status = 1
+    else:
+        print("No settings width overrides.")
+    return status
 
 if __name__ == "__main__":
     sys.exit(main())
