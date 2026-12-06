@@ -1605,9 +1605,8 @@ class _Client:
     def _call(self, op, payload):
         try:
             return _backend.consumer(op, payload)
-        except HubError:
-            raise
-        except RuntimeError:
+        except (HubError, RuntimeError, AssertionError):
+            # AssertionError: a test fake or harness failing the test, never "the hub didn't answer".
             raise
         except Exception as exc:
             raise HubError(f"appliances.{op} failed", getattr(exc, "code", None) or "error",

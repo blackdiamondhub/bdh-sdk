@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bdh-app-@@APP_ID@@"
+version = "0.1.0b1"
+description = "BlackDiamondHub connector: @@APP_ID@@"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+dependencies = ["bdh-sdk>=@@SDK_VERSION@@,<1"]
+
+[project.urls]
+Source = "https://github.com/blackdiamondhub/bdh-app-@@APP_ID@@"
+
+[project.entry-points."blackdiamondhub.plugins"]
+@@APP_ID@@ = "@@APP_ID@@.plugin:spec"
+
+[tool.setuptools.packages.find]
+include = ["@@APP_ID@@", "@@APP_ID@@.*"]
+
+[tool.setuptools.package-data]
+@@APP_ID@@ = [@@PACKAGE_DATA@@]

@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}@@APP_TITLE_HTML@@{% endblock %}
+{% block body_class %}lights-page{% endblock %}
+{% block extra_head %}
+<link rel="stylesheet" href="{% static '@@APP_ID@@/app.css' %}">
+{% endblock %}
+{% block content %}
+<main class="lights" data-state-url="{% url '@@APP_ID@@_state' %}"
+      data-command-url="{% url '@@APP_ID@@_command' %}">
+  <h1 class="visually-hidden">@@APP_TITLE_HTML@@</h1>
+  <div class="lights-error" role="alert" hidden></div>
+  <p class="lights-empty" hidden>No lights connected yet. An admin connects them in hub Settings &rarr; Connectors.</p>
+  <div class="lights-grid" aria-busy="true"></div>
+  <template id="lamp-card">
+    <article class="lamp">
+      <h2 class="lamp-name"></h2>
+      <p class="lamp-state" role="status"></p>
+      <button class="lamp-power" type="button"></button>
+      <label class="lamp-dim">Brightness
+        <input class="lamp-brightness" type="range" min="1" max="100" step="1">
+      </label>
+      <p class="lamp-result" aria-live="polite"></p>
+    </article>
+  </template>
+  <form hidden>{% csrf_token %}</form>
+</main>
+<script src="{% static '@@APP_ID@@/app.js' %}" defer></script>
+{% endblock %}

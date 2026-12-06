@@ -1,0 +1,84 @@
+# @@APP_TITLE_MD@@
+
+A BlackDiamondHub **connector** generated from the SDK's tested starter
+(`python -m bdh_sdk.scaffold --connector`). It serves `lights/1` appliances
+from an **example** in-memory vendor and changes no real equipment.
+@@VARIANT_NOTE@@
+
+## The split
+
+```
+@@APP_ID@@/
+  connector/          the only code that talks to the vendor; no Django
+    client.py         the vendor API (replace ExampleLamps)
+    execute.py        one hub command attempt: read, ap.preflight, one write, report
+    reads.py          read-only facade: the only thing the rest of the app imports
+    worker.py         poll: ap.register each device, ap.report the connected ones
+    knowledge/        notes on the vendor's API
+@@UI_TREE@@  plugin.py           connector=..., appliance_types=("lights/1",), sources=("self",)
+```
+
+`python -m bdh_sdk.lint .` checks the split: nothing in `connector/`
+imports Django or the rest of the app, and nothing outside it imports more
+than `connector/reads.py` (`apps.py` may start `connector/worker.py`).
+
+## How a command flows
+
+1. A person acts on a page (or a tool runs). The page asks the hub shell for
+   a one-use ticket (`bdh.ticket({key, control, value})`), and the backend
+   passes it on: `ap.client.command(key, control, value, ticket, request_id=...)`.
+2. The hub checks who may do what (guest sharing, rate limits, confirmation)
+   and answers `accepted`, or `refused` with a reason. Nothing is sent yet.
+3. The hub calls `connector.execute(appliance, cmd)` through the signed
+   execute endpoint. `execute` reads, calls `ap.preflight(cmd)` for the
+   command's single write permit, makes **one** vendor write and reports what
+   the device shows with `command=cmd`.
+4. The command is `observed` ("Set") only when a reading shows the change;
+   otherwise it ends `timed_out` ("Not confirmed"). Show
+   `ap.result_text(state, reason)`, never a raw state or reason code.
+
+The hub never retries a write that may have left, and neither may you.
+
+## Develop and test
+
+Use the shared Linux builder or CI, not a production hub. Install a
+released SDK wheel from GitHub first; it is not on PyPI:
+
+```sh
+python -m pip install "bdh-sdk[runtime] @ https://github.com/blackdiamondhub/bdh-sdk/releases/download/v@@SDK_VERSION@@/bdh_sdk-@@SDK_VERSION@@-py3-none-any.whl"
+python -m pip install -e .
+@@TEST_COMMAND@@
+python -m bdh_sdk.lint .
+python -m build --wheel
+```
+
+The tests use `bdh_sdk.testing`: `FakeAppliances` (an in-memory hub),
+`ExecuteHarness` (the real signed execute endpoint and claim store) and
+`VendorDouble` (counts vendor reads and writes and fails any write made
+without a passed `ap.preflight`). Keep the negative control test: it proves
+the harness would catch a connector that writes without the permit.
+
+## Before connecting real devices
+
+- Replace `ExampleLamps` in `connector/client.py`. One attempt per write; no
+  retries in the client or its HTTP library. Credentials go in the hub vault
+  (a `SECRET` setting read with `bdh_sdk.secrets`), never in code or logs.
+- Set `network` in `plugin.py` (`outbound` for a cloud API, `lan` for a
+  local device) and measure `memory_mb`.
+- If the device needs more than `lights/1` offers, add an `Extension` in
+  your own namespace (`"@@APP_ID@@.<name>/1"`) rather than a new base type.
+- Devices stay `proposed` until an admin connects them in hub Settings;
+  test that nothing is reported or written before that.
+- Report `online: false` when the device can't be read. Unknown is not off.
+
+## Release path
+
+Version `0.1.0b1` starts in beta. CI checks the wheel against the hub and
+smoke-tests the container; the central catalog builder publishes the image:
+
+```sh
+gh workflow run build.yml -R blackdiamondhub/bdh-app-catalog -f apps=@@APP_ID@@
+```
+
+Install it on a test hub, connect a device in Settings, and check a real
+change end to end before promoting the same catalog entry to stable.

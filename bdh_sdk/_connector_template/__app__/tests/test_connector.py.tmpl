@@ -1,0 +1,129 @@
+"""The connector against the SDK's fake hub, through the real signed execute endpoint."""
+
+import os
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from bdh_sdk import appliances as ap
+from bdh_sdk.runtime import commands
+from bdh_sdk.testing import (ExecuteHarness, FakeAppliances, VendorDouble, assert_plugin_importable,
+                             install_fake_appliances)
+
+from @@APP_ID@@.connector import client, worker
+from @@APP_ID@@.plugin import spec
+
+
+class CountingLamps(client.ExampleLamps):
+    """The example vendor, with every read and write counted by a VendorDouble.
+
+    The double also records a write made without a passed ``ap.preflight``,
+    which fails the harness. Swap in the same shape around the real client.
+    """
+
+    def __init__(self, double):
+        super().__init__()
+        self.double = double
+
+    def read(self, local_id):
+        self.double.read(local_id)
+        return super().read(local_id)
+
+    def write(self, local_id, control, value):
+        self.double.write(control, value)
+        return super().write(local_id, control, value)
+
+
+class ConnectorTests(unittest.TestCase):
+    def setUp(self):
+        self.vendor = VendorDouble()
+        patcher = mock.patch.object(client, "vendor", CountingLamps(self.vendor))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.hub = FakeAppliances("@@APP_ID@@")
+        self.harness = ExecuteHarness(spec, self.hub, vendor=self.vendor)
+        self.addCleanup(self.harness.close)
+        self.ref = self.hub.add("lamp1", "lights/1", "Example lamp", local_id="lamp-1",
+                                values={"online": True, "on": False, "brightness_pct": 80})
+
+    def command(self, control, value):
+        return ap.client.command("lamp1", control, value, self.hub.ticket("lamp1", control, value))
+
+    def test_plugin_imports_cleanly(self):
+        assert_plugin_importable("@@APP_ID@@.plugin")
+
+    def test_power_is_set_with_one_write(self):
+        res = self.command("power", True)
+        self.assertEqual(self.hub.status(res.command_id).state, "observed")
+        self.assertEqual([w["value"] for w in self.vendor.writes], [True])
+        self.assertEqual(self.hub.writes_permitted(res.command_id), 1)
+
+    def test_brightness_is_set(self):
+        res = self.command("brightness_pct", 35)
+        self.assertEqual(self.hub.status(res.command_id).state, "observed")
+        self.assertEqual(self.hub.appliances["lamp1"]["values"]["brightness_pct"], 35)
+
+    def test_offline_device_refuses_without_writing(self):
+        self.vendor.online = False
+        res = self.command("power", True)
+        self.assertEqual((self.hub.status(res.command_id).state, self.hub.status(res.command_id).reason),
+                         ("refused", "offline"))
+        self.assertEqual(self.vendor.writes, [])
+
+    def test_a_second_attempt_never_writes_again(self):
+        # The read-back after the write fails, so the command is still open when a second
+        # attempt arrives. The connector's own command store answers it from the first
+        # attempt; with that store lost, the hub refuses the permit. Either way: one write.
+        def no_read_back(what):
+            if self.vendor.reads == 2:
+                raise ConnectionError("no read-back")
+
+        self.vendor.read_hook = no_read_back
+        self.hub.auto_dispatch = False
+        res = self.command("power", True)
+        self.hub.dispatch(res.command_id)
+        self.assertEqual(self.hub.status(res.command_id).state, "dispatched")
+        again = self.hub.begin(res.command_id, force=True)
+        self.assertEqual(self.harness.send(self.ref, again)["result"], "accepted")
+        with mock.patch.object(commands, "_store", commands.ClaimStore(Path(self.harness._dir) / "lost.sqlite")):
+            answer = self.harness.send(self.ref, self.hub.begin(res.command_id, force=True))
+        self.assertEqual(answer.get("reason"), "already_permitted")
+        self.assertEqual(len(self.vendor.writes), 1)
+
+    def test_write_without_preflight_fails_the_test(self):
+        # Negative control: if execute skipped ap.preflight, these tests must notice.
+        with mock.patch.object(ap, "preflight", return_value=None):
+            with self.assertRaises(AssertionError) as caught:
+                self.command("power", True)
+        self.assertIn("without a passed ap.preflight", str(caught.exception))
+
+
+class WorkerTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(client, "vendor", client.ExampleLamps())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_devices_are_proposed_until_an_admin_connects_them(self):
+        with install_fake_appliances(FakeAppliances("@@APP_ID@@")) as hub:
+            self.assertEqual(worker.sync_once(), [])
+            self.assertEqual(hub.reports, [])  # nothing is reported for a proposed device
+            key = hub.connect("lamp-1")
+            self.assertEqual(worker.sync_once(), [key])
+            self.assertEqual(hub.appliances[key]["values"], {"online": True, "on": False, "brightness_pct": 80})
+
+    def test_an_unreadable_device_reports_offline(self):
+        with install_fake_appliances(FakeAppliances("@@APP_ID@@")) as hub:
+            worker.sync_once()
+            key = hub.connect("lamp-1")
+            with mock.patch.object(client.vendor, "read", side_effect=ConnectionError("down")):
+                worker.sync_once()
+            self.assertIs(hub.appliances[key]["values"]["online"], False)
+
+    def test_the_poll_starts_only_in_its_own_container(self):
+        with mock.patch.dict(os.environ, {"BDH_APP_ID": "someone_else"}):
+            self.assertIsNone(worker.start())
+
+
+if __name__ == "__main__":
+    unittest.main()
