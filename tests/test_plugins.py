@@ -103,15 +103,18 @@ class RoleTests(unittest.TestCase):
         them should use ADMIN/GUEST (or another word)."""
         import re
 
-        # (file, a piece of the line): the unrelated "owner" of a share blob.
+        # (file, a piece of the line): the unrelated "owner" of a share blob. An appliance contract's
+        # "owner" (seam S1) is the app that owns it, not a mode: the whole registry module may say it.
         allowed = {("testing.py", "(owner, sha256)")}
+        allowed_files = {"appliance_contracts.py"}
         root = Path(bdh_sdk.__file__).parent
         bad = []
         for path in sorted(root.rglob("*")):
             if path.suffix not in {".py", ".html", ".js", ".css", ".txt"} or path.name == "qr.py":
                 continue
+            words = r"dashboard" if path.name in allowed_files else r"owner|dashboard"
             for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if re.search(r"owner|dashboard", line, re.I) and not any(
+                if re.search(words, line, re.I) and not any(
                         name == path.name and piece in line for name, piece in allowed):
                     bad.append(f"{path.relative_to(root)}:{n}: {line.strip()}")
         self.assertEqual(bad, [])
@@ -208,15 +211,24 @@ class ManifestTests(unittest.TestCase):
         m = PluginSpec(id="a", app="a").manifest()
         self.assertEqual((m["kind"], m["appliance_types"]), ("app", []))
         spec = PluginSpec(id="rheem", app="rheem", kind="connector", appliance_types=["water_heater/1"],
-                          connector="rheem.connector")
+                          connector="rheem.connector", lifecycle="always")
         self.assertEqual(spec.appliance_types, ("water_heater/1",))
         m = spec.manifest()
         self.assertEqual((m["kind"], m["appliance_types"]), ("connector", ["water_heater/1"]))
+        self.assertEqual((m["capabilities"], m["sources"]), (["connector"], ["bridge"]))
+        # kind is derived: left out it's the same; with pages it's an app that also has a connector
+        self.assertEqual(PluginSpec(id="rheem", app="rheem", appliance_types=["water_heater/1"],
+                                    connector="rheem.connector", lifecycle="always").kind, "connector")
+        both = PluginSpec(id="petkit", app="petkit", urls="petkit.urls", appliance_types=["pet_feeder/1"],
+                          connector="petkit.connector", lifecycle="always", sources=["self"])
+        self.assertEqual((both.kind, both.manifest()["capabilities"], both.manifest()["sources"]),
+                         ("app", ["ui", "connector"], ["self"]))
+        self.assertNotIn("sources", PluginSpec(id="a", app="a").manifest())
         hash(spec)
 
     def test_headless(self):
         spec = PluginSpec(id="rheem", app="rheem", kind="connector", appliance_types=["water_heater/1"],
-                          connector="rheem.connector", headless=True, startup="rheem.start")
+                          connector="rheem.connector", headless=True, startup="rheem.start", lifecycle="always")
         self.assertTrue(spec.headless)
         self.assertFalse(PluginSpec(id="a", app="a").headless)
         bad = [
@@ -232,7 +244,9 @@ class ManifestTests(unittest.TestCase):
                 PluginSpec(**{"id": "a", "app": "a", **kwargs})
 
     def test_rejects_bad_connector(self):
-        ok = {"kind": "connector", "appliance_types": ("water_heater/1",), "connector": "rheem.connector"}
+        ok = {"kind": "connector", "appliance_types": ("water_heater/1",), "connector": "rheem.connector",
+              "lifecycle": "always"}
+        PluginSpec(id="a", app="a", **ok)  # the positive control: each case below breaks one thing
         bad = [
             {"kind": "driver"},
             {**ok, "appliance_types": ()},
@@ -241,8 +255,15 @@ class ManifestTests(unittest.TestCase):
             {**ok, "appliance_types": ("fridge/1",)},
             {**ok, "appliance_types": "water_heater/1"},
             {**ok, "appliance_types": ("water_heater/1", "water_heater/1")},
+            {**ok, "lifecycle": "on_demand"},
+            {**ok, "sources": ("cloud",)},
+            {**ok, "sources": ()},
+            {**ok, "sources": ("self", "self")},
+            {**ok, "requires": ("not a contract",)},
+            {**ok, "kind": "app"},
             {"appliance_types": ("water_heater/1",)},
             {"connector": "rheem.connector"},
+            {"sources": ("self",)},
         ]
         for kwargs in bad:
             with self.subTest(**{k: str(v) for k, v in kwargs.items()}):

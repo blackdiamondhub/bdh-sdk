@@ -192,7 +192,7 @@ class MemoryBackendTests(unittest.TestCase):
 class BrokerTests(unittest.TestCase):
     def _broker(self, permissions=("appliances.report",)):
         spec = PluginSpec(id="rheem", app="rheem", kind="connector", appliance_types=("water_heater/1",),
-                          connector="rheem.connector", permissions=permissions)
+                          connector="rheem.connector", permissions=permissions, lifecycle="always")
         broker = FakeBroker.for_plugin(spec, install=True).start()
         self.addCleanup(broker.stop)
         self.addCleanup(rpc.uninstall)

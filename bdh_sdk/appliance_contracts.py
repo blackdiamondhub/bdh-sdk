@@ -661,6 +661,11 @@ def _as_contract(c):
     return c if isinstance(c, Contract) else Contract.from_dict(c)
 
 
+def declared_app(ext):
+    """The app id an :class:`Extension` (or its dict) names as its owner, or None."""
+    return ext.get("owner") if isinstance(ext, dict) else getattr(ext, "owner", None)
+
+
 def validate_extension(ext, owner_app_id, base_lookup=None):
     """``ext`` (an :class:`Extension` or its dict) checked for app ``owner_app_id``; returns the Extension.
 

@@ -70,6 +70,7 @@ from .appliance_contracts import (
     check_descriptor,
     effective,
     is_extension_id,
+    declared_app,
     validate_extension,
     value_digest,
 )
@@ -415,8 +416,7 @@ def register_extension(ext):
 
     ``PluginSpec`` does this for the extensions it declares, so app code rarely needs to.
     """
-    ext = validate_extension(ext, getattr(ext, "owner", None) if not isinstance(ext, dict)
-                             else ext.get("owner"))
+    ext = validate_extension(ext, declared_app(ext))
     _EXTENSIONS[ext.id] = ext
     return ext
 
