@@ -1,3 +1,4 @@
+import os
 import threading
 import time
 import unittest
@@ -633,3 +634,55 @@ class InstallFromEnvTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AnnounceTests(unittest.TestCase):
+    """A container presents its own token to the hub as it starts, so the
+    hub can start an update's new Home Assistant access without waiting for
+    the app's first real call."""
+
+    def setUp(self):
+        self.broker = FakeBroker().start()
+        self.addCleanup(self.broker.stop)
+        self.addCleanup(rpc.uninstall)
+
+    def test_announce_sends_one_cheap_read_with_the_token(self):
+        rpc.install(rpc.Client(self.broker.url, self.broker.token, retries=0))
+        rpc.announce()
+        self.assertTrue(rpc.flush())
+        self.assertEqual(self.broker.ops("hub.brand"), [{}])
+
+    def test_announce_without_a_broker_does_nothing(self):
+        rpc.uninstall()
+        rpc.announce()  # no error
+
+    def test_an_old_hub_refusing_it_is_only_logged(self):
+        rpc.install(rpc.Client(self.broker.url, self.broker.token, retries=0))
+
+        def refuse(payload):
+            raise FakeBroker.Error("not_found", status=404)
+        self.broker.on("hub.brand", refuse)
+        with self.assertLogs("bdh_sdk.rpc", "WARNING"):
+            rpc.announce()
+            self.assertTrue(rpc.flush())
+
+    def test_both_runtimes_announce_at_start(self):
+        import types
+        from importlib.util import find_spec
+        from unittest import mock
+
+        if find_spec("uvicorn") is None:
+            self.skipTest("runtime extra not installed")
+        from bdh_sdk import runtime
+        from bdh_sdk.runtime import headless
+
+        env = {rpc.BROKER_ENV: self.broker.url, rpc.TOKEN_ENV: self.broker.token}
+        with mock.patch.dict(os.environ, env):
+            headless.setup(types.SimpleNamespace(app="json", startup=""))
+            self.assertTrue(rpc.flush())
+            self.assertEqual(len(self.broker.ops("hub.brand")), 1)
+            rpc.uninstall()
+            with mock.patch("django.setup"):
+                runtime.setup()
+            self.assertTrue(rpc.flush())
+            self.assertEqual(len(self.broker.ops("hub.brand")), 2)

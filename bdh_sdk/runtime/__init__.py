@@ -102,6 +102,7 @@ def setup():
 
     if rpc.configured() and not rpc.installed():
         rpc.install()
+        rpc.announce()
     import django
 
     django.setup()

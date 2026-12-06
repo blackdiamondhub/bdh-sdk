@@ -664,6 +664,18 @@ def install(rpc_client=None):
     return rpc_client
 
 
+def announce():
+    """Tell the hub this container is up: one cheap read (``hub.brand``, which
+    every hub serves to every app) on the background thread. The hub sees
+    this container's own token on it, which is what lets an update's new
+    Home Assistant access start without waiting for the app's first real
+    call. Never raises; does nothing when the broker isn't installed."""
+    with _lock:
+        bg = _background
+    if bg is not None:
+        bg.send("hub.brand", {})
+
+
 def uninstall():
     """Undo :func:`install`; the SDK goes back to its in-process defaults."""
     global _client, _background, _desired, _unsubscribe
