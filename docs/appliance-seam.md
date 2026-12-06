@@ -2,9 +2,9 @@
 
 ```
 seam: 1
-status: draft, pending co-sign
+status: final
 owners: M5 (S1, S4, S12, S14, S15, S16), M3 (S2, S3, S5–S11, S13)
-co-signed: M5 engineer: pending; M3 engineer: pending
+co-signed: M3 engineer (1501388e) and M5 engineer, 2026-12-06, on sha256 bbe748a94009efbe2ea7cab1ec754e29a8bfd1135d2497159ed10ee05317b5f8 (commit db02cee); only this header changed since
 ```
 
 This is the contract between the hub's appliance command pipeline, connector apps and consumer apps.
