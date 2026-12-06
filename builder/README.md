@@ -135,8 +135,17 @@ before the memory is measured.
 `audit.sh` on the exact `bdh-lock.txt` they produced. The catalog's build and
 promote workflows run the same script.
 
+- **Which scanner.** The workflows check bdh-sdk out a second time at the
+  `audit_ref` input (default `v0`) and run that checkout's `audit.sh`, never the
+  one at the app's `sdk_ref`: an app pinned to an older SDK is still audited by
+  the current, hash-pinned pip-audit.
+- **Exit codes.** In `warn` mode the step never fails, whatever `audit.sh`
+  exits with (a finding, an unusable scan, a failed install). In `fail` mode any
+  non-zero exit fails it, and so does a missing `audit.sh`.
+
 - **How the scan is checked.** `audit.py` decides from pip-audit's JSON, never from its exit code. A
-  scan only counts if it lists every locked package **at the locked version**.
+  scan only counts if it lists every locked package **at the locked version**,
+  each with its list of vulnerabilities (a package without one wasn't fully scanned).
   Anything else, including an OSV outage, is reported as "scan failed",
   separately from "vulnerable".
 - **Wheels pinned by URL** are scanned under the name and version in the wheel's file

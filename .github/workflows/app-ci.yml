@@ -85,6 +85,14 @@ on:
         required: false
         type: string
         default: warn
+      audit_ref:
+        description: >-
+          Git ref of blackdiamondhub/bdh-sdk whose builder/audit.sh (and pinned
+          pip-audit) runs the dependency audit. Independent of sdk_ref, so an app
+          pinned to an older SDK is still audited by the current scanner.
+        required: false
+        type: string
+        default: v0
     secrets:
       hub_token:
         description: Token to read BlackDiamondHub if it is private. Defaults to GITHUB_TOKEN.
@@ -413,6 +421,12 @@ jobs:
           ref: ${{ inputs.sdk_ref }}
           path: .bdh-sdk
 
+      - uses: actions/checkout@v4
+        with:
+          repository: blackdiamondhub/bdh-sdk
+          ref: ${{ inputs.audit_ref }}
+          path: .bdh-audit
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -448,8 +462,39 @@ jobs:
           AUDIT: ${{ inputs.audit }}
         run: |
           set -euo pipefail
+          # BEGIN bdh_audit_gate
+          # The scanner is the one this workflow pins (.bdh-audit at audit_ref), never
+          # the app's sdk_ref. warn never fails, whatever audit.sh exits with (a
+          # finding, an unusable scan, a failed install). fail fails on any non-zero
+          # exit and on a missing scanner.
+          bdh_audit_gate() {
+            local lock=$1 app=$2 mode=$3 context=$4 sdk=${BDH_AUDIT_SDK:-.bdh-audit} rc=0
+            case "$mode" in
+              warn|fail) ;;
+              *) echo "::error title=Dependency audit::audit mode must be warn or fail, not '$mode'"; return 1 ;;
+            esac
+            if [ ! -f "$sdk/builder/audit.sh" ]; then
+              if [ "$mode" = fail ]; then
+                echo "::error title=Dependency audit::the pinned bdh-sdk has no builder/audit.sh; nothing can audit in fail mode"
+                return 1
+              fi
+              echo "::warning title=Dependency audit::the pinned bdh-sdk has no builder/audit.sh; not audited (warn mode)"
+              return 0
+            fi
+            bash "$sdk/builder/audit.sh" "$lock" "$app" "$mode" "$context" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              return 0
+            fi
+            if [ "$mode" = fail ]; then
+              echo "::error title=Dependency audit::audit.sh exited $rc in fail mode"
+              return 1
+            fi
+            echo "::warning title=Dependency audit::audit.sh exited $rc; not blocking (warn mode)"
+            return 0
+          }
+          # END bdh_audit_gate
           app=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$RUNNER_TEMP/image/bdh-app.json")
-          bash .bdh-sdk/builder/audit.sh "$RUNNER_TEMP/image/bdh-lock.txt" "$app" "$AUDIT" pr
+          bdh_audit_gate "$RUNNER_TEMP/image/bdh-lock.txt" "$app" "$AUDIT" pr
 
       - name: Save the image for stack-e2e
         if: ${{ inputs.stack_e2e }}

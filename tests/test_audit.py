@@ -118,6 +118,19 @@ class Decide(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(run(result=bad)["status"], "scan failed")
 
+    def test_a_package_without_a_vulnerability_list_is_incomplete(self):
+        """No "vulns" key (or not a list) is an incomplete scan, never clean."""
+        idna = dep("idna", "3.21")
+        for bad in [{"name": "urllib3", "version": "1.26.4"},
+                    {"name": "urllib3", "version": "1.26.4", "vulns": None},
+                    {"name": "urllib3", "version": "1.26.4", "vulns": {}},
+                    {"name": "urllib3", "version": "1.26.4", "vulns": ["PYSEC-1"]}]:
+            with self.subTest(bad=bad):
+                r = run(result=scan(bad, idna))
+                self.assertEqual((r["status"], r["fail"]), ("scan failed", True))
+                self.assertIn("incomplete", r["error"])
+                self.assertEqual(run(result=scan(bad, idna), mode="warn")["status"], "scan failed")
+
     def test_name_normalisation(self):
         lock = f"Zope.Interface==6.0 {H}\n"
         r = run(lock, scan(dep("zope-interface", "6.0")))

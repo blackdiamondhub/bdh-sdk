@@ -10,7 +10,8 @@
 from its exit code:
 
 - The scan is *usable* only if the JSON parses and lists every locked
-  (name, version) pair exactly once, with no ``skip_reason``. Anything else
+  (name, version) pair exactly once, with no ``skip_reason`` and with a
+  ``vulns`` list (a package without one wasn't fully scanned). Anything else
   (OSV unreachable, a version pip-audit didn't scan, a malformed lock) is
   reported as "scan failed", separately from "vulnerable".
 - A finding is excepted only by a valid entry in the catalog's
@@ -129,7 +130,12 @@ def check_scan(scan, locked):
             return [], f"{name} {version} is missing from the scan"
         if dep.get("version") != version:
             return [], f"{name}: scanned {dep.get('version')}, locked {version}"
-        for v in dep.get("vulns") or []:
+        vulns = dep.get("vulns")
+        if not isinstance(vulns, list) or not all(isinstance(v, dict) for v in vulns):
+            # pip-audit always writes "vulns" for a scanned package ([] when
+            # clean): without it the scan is incomplete, never clean.
+            return [], f"{name} {version}: the scan has no vulnerability list (incomplete)"
+        for v in vulns:
             findings.append({
                 "package": name,
                 "version": version,
