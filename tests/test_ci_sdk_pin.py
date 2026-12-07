@@ -90,9 +90,48 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(out["hub_pin"], "0.65.0b3")
 
     def test_hub_without_a_pin_falls_back_to_stable(self):
-        out = self.m.plan(requirements(), "")
-        self.assertEqual(out["spec"], "bdh-sdk @ git+https://github.com/blackdiamondhub/bdh-sdk@v0")
-        self.assertEqual(out["hub_pin"], "")
+        for ref in ("", "v0"):
+            out = self.m.plan(requirements(), ref)
+            self.assertEqual(out["spec"], "bdh-sdk @ git+https://github.com/blackdiamondhub/bdh-sdk@v0")
+            self.assertEqual(out["hub_pin"], "")
+            self.assertEqual(out["sdk_ref"], "")
+
+
+class AliasTests(unittest.TestCase):
+    """sdk_ref: v0 is the moving "current stable" alias, so it means the hub's pin.
+
+    Several apps set it explicitly from when v0 was app-ci's default; it must
+    behave exactly like the default, not install stable over a newer hub pin.
+    """
+
+    def setUp(self):
+        self.m = load()
+
+    def test_v0_plans_exactly_like_the_default(self):
+        default = self.m.plan(requirements(HUB_LINE), "")
+        for ref in ("v0", " v0 ", "v0\n"):
+            with self.subTest(ref=ref):
+                out = self.m.plan(requirements(HUB_LINE), ref)
+                self.assertEqual(out["spec"], default["spec"])
+                self.assertEqual(out["hub_pin"], default["hub_pin"])
+                self.assertEqual(out["sdk_ref"], "")
+                self.assertIn("means the hub's pin", out["note"])
+
+    def test_v0_is_checked_like_the_default(self):
+        for installed in ("0.64.0", "0.65.0b3", "0.66.0"):
+            with self.subTest(installed=installed):
+                self.assertEqual(self.m.problem(installed, "0.65.0b3", "v0", "main"),
+                                 self.m.problem(installed, "0.65.0b3", "", "main"))
+
+    def test_only_the_bare_alias_is_special(self):
+        for ref in ("v0.64.0", "v0.63.0", "v00", "v0-old", "main"):
+            with self.subTest(ref=ref):
+                self.assertEqual(self.m.effective_ref(ref), ref)
+                self.assertEqual(self.m.plan(requirements(HUB_LINE), ref)["sdk_ref"], ref)
+
+    def test_older_explicit_ref_still_fails(self):
+        why = self.m.problem("0.63.0", "0.65.0b3", "v0.63.0", "main")
+        self.assertIn("sdk_ref v0.63.0 is bdh-sdk 0.63.0, older than the 0.65.0b3", why)
 
 
 class CheckTests(unittest.TestCase):
@@ -100,8 +139,8 @@ class CheckTests(unittest.TestCase):
         self.m = load()
 
     def test_explicit_ref_older_than_the_hub_pin_fails_clearly(self):
-        why = self.m.problem("0.64.0", "0.65.0b3", "v0", "main")
-        self.assertIn("sdk_ref v0 is bdh-sdk 0.64.0, older than the 0.65.0b3", why)
+        why = self.m.problem("0.64.0", "0.65.0b3", "v0.64.0", "main")
+        self.assertIn("sdk_ref v0.64.0 is bdh-sdk 0.64.0, older than the 0.65.0b3", why)
         self.assertIn("Remove sdk_ref", why)
         self.assertIn("v0.65.0b3 or newer", why)
 
@@ -126,12 +165,15 @@ class CheckTests(unittest.TestCase):
             req.write_text(requirements(HUB_LINE))
             out = subprocess.run([sys.executable, str(script), "plan", str(req), ""],
                                  capture_output=True, text=True, check=True).stdout
-            self.assertEqual(out.splitlines(), [f"spec={HUB_LINE}", "hub_pin=0.65.0b3"])
+            self.assertEqual(out.splitlines(), [f"spec={HUB_LINE}", "hub_pin=0.65.0b3", "sdk_ref="])
+            out = subprocess.run([sys.executable, str(script), "plan", str(req), "v0"],
+                                 capture_output=True, text=True, check=True).stdout
+            self.assertEqual(out.splitlines(), [f"spec={HUB_LINE}", "hub_pin=0.65.0b3", "sdk_ref="])
             if not sdk_installed():
                 self.skipTest("check reads the installed bdh-sdk (release.yml runs the tests uninstalled)")
             # check reads the installed bdh-sdk: a pin far above it must fail
             # for an explicit ref, with a GitHub error annotation.
-            run = subprocess.run([sys.executable, str(script), "check", "99.0", "v0", "main"],
+            run = subprocess.run([sys.executable, str(script), "check", "99.0", "v0.64.0", "main"],
                                  capture_output=True, text=True)
             self.assertEqual(run.returncode, 1, run.stderr)
             self.assertIn("::error title=bdh-sdk older than the hub's pin::", run.stderr)
@@ -157,6 +199,12 @@ class WorkflowShapeTests(unittest.TestCase):
             m = re.search(rf"\n  {job}:\n    needs: sdk\n", self.text)
             self.assertIsNotNone(m, job)
         self.assertIn("needs: [sdk, image]", self.text)
+
+    def test_stack_e2e_gets_the_sdk_jobs_ref_so_v0_means_the_pin_there_too(self):
+        job = re.search(r"\n  stack-e2e:\n(.*?)(\n  \S|\Z)", self.text, re.S).group(1)
+        self.assertIn("sdk_ref: ${{ needs.sdk.outputs.sdk_ref }}", job)
+        self.assertNotIn("inputs.sdk_ref", job)
+        self.assertIn("sdk_ref: ${{ steps.pick.outputs.sdk_ref }}", self.text)
 
     def test_ci_runs_app_ci_on_its_defaults(self):
         ci = CI.read_text()

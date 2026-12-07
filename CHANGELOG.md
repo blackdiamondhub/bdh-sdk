@@ -11,10 +11,12 @@ CI-only maintenance release on `release/0.64` so `v0` (and every app's
   0.65.0b3 every app on the defaults failed with `ImportError: cannot import
   name 'TEXT'` (BlackDiamondHub#549).
 - An explicit `sdk_ref` older than the hub's pin fails in a new `sdk` job with
-  a message saying what to change, instead of deep in the hub. Apps that set
-  `sdk_ref: v0` should drop the line.
-- stack-e2e gets the same default: an empty `sdk_ref` uses the SDK of the
-  stack's pinned hub.
+  a message saying what to change, instead of deep in the hub.
+- `sdk_ref: v0`, the moving "current stable" alias, means the same as empty
+  (the hub's pin), so apps that still set it keep passing. Any other explicit
+  ref older than the hub's pin still fails.
+- stack-e2e gets the same default: an empty `sdk_ref` (or `v0`) uses the SDK
+  of the stack's pinned hub.
 - New CI job `app-ci-defaults`: a scaffold app through `app-ci.yml` on its
   default inputs against hub main (input `scaffold`, for bdh-sdk's own CI).
 
