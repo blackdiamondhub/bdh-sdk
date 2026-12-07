@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased (for 0.66.0b1)
+
+- `displays.status()` adds `screens`: each enrolled wall screen by its stable
+  id and name, with its newest signed render sample from BDH Display 1.19
+  (`observed_at`, `received_at`, `eligible`, `data`) or `None`. Only samples
+  whose HMAC checked out on the hub get here; `eligible` is False for one
+  that echoes no recent hub nonce or was over 90 s old on arrival (never
+  count it toward an action). Screens are never joined to `clients` by IP.
+  Older hubs read as `screens == []`. `FakeBroker.screens` sets them in
+  tests. For the unifi_screens frozen-screen reboot (0.2.0b1).
+
 ## 0.65.0b4 (2026-12-06)
 
 Includes everything in 0.65.0b3 below.

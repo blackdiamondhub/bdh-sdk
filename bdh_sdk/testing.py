@@ -115,6 +115,13 @@ def assert_plugin_importable(module_path, **kwargs):
         )
     return result
 
+def _wire_render(r):
+    if not r:
+        return None
+    return {"observed_at": r["observed_at"].isoformat(), "received_at": r["received_at"].isoformat(),
+            "eligible": r.get("eligible", True), "data": dict(r["data"])}
+
+
 def _utcnow():
     from datetime import datetime, timezone
     return datetime.now(timezone.utc)
@@ -370,6 +377,9 @@ class FakeBroker:
         self._share_rev_seq = 0
         self.share_events = []  # (recipient app_id, topic, payload)
         self.heartbeats = {}  # ip -> aware datetime of its last heartbeat (displays.status)
+        # Wall screens for displays.status: [{"id", "name", "render": None | {"observed_at",
+        # "received_at" (aware datetimes), "data": {...v1 sample}}}]
+        self.screens = []
         self.ready_since = None  # aware datetime; None means "when the FakeBroker was made"
         self._created = _utcnow()
         self.stay = None  # bdh_sdk.Stay in progress (stays.current); None between stays
@@ -833,6 +843,8 @@ class FakeBroker:
             "clients": [{"ip": ip, "last_seen": seen.isoformat(),
                          "age_seconds": max(0, int((now - seen).total_seconds()))}
                         for ip, seen in sorted(self.heartbeats.items())],
+            "screens": [{"id": s["id"], "name": s.get("name", ""), "render": _wire_render(s.get("render"))}
+                        for s in self.screens],
         }
 
     def _stay(self):
