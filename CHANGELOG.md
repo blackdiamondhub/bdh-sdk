@@ -1,6 +1,18 @@
 # Changelog
 
-## 0.66.0b1 (unreleased)
+## 0.66.0b2 (unreleased)
+
+- **Hold button:** losing pointer capture no longer cancels a hold. Chrome can drop a
+  mouse's capture on the next move with the button still down, which cancelled the hold
+  as `cancel`; the hold now carries on without capture (moves past the slop and leaving
+  the button still cancel as `slide`) and ends on `pointerup`, `pointercancel`, a
+  removed or disabled button (`invalid`), or a capture lost with nothing pressed.
+  A still pointer sends no more events once capture is gone, so the hold re-checks the
+  last pointer point on scroll, resize, page changes and just before it acts: a button
+  scrolled or pushed out from under the pointer cancels as `slide`, one covered by
+  something else as `invalid`.
+
+## 0.66.0b1
 
 The appliance model for connectors that talk to their own vendor, and
 appliance control (BDH M5 with M3; seam `docs/appliance-seam.md`, `seam: 1`,
