@@ -398,6 +398,7 @@
         var left = r.ms - (now() - r.t0);
         if (left > 0) { r.timer = setTimeout(function () { due(el); }, left); return; }
         if (!eligible(el)) { cancel(el, 'invalid'); return; }
+        if (!looseCheck(r)) return;
         stopTimer(r);
         var op = ++r.op;
         var detail = {source: r.source, ms: r.ms};
@@ -445,6 +446,30 @@
     function checkActive() {
         var list = active.slice();
         for (var i = 0; i < list.length; i++) if (!eligible(list[i].el)) cancel(list[i].el, 'invalid');
+        checkLoose();
+    }
+
+    // A pointer hold that lost capture holds only while the point the pointer was
+    // last seen at is on the button: off its box is 'slide', anything else on top
+    // of it there (an overlay, other content) is 'invalid'. Returns false once cancelled.
+    function looseCheck(r) {
+        if (!r.loose || !r.timer || r.pointer === null) return true;
+        var b = r.el.getBoundingClientRect();
+        if (r.px < b.left || r.px > b.right || r.py < b.top || r.py > b.bottom) {
+            cancel(r.el, 'slide');
+            return false;
+        }
+        var hit = document.elementFromPoint(r.px, r.py);
+        if (!hit || (hit !== r.el && !r.el.contains(hit))) {
+            cancel(r.el, 'invalid');
+            return false;
+        }
+        return true;
+    }
+
+    function checkLoose() {
+        var list = active.slice();
+        for (var i = 0; i < list.length; i++) looseCheck(list[i]);
     }
 
 
@@ -503,6 +528,8 @@
         if (r.bad || e.button !== 0 || !e.isPrimary || r.pointer !== null || r.key) return;
         if (!start(el, 'pointer')) return;
         r.pointer = e.pointerId;
+        r.loose = false;
+        r.px = e.clientX; r.py = e.clientY;
         try { el.setPointerCapture(e.pointerId); } catch (err) { /* synthetic: pointerout covers it */ }
     }, true);
 
@@ -519,6 +546,7 @@
         // A mouse chord (left held, right pressed, left let go) sends no
         // pointerup until the last button is up; the primary bit tells.
         if (typeof e.buttons === 'number' && !(e.buttons & 1)) { cancel(r.el, 'release'); return; }
+        r.px = e.clientX; r.py = e.clientY;
         var b = r.el.getBoundingClientRect();
         if (e.clientX < b.left - SLOP_PX || e.clientX > b.right + SLOP_PX ||
             e.clientY < b.top - SLOP_PX || e.clientY > b.bottom + SLOP_PX) cancel(r.el, 'slide');
@@ -545,12 +573,19 @@
     // without it (the move and pointerout checks above), and ends only when the
     // pointer is no longer pressed. A removed or disabled button is cancelled by
     // the observer as 'invalid'; pointerup and pointercancel come as their own events.
+    // A still pointer sends nothing when the button moves away from under it or
+    // something covers it, so a hold without capture also checks where the pointer
+    // was last seen (looseCheck) on scroll, on page changes and before it acts.
     document.addEventListener('lostpointercapture', function (e) {
         var r = holdOf(e);
         if (!r) return;
         if (!eligible(r.el)) { cancel(r.el, 'invalid'); return; }
-        if (typeof e.buttons === 'number' && !(e.buttons & 1)) cancel(r.el, 'cancel');
+        if (typeof e.buttons === 'number' && !(e.buttons & 1)) { cancel(r.el, 'cancel'); return; }
+        r.loose = true;
+        looseCheck(r);
     }, true);
+    document.addEventListener('scroll', function () { checkLoose(); }, true);
+    window.addEventListener('resize', function () { checkLoose(); });
 
     document.addEventListener('click', function (e) {
         var el = holdFrom(e.target);

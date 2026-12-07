@@ -284,6 +284,63 @@ class HoldButtonBrowserTests(_Browser):
         self.page.mouse.up()
         self.assertEqual(self.holds(), [])
 
+    # After losing capture a still pointer sends nothing more, so the hold checks where it was
+    # last seen: the button scrolled, pushed or covered away from under it never acts.
+    def held_loose_then(self, change):
+        self.press()
+        self.tick(500)
+        self.lose_capture()
+        # Chrome sends a fake hover move after some scrolls and layout changes, but not always
+        # (content growing above sends none) and other engines don't. Swallow every pointer
+        # event from here on, so only hold.js's own check can catch the change.
+        self.js("""() => { for (const t of ['pointermove', 'pointerover', 'pointerout',
+            'pointerenter', 'pointerleave', 'mousemove', 'mouseover', 'mouseout'])
+            window.addEventListener(t, (e) => e.stopImmediatePropagation(), true); }""")
+        self.js(change)
+        self.tick(3000)  # no further pointer event
+        self.assertEqual(self.holds(), [])
+        self.page.mouse.up()
+        self.tick(5000)
+        self.assertEqual(self.holds(), [])
+        return [c[2] for c in self.cancels()]
+
+    def test_losing_capture_then_the_page_scrolls_is_a_slide(self):
+        reasons = self.held_loose_then("""() => {
+            const pad = document.createElement('div'); pad.style.height = '4000px';
+            document.body.appendChild(pad);
+            window.scrollBy(0, 400);
+            if (window.scrollY < 400) throw new Error('the page did not scroll');
+        }""")
+        self.assertEqual(reasons, ["slide"])
+
+    def test_losing_capture_then_content_grows_above_is_a_slide(self):
+        reasons = self.held_loose_then("""() => {
+            const b = document.getElementById('bar'), top = b.getBoundingClientRect().top;
+            const pad = document.createElement('div'); pad.style.height = '300px';
+            b.parentNode.insertBefore(pad, b);
+            if (b.getBoundingClientRect().top < top + 250) throw new Error('the button did not move');
+        }""")
+        self.assertEqual(reasons, ["slide"])
+
+    def test_losing_capture_then_an_overlay_covers_it_is_invalid(self):
+        reasons = self.held_loose_then("""() => {
+            const o = document.createElement('div');
+            o.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.4)';
+            document.body.appendChild(o);
+        }""")
+        self.assertEqual(reasons, ["invalid"])
+
+    def test_losing_capture_then_an_untouched_page_still_acts(self):
+        # The control for the three above: the same hold, nothing changed, acts.
+        self.press()
+        self.tick(500)
+        self.lose_capture()
+        self.js("() => { document.body.appendChild(document.createElement('p')); window.dispatchEvent(new Event('resize')); }")
+        self.tick(2600)
+        self.page.mouse.up()
+        self.assertEqual(self.cancels(), [])
+        self.assertEqual(self.holds(), [["hold", "bar", "pointer"]])
+
     def test_losing_capture_then_letting_go_is_a_release(self):
         self.press()
         self.tick(800)
