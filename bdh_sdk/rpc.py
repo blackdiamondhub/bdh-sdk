@@ -132,10 +132,14 @@ class Client:
         cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
         conn = cls(parts.hostname, parts.port, timeout=timeout)
         expired = threading.Event()
+        # Our own reference: http.client detaches conn.sock from a
+        # "Connection: close" response, which would leave cut() nothing to
+        # shut while the body drips in.
+        held = [None]
 
         def cut():
             expired.set()
-            sock = conn.sock
+            sock = held[0]
             if sock is not None:
                 try:
                     sock.shutdown(socket.SHUT_RDWR)
@@ -146,7 +150,11 @@ class Client:
         timer.daemon = True
         try:
             conn.connect()
+            held[0] = conn.sock
             timer.start()
+            if time.monotonic() >= deadline:
+                # The deadline passed while connecting: send nothing.
+                raise BrokerError(f"{op}: deadline passed", "timeout")
             conn.request("POST", f"{parts.path}/rpc/{op}", body=body,
                          headers={"Content-Type": "application/json",
                                   "Authorization": f"Bearer {self.token}"})

@@ -185,9 +185,11 @@ class _RawServer:
             self.requests += 1
             threading.Thread(target=self._one, args=(conn,), daemon=True).start()
 
+    received = b""
+
     def _one(self, conn):
         try:
-            conn.recv(65536)
+            self.received += conn.recv(65536)
             self.behaviour(conn, self.stop)
         except OSError:
             pass
@@ -223,6 +225,20 @@ def drip(conn, stop):
         conn.sendall((head + BODY)[i:i + 1])
 
 
+def drip_body(close_delimited):
+    """The head arrives at once, so ``getresponse()`` returns; only the body drips. With
+    ``Connection: close`` http.client hands the socket to the response (``conn.sock`` is None)."""
+    def go(conn, stop):
+        length = b"" if close_delimited else b"Content-Length: " + str(len(BODY)).encode() + b"\r\n"
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                     + length + b"\r\n")
+        for i in range(len(BODY)):
+            if stop.wait(0.1):
+                return
+            conn.sendall(BODY[i:i + 1])
+    return go
+
+
 class DeadlineTests(unittest.TestCase):
     def server(self, behaviour):
         s = _RawServer(behaviour)
@@ -248,6 +264,30 @@ class DeadlineTests(unittest.TestCase):
         # Each byte comes well inside the per-read timeout; only a whole-call deadline stops it.
         client, _ = self.server(drip)
         self.assertEqual(self.assertCut(client, "settings.get", budget=0.6).code, "timeout")
+
+    def test_connection_close_body_drip_is_cut(self):
+        # The body drips for ~5 s; the call must end at the 120 ms deadline, not when the body does.
+        client, _ = self.server(drip_body(close_delimited=False))
+        self.assertEqual(self.assertCut(client, "ha.call_service", budget=0.12, slack=0.25).code, "timeout")
+
+    def test_close_delimited_body_drip_is_cut(self):
+        client, _ = self.server(drip_body(close_delimited=True))
+        self.assertEqual(self.assertCut(client, "settings.get", budget=0.12, slack=0.25).code, "timeout")
+
+    def test_deadline_passing_during_connect_sends_nothing(self):
+        import http.client
+        client, s = self.server(late(0))
+        real = http.client.HTTPConnection.connect
+
+        def slow_connect(conn):
+            real(conn)
+            time.sleep(0.3)
+        with mock.patch.object(http.client.HTTPConnection, "connect", slow_connect):
+            with self.assertRaises(rpc.BrokerError) as cm:
+                client.call("ha.call_service", {}, deadline=time.monotonic() + 0.1)
+        self.assertEqual(cm.exception.code, "timeout")
+        time.sleep(0.1)
+        self.assertEqual(s.received, b"")  # the request was never written
 
     def test_in_time_reply_is_returned(self):
         client, _ = self.server(late(0.05))
