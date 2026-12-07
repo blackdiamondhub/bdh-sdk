@@ -25,7 +25,10 @@ CI-only maintenance release on `release/0.64` so `v0` (and every app's
   fails the run with a clear message instead of being taken for "no pin".
 - `release.yml` publishes and verifies the release assets before moving `v0`
   (`.github/scripts/release.sh`). A rerun finishes a release an earlier run
-  left half done: a tag with no release, or a release missing an asset.
+  left half done: a tag with no release, a release missing an asset, or a
+  draft left by a create that died before publishing (published explicitly).
+  v0 moves only after both assets download from the public, unauthenticated
+  release URL the hub pins.
 - New CI job `app-ci-defaults`: a scaffold app through `app-ci.yml` on its
   default inputs against hub main (input `scaffold`, for bdh-sdk's own CI).
 

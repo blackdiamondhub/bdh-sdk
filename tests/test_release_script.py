@@ -23,12 +23,15 @@ SCRIPTS = ROOT / ".github" / "scripts"
 RELEASE_SH = SCRIPTS / "release.sh"
 
 FAKE_GH = textwrap.dedent('''
+    # A fake gh keeping releases like GitHub does: create makes a draft,
+    # uploads, then publishes; a draft's assets aren't on the public URL.
     import json, os, shutil, subprocess, sys
-    from fnmatch import fnmatch
     from pathlib import Path
 
     state_path = Path(os.environ["FAKE_GH_STATE"])
     store = Path(os.environ["FAKE_GH_STORE"])
+    public = Path(os.environ["FAKE_GH_PUBLIC"])
+    fail = os.environ.get("FAKE_GH_FAIL")
     state = json.loads(state_path.read_text())
     args = sys.argv[1:]
     state["calls"].append(" ".join(args[:2]))
@@ -36,55 +39,77 @@ FAKE_GH = textwrap.dedent('''
     def save():
         state_path.write_text(json.dumps(state))
 
+    def die():
+        save()
+        sys.exit(1)
+
     def origin_sha(ref):
         rows = dict(reversed(line.split("\t")) for line in subprocess.run(
             ["git", "ls-remote", "origin", f"refs/tags/{ref}", f"refs/tags/{ref}^{{}}"],
             capture_output=True, text=True, check=True).stdout.splitlines())
         return rows.get(f"refs/tags/{ref}^{{}}") or rows.get(f"refs/tags/{ref}")
 
+    def sync(tag):
+        # What https://github.com/<repo>/releases/download/<tag>/ serves.
+        if releases[tag]["draft"]:
+            return
+        (public / tag).mkdir(parents=True, exist_ok=True)
+        for name in releases[tag]["assets"]:
+            data = (store / tag / name).read_bytes()
+            if os.environ.get("FAKE_GH_CORRUPT") == name:
+                data = b"not what was uploaded"
+            (public / tag / name).write_bytes(data)
+
+    def publish(tag):
+        releases[tag]["draft"] = False
+        state["v0_when_published"] = origin_sha("v0")
+        sync(tag)
+
+    def upload(tag, rest):
+        (store / tag).mkdir(parents=True, exist_ok=True)
+        for f in rest:
+            if f.startswith("--") or f.endswith(".md") or not Path(f).is_file():
+                continue
+            shutil.copy(f, store / tag / Path(f).name)
+            if Path(f).name not in releases[tag]["assets"]:
+                releases[tag]["assets"].append(Path(f).name)
+
     assert args[0] == "release", args
     cmd, tag, rest = args[1], args[2], args[3:]
     releases = state["releases"]
     if cmd == "view":
-        save()
         if tag not in releases:
             print("release not found", file=sys.stderr)
-            sys.exit(1)
-        if "assets" in rest:
-            for name in releases[tag]:
+            die()
+        if "isDraft" in rest:
+            print("true" if releases[tag]["draft"] else "false")
+        elif "assets" in rest:
+            for name in releases[tag]["assets"]:
                 print(name)
-        sys.exit(0)
-    if cmd in ("create", "upload"):
-        if os.environ.get("FAKE_GH_FAIL") == cmd:
-            save()
-            sys.exit(1)
-        if cmd == "create":
-            assert "--verify-tag" in rest and origin_sha(tag), "tag not pushed before create"
-            assert tag not in releases
-            releases[tag] = []
-            state["v0_when_published"] = origin_sha("v0")
-            state["prerelease"] = "--prerelease" in rest
-        files = [a for a in rest if not a.startswith("--") and Path(a).is_file()
-                 and not a.endswith(".md")]
-        (store / tag).mkdir(parents=True, exist_ok=True)
-        for f in files:
-            shutil.copy(f, store / tag / Path(f).name)
-            if Path(f).name not in releases[tag]:
-                releases[tag].append(Path(f).name)
-        save()
-        sys.exit(0)
-    if cmd == "download":
-        out = Path(rest[rest.index("--dir") + 1])
-        patterns = [rest[i + 1] for i, a in enumerate(rest) if a == "--pattern"]
-        for name in releases.get(tag, []):
-            if any(fnmatch(name, p) for p in patterns):
-                data = (store / tag / name).read_bytes()
-                if os.environ.get("FAKE_GH_CORRUPT") == name:
-                    data = b"not what was uploaded"
-                (out / name).write_bytes(data)
-        save()
-        sys.exit(0)
-    sys.exit(f"fake gh: unsupported {args}")
+    elif cmd == "create":
+        if fail == "create":
+            die()
+        assert "--verify-tag" in rest and origin_sha(tag), "tag not pushed before create"
+        assert tag not in releases
+        releases[tag] = {"assets": [], "draft": True}
+        state["prerelease"] = "--prerelease" in rest
+        upload(tag, rest)
+        if fail == "create-before-publish":
+            die()
+        publish(tag)
+    elif cmd == "upload":
+        if fail == "upload":
+            die()
+        upload(tag, rest)
+        sync(tag)
+    elif cmd == "edit":
+        assert rest == ["--draft=false"], rest
+        if fail == "edit":
+            die()
+        publish(tag)
+    else:
+        sys.exit(f"fake gh: unsupported {args}")
+    save()
 ''')
 
 
@@ -135,7 +160,10 @@ class ReleaseScriptTests(unittest.TestCase):
         gh.chmod(0o755)
         self.state = self.tmp / "gh.json"
         self.store = self.tmp / "store"
-        self.state.write_text(json.dumps({"releases": {"v0.63.0": [], "v0.64.0": []}, "calls": []}))
+        self.public = self.tmp / "public"
+        self.public.mkdir()
+        done = {"assets": [], "draft": False}
+        self.state.write_text(json.dumps({"releases": {"v0.63.0": done, "v0.64.0": done}, "calls": []}))
         self.path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
 
     def run_release(self, version, checkout=None, build=True, **env):
@@ -149,7 +177,9 @@ class ReleaseScriptTests(unittest.TestCase):
                              env={**os.environ, "PATH": self.path, "VERSION": version, "TAG": f"v{version}",
                                   "MAJOR": "v0", "PRERELEASE": prerelease, "DIST": str(dist),
                                   "SCRIPTS": str(SCRIPTS), "GITHUB_REPOSITORY": "blackdiamondhub/bdh-sdk",
-                                  "FAKE_GH_STATE": str(self.state), "FAKE_GH_STORE": str(self.store), **env})
+                                  "FAKE_GH_STATE": str(self.state), "FAKE_GH_STORE": str(self.store),
+                                  "FAKE_GH_PUBLIC": str(self.public),
+                                  "DOWNLOAD_BASE": self.public.as_uri(), **env})
         return run, json.loads(self.state.read_text())
 
     def origin(self, ref):
@@ -159,7 +189,7 @@ class ReleaseScriptTests(unittest.TestCase):
             return None
 
     def assets(self, state, version):
-        return sorted(state["releases"].get(f"v{version}", []))
+        return sorted(state["releases"].get(f"v{version}", {}).get("assets", []))
 
     def full(self, version):
         return sorted([f"bdh_sdk-{version}-py3-none-any.whl", f"bdh_sdk-{version}.tar.gz"])
@@ -190,10 +220,10 @@ class ReleaseScriptTests(unittest.TestCase):
 
     def test_release_missing_an_asset_gets_it_then_v0_moves(self):
         run, state = self.run_release("0.64.1", FAKE_GH_FAIL="create")
-        state["releases"]["v0.64.1"] = [f"bdh_sdk-0.64.1-py3-none-any.whl"]
-        (self.store / "v0.64.1").mkdir(parents=True)
-        build_dist(self.store / "v0.64.1", "0.64.1")
-        (self.store / "v0.64.1" / "bdh_sdk-0.64.1.tar.gz").unlink()
+        state["releases"]["v0.64.1"] = {"assets": ["bdh_sdk-0.64.1-py3-none-any.whl"], "draft": False}
+        for where in (self.store, self.public):
+            build_dist(where / "v0.64.1", "0.64.1")
+            (where / "v0.64.1" / "bdh_sdk-0.64.1.tar.gz").unlink()
         self.state.write_text(json.dumps(state))
         run, state = self.run_release("0.64.1")
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -220,7 +250,7 @@ class ReleaseScriptTests(unittest.TestCase):
     def test_failed_upload_leaves_v0(self):
         self.run_release("0.64.1", FAKE_GH_FAIL="create")
         state = json.loads(self.state.read_text())
-        state["releases"]["v0.64.1"] = []
+        state["releases"]["v0.64.1"] = {"assets": [], "draft": False}
         self.state.write_text(json.dumps(state))
         run, _ = self.run_release("0.64.1", FAKE_GH_FAIL="upload")
         self.assertNotEqual(run.returncode, 0)
@@ -236,6 +266,45 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertIn("v0 already at v0.64.1", run.stdout)
         self.assertNotIn("release create", state["calls"])
         self.assertNotIn("release upload", state["calls"])
+        self.assertNotIn("release edit", state["calls"])
+
+    def test_a_create_that_died_before_publishing_is_published_on_rerun(self):
+        # gh release create = draft, upload, publish. Dying between the last
+        # two leaves every asset uploaded but none public: pip gets a 404.
+        run, state = self.run_release("0.64.1", FAKE_GH_FAIL="create-before-publish")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertTrue(state["releases"]["v0.64.1"]["draft"])
+        self.assertEqual(self.assets(state, "0.64.1"), self.full("0.64.1"))
+        self.assertFalse((self.public / "v0.64.1").exists())
+        self.assertEqual(self.origin("v0"), self.commits["0.64.0"])
+        # The rerun has nothing to upload (release.yml doesn't even build) but
+        # must still publish before it verifies and moves v0.
+        run, state = self.run_release("0.64.1", build=False)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("published the draft release v0.64.1", run.stdout)
+        self.assertFalse(state["releases"]["v0.64.1"]["draft"])
+        self.assertEqual(state["v0_when_published"], self.commits["0.64.0"])
+        self.assertEqual(self.origin("v0"), self.commits["0.64.1"])
+        self.assertLess(run.stdout.index("published the draft"), run.stdout.index("moved v0"))
+
+    def test_a_draft_that_wont_publish_leaves_v0(self):
+        self.run_release("0.64.1", FAKE_GH_FAIL="create-before-publish")
+        run, state = self.run_release("0.64.1", build=False, FAKE_GH_FAIL="edit")
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("can't publish the draft release v0.64.1", run.stderr)
+        self.assertTrue(state["releases"]["v0.64.1"]["draft"])
+        self.assertEqual(self.origin("v0"), self.commits["0.64.0"])
+
+    def test_assets_missing_from_the_public_url_leave_v0(self):
+        # Published per the API, but the public URL doesn't serve the wheel.
+        self.run_release("0.64.1", FAKE_GH_FAIL="create-before-publish")
+        state = json.loads(self.state.read_text())
+        state["releases"]["v0.64.1"]["draft"] = False
+        self.state.write_text(json.dumps(state))
+        run, _ = self.run_release("0.64.1", build=False)
+        self.assertNotEqual(run.returncode, 0, run.stdout)
+        self.assertIn("isn't publicly downloadable", run.stderr)
+        self.assertEqual(self.origin("v0"), self.commits["0.64.0"])
 
     def test_beta_never_moves_v0(self):
         run, state = self.run_release("0.65.0b3")
@@ -265,6 +334,16 @@ class WorkflowTests(unittest.TestCase):
     def test_an_existing_tag_is_built_from_the_tag(self):
         self.assertIn('git checkout -q "${TAG}^{commit}"', self.text)
         self.assertNotIn("nothing to release", self.text)
+
+    def test_release_sh_verifies_the_public_url_the_hub_pins(self):
+        sh = RELEASE_SH.read_text()
+        self.assertIn("DOWNLOAD_BASE:-https://github.com/${GITHUB_REPOSITORY}/releases/download}", sh)
+        self.assertIn('"$base/$TAG/$name"', sh)
+        # Unauthenticated: not through gh, no token header.
+        self.assertNotIn("gh release download", sh)
+        self.assertNotIn("Authorization", sh)
+        self.assertLess(sh.index("--draft=false"), sh.index("curl "))
+        self.assertLess(sh.index("curl "), sh.index('git push -f origin "refs/tags/$MAJOR"'))
 
 
 if __name__ == "__main__":
