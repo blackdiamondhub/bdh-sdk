@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.64.1 (2026-12-07)
+
+CI-only maintenance release on `release/0.64` so `v0` (and every app's
+`app-ci.yml@v0`) picks it up; no runtime or library changes.
+
+- `app-ci.yml` installs exactly the bdh-sdk the checked-out hub pins in its
+  `requirements.txt` when `sdk_ref` is empty, which is now the default (was
+  `v0`). It used to install `v0` over the hub's pin, so when hub main moved to
+  0.65.0b3 every app on the defaults failed with `ImportError: cannot import
+  name 'TEXT'` (BlackDiamondHub#549).
+- An explicit `sdk_ref` older than the hub's pin fails in a new `sdk` job with
+  a message saying what to change, instead of deep in the hub. Apps that set
+  `sdk_ref: v0` should drop the line.
+- stack-e2e gets the same default: an empty `sdk_ref` uses the SDK of the
+  stack's pinned hub.
+- New CI job `app-ci-defaults`: a scaffold app through `app-ci.yml` on its
+  default inputs against hub main (input `scaffold`, for bdh-sdk's own CI).
+
 ## 0.64.0 (2026-12-06)
 
 Promotes 0.64.0b4 to stable with no code changes (soaked on Mercer Island

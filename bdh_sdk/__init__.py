@@ -49,7 +49,7 @@ from .provides import (
     Stat,
 )
 
-__version__ = "0.64.0"
+__version__ = "0.64.1"
 
 __all__ = [
     "__version__",
