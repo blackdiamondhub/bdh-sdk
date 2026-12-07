@@ -273,6 +273,34 @@ class Action:
     icon: str  # Font Awesome classes, e.g. "fa-solid fa-pause"
     label: str = ""  # accessible name; the button shows only the icon
     primary: bool = False  # drawn in the accent colour
+    # Drawn but not pressable (e.g. volume up at a limit); the hub refuses it.
+    # Presentation only: the app's handler must still enforce its own limits.
+    disabled: bool = False
+
+
+# A row's stepper readout is at most this many characters ("Max 27%").
+STEPPER_TEXT_MAX = 8
+# A row with a stepper has at most this many regular actions beside it.
+STEPPER_MAX_ACTIONS = 2
+
+
+@dataclass(frozen=True)
+class Stepper:
+    """A ``[down] text [up]`` control on a status row's second line.
+
+    For a small relative change, e.g. volume in 5% steps. ``text`` is the
+    value as the app last read it ("35%", "Max 27%"; at most
+    :data:`STEPPER_TEXT_MAX` characters). ``down`` and ``up`` reach
+    ``run_action`` like row actions, but only from the homepage: the
+    assistant and MCP never get them as tools. A row with a stepper may have
+    at most :data:`STEPPER_MAX_ACTIONS` regular actions. A stepper that
+    breaks a rule is dropped and its row is kept.
+    """
+
+    down: Action
+    up: Action
+    text: str
+    icon: str = ""  # optional Font Awesome glyph before the text
 
 
 @dataclass(frozen=True)
@@ -292,6 +320,8 @@ class StatusRow:
     dimmed: bool = False
     actions: tuple[Action, ...] = ()
     ends_at: float | None = None
+    # Drawn on a second line under the row; homepage only (see Stepper).
+    stepper: Stepper | None = None
 
 
 @dataclass(frozen=True)
@@ -316,6 +346,10 @@ class Status:
     refresh: int | None = None
     ends_at: float | None = None
     readings: tuple["Reading", ...] = ()
+    # False when the app couldn't read its source just now and built this
+    # status from older or partial data. The homepage then doesn't take it
+    # as confirming a button press.
+    fresh: bool = True
 
 
 @dataclass(frozen=True)
@@ -628,7 +662,9 @@ class PluginSpec:
     - ``run_action``: ``(row_id, action_id) -> str | None``. Runs a button
       from the app's current ``Status``; ``row_id`` is ``""`` for a
       tile-wide action. The hub has already checked the status offers it.
-      Accepts an optional ``mode`` argument like ``status``.
+      Accepts an optional ``mode`` argument like ``status``. Stepper ids
+      arrive only from the homepage; disabled actions never arrive. Both
+      are presentation: check limits again in the handler.
     - ``websocket_routes``: a list of Channels URL patterns (e.g.
       ``"myapp.routing.websocket_urlpatterns"``). Imported by the ASGI
       application after Django is set up and mounted under the shared

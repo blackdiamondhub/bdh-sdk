@@ -9,8 +9,9 @@ import subprocess
 import sys
 import time
 
-__all__ = ["ExecuteHarness", "FakeAppliances", "FakeBroker", "PluginImportError", "VendorDouble",
-           "assert_plugin_importable", "install_fake_appliances", "load_seam_vectors", "probe_plugin_import"]
+__all__ = ["ExecuteHarness", "FakeAppliances", "FakeBroker", "PluginImportError", "StatusDropped", "VendorDouble",
+           "assert_plugin_importable", "install_fake_appliances", "load_seam_vectors", "probe_plugin_import",
+           "status_wire"]
 
 _APPLIANCE_FAKES = frozenset({"ExecuteHarness", "FakeAppliances", "FakeHubError", "VendorDouble",
                               "install_fake_appliances", "load_seam_vectors", "run_seam_vector"})
@@ -133,6 +134,28 @@ def _wire_render(r):
         return None
     return {"observed_at": r["observed_at"].isoformat(), "received_at": r["received_at"].isoformat(),
             "eligible": r.get("eligible", True), "data": dict(r["data"])}
+
+
+class StatusDropped(AssertionError):
+    """``status_wire`` found a row, action or stepper the hub would never see."""
+
+
+def status_wire(status):
+    """The wire dict the hub gets for ``status``; raises if anything was dropped.
+
+    The runtime quietly leaves out rows, actions and steppers that break the
+    status rules (a bad id, a non-bool flag, a stepper over budget) and only
+    logs a warning, so a tile can lose its buttons with no test failing. Use
+    this in app tests instead of building the status and hoping. Raises
+    :class:`StatusDropped` (an ``AssertionError``) naming what was dropped.
+    """
+    from .hooks import status_value
+
+    dropped = []
+    value = status_value(status, dropped)
+    if dropped:
+        raise StatusDropped("status would drop: " + ", ".join(f"{k} {v!r}" for k, v in dropped))
+    return value
 
 
 def _utcnow():
