@@ -202,7 +202,8 @@ spec = PluginSpec(
 )
 ```
 
-Types are `BOOL`, `INT` (optional `minimum`/`maximum`), `STR`, `CHOICE`
+Types are `BOOL`, `INT` (optional `minimum`/`maximum`), `STR`, `TEXT` (see
+below), `CHOICE`
 (`choices` of values or `(value, label)` pairs), `MULTI` (a list of values
 picked from `choices`, drawn as checkboxes), `TIME` (`"HH:MM"`) and `SECRET`
 (see [Secrets](#secrets)). For
@@ -217,6 +218,46 @@ or comma-separated text; read it with `app_setting(..., cast=as_list)`
 for the form. Saved values win over the environment, so keep reading them
 with `app_setting`. Passwords, API keys and tokens are `SECRET` settings,
 read with `bdh_sdk.secrets.get`, never `app_setting`.
+
+`TEXT` is one paragraph of plain text (a description, a note for the
+assistant): the hub draws a field that grows to fit, with a character
+counter, and refuses a value that is too long when it saves.
+
+```python
+from bdh_sdk.plugins import TEXT
+from bdh_sdk.settings import app_setting, normalize_text
+
+Setting("site_description", "About this place", TEXT, default="", max_length=300,
+        placeholder="e.g. A ski-in, ski-out vacation home.", site_facts_note=True,
+        help="...")
+
+about = normalize_text(app_setting("voice", "site_description", ""), 300) or ""
+```
+
+- `max_length` is required (a whole number from 1 to 2000); `placeholder`
+  is optional (one line, at most 120 characters). A `TEXT` setting with
+  missing or malformed bounds fails when the spec is built, so the app
+  fails in CI, never falling back to an unbounded `STR`.
+- `bdh_sdk.settings.normalize_text(value, max_length)` is the one rule, used
+  by the hub before it saves and by the app when it reads: a non-`str` is
+  invalid; CR, LF, TAB, VT, FF, U+0085, U+2028 and U+2029 become spaces; other
+  control characters (Cc) and the bidi controls U+202A-U+202E,
+  U+2066-U+2069, U+200E, U+200F and U+061C are removed (other format
+  characters such as ZWJ stay); runs of whitespace become one space and the
+  ends are trimmed; then more than `max_length` code points is invalid
+  (`None`). No NFC and no truncation. Read the value back through it, since
+  stored values, the environment and defaults reach the app unchecked.
+- The Settings page counter (`bdh/textsetting.js`, served by the hub as
+  `sdk/bdh/textsetting.js`) follows the same rules; both are tested against
+  `bdh_sdk/text_vectors.json`. The server stays the authority.
+- `site_facts_note=True` asks the hub to show under the field what it
+  already tells apps about the place (its name and General -> City), so the
+  admin doesn't repeat them. Any setting may set it; it needs no permission.
+- A hub older than 0.65.0b3 drops a `TEXT` row from the page (it can't be
+  shown or written), so the app reads its fallback. Require
+  `bdh-sdk>=0.65.0b3` in the app so the catalog keeps it off older hubs.
+- Saved values reach the app through the broker lookup, which caches for
+  5 seconds (`bdh_sdk.rpc.SettingsLookup`), plus whatever the app caches.
 
 For anything a flat list can't hold (say, a list of calendar feeds), the
 app can draw its own pages and list them in `settings_pages`; the hub links

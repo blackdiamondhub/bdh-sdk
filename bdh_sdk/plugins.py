@@ -309,7 +309,10 @@ CHOICE = "choice"
 TIME = "time"  # "HH:MM", 24-hour
 MULTI = "multi"  # a list of values picked from the choices (checkboxes)
 SECRET = "secret"  # write-only; stored encrypted, read with bdh_sdk.secrets.get
-SETTING_TYPES = frozenset({BOOL, INT, STR, CHOICE, TIME, MULTI, SECRET})
+TEXT = "text"  # one paragraph of plain text with a required max_length (bdh_sdk.settings.normalize_text)
+SETTING_TYPES = frozenset({BOOL, INT, STR, CHOICE, TIME, MULTI, SECRET, TEXT})
+TEXT_MAX_LENGTH = 2000  # the largest max_length a text setting may declare
+PLACEHOLDER_MAX = 120  # the longest placeholder a text setting may declare
 
 
 def _call(path):
@@ -363,6 +366,18 @@ class Setting:
     so a device that is offline right now stays picked.
     ``minimum``/``maximum`` bound ``int`` settings; ``unit`` is shown after
     the input (e.g. "min").
+
+    ``type=TEXT`` is one paragraph of plain text, drawn as a field that grows
+    to fit with a character counter. It needs ``max_length`` (an ``int`` from
+    1 to ``TEXT_MAX_LENGTH``) and may have a ``placeholder`` (one clean line
+    of at most ``PLACEHOLDER_MAX`` characters). The value is stored as
+    :func:`bdh_sdk.settings.normalize_text` returns it; read it back through
+    ``normalize_text`` too. ``max_length`` and ``placeholder`` belong only to
+    ``text`` settings.
+
+    ``site_facts_note=True`` asks the hub to show, under the field, what the
+    hub already tells apps about the place (its name and General -> City),
+    so the admin doesn't repeat them.
     """
 
     key: str
@@ -375,6 +390,9 @@ class Setting:
     minimum: int | None = None
     maximum: int | None = None
     unit: str = ""
+    max_length: int | None = None
+    placeholder: str = ""
+    site_facts_note: bool = False
 
     def __post_init__(self):
         if self.type not in SETTING_TYPES:
@@ -383,6 +401,26 @@ class Setting:
             raise ValueError(f"{self.type} setting {self.key!r} needs choices or choices_from")
         if self.type == SECRET and self.default is not None:
             raise ValueError(f"secret setting {self.key!r} can't have a default")
+        if type(self.site_facts_note) is not bool:
+            raise ValueError(f"setting {self.key!r}: site_facts_note must be True or False")
+        if self.type == TEXT:
+            self._check_text()
+        elif self.max_length is not None or self.placeholder != "":
+            raise ValueError(f"setting {self.key!r}: max_length and placeholder are only for text settings")
+
+    def _check_text(self):
+        from .settings import normalize_text
+
+        n = self.max_length
+        if type(n) is not int or not 1 <= n <= TEXT_MAX_LENGTH:
+            raise ValueError(f"text setting {self.key!r} needs max_length, a whole number "
+                             f"from 1 to {TEXT_MAX_LENGTH}")
+        if type(self.placeholder) is not str or normalize_text(self.placeholder, PLACEHOLDER_MAX) != self.placeholder:
+            raise ValueError(f"text setting {self.key!r}: placeholder must be one clean line of at most "
+                             f"{PLACEHOLDER_MAX} characters")
+        if self.default is not None and normalize_text(self.default, n) != self.default:
+            raise ValueError(f"text setting {self.key!r}: default must be text that is already normalised "
+                             f"and at most {n} characters")
 
     @property
     def options(self) -> tuple:
@@ -432,6 +470,15 @@ class Setting:
             if len(value) > 8192:
                 raise ValueError("Too long.")
             return value
+        if self.type == TEXT:
+            from .settings import clean_text
+
+            text = clean_text(raw)
+            if text is None:
+                raise ValueError("Must be text.")
+            if len(text) > self.max_length:
+                raise ValueError(f"Too long: {len(text)} characters, {self.max_length} at most.")
+            return text
         text = str(raw).strip()
         if self.type == CHOICE:
             for value, _label in self.options:

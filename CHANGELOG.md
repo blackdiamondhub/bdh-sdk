@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.65.0b3 (2026-12-06)
+
+- Settings: a `text` setting type (`bdh_sdk.plugins.TEXT`) for one paragraph
+  of plain text, with a required `max_length` (1-2000) and an optional
+  `placeholder` (blackdiamondhub/bdh-app-voice#41). A `text` row with missing
+  or malformed bounds raises when the spec is built; `max_length` and
+  `placeholder` on any other type raise too.
+- `bdh_sdk.settings.normalize_text(value, max_length)` (and `clean_text`):
+  the one normalisation rule, used by `Setting.parse` for `text` rows ("Too
+  long: 328 characters, 300 at most.", "Must be text.") and by apps when
+  they read the value back.
+- `Setting(site_facts_note=True)`: asks the hub to show what it already
+  tells apps about the place under the field. Default off.
+- Manifest (`/_bdh/manifest`): `text` rows carry `max_length` and
+  `placeholder`; a row with the note carries `site_facts_note: true`. Rows
+  of the other types are byte-identical to 0.65.0b2. A hub without `text`
+  support drops the row.
+- `bdh/textsetting.js`: the Settings page counter (ES5), with
+  `bdh_sdk/text_vectors.json` shared by the Python and browser parity tests.
+- App image builds (`builder/app_artifacts.sh`, used by `app-ci.yml` and
+  `app-release.yml`) pick the runtime base the catalog will build on: a
+  pre-release app version locks and smoke-tests on
+  `bdh-app-runtime:hub-api-<N>-beta` (falling back to `hub-api-<N>` while it
+  doesn't exist), a final one on `hub-api-<N>`. Before, both always used
+  the stable base, so a beta app needing a beta SDK couldn't be released.
+  New `runtime_channel` input (`auto`, `stable`, `beta`); the base used is
+  written to `base.txt` and shown in the job summary.
+
 ## 0.65.0b2 (2026-12-06)
 
 - Settings: an opt-in wide layout for table-heavy pages (#100, UI rule 45).

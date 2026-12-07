@@ -1,5 +1,8 @@
 import importlib.util
 import json
+import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -159,3 +162,63 @@ class ReleaseVersionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(shutil.which("bash"), "needs bash")
+class RuntimeBaseTests(unittest.TestCase):
+    """app_artifacts.sh locks and smoke-tests on the base the catalog will build on."""
+
+    def run_script(self, version, beta_exists=True, channel=None):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        bindir = Path(tmp) / "bin"
+        bindir.mkdir()
+        log = Path(tmp) / "docker.log"
+        fake = bindir / "docker"
+        fake.write_text(
+            "#!/bin/sh\n"
+            f'echo "$*" >> "{log}"\n'
+            'case "$*" in\n'
+            f'  "pull -q "*-beta) {"exit 0" if beta_exists else "exit 1"} ;;\n'
+            '  "pull -q "*) exit 0 ;;\n'
+            '  "image inspect "*) echo "${@: -1}@sha256:abc" | sed "s/:hub-api/-pinned:hub-api/" ;;\n'
+            "esac\n")
+        fake.chmod(0o755)
+        (Path(tmp) / "pyproject.toml").write_text(f'[project]\nname = "x"\nversion = "{version}"\n')
+        env = {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}", "BDH_BASE_ONLY": "1"}
+        env.pop("BDH_RUNTIME_CHANNEL", None)
+        if channel:
+            env["BDH_RUNTIME_CHANNEL"] = channel
+        proc = subprocess.run(["bash", str(ROOT / "builder" / "app_artifacts.sh"), "x.whl",
+                               str(Path(tmp) / "pyproject.toml"), str(Path(tmp) / "out")],
+                              capture_output=True, text=True, env=env)
+        return proc, (log.read_text() if log.exists() else "")
+
+    def base(self, proc):
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return [line for line in proc.stdout.splitlines() if line.startswith("base: ")][0][6:]
+
+    def test_final_version_uses_the_stable_base(self):
+        proc, log = self.run_script("1.2.0")
+        self.assertIn("hub-api-2@sha256", self.base(proc))
+        self.assertNotIn("-beta", self.base(proc))
+        self.assertNotIn("-beta", log)
+
+    def test_beta_version_uses_the_beta_base(self):
+        for version in ("0.3.0b18", "1.0.0rc1", "2.0.0a1"):
+            with self.subTest(version):
+                proc, _log = self.run_script(version)
+                self.assertIn("hub-api-2-beta@sha256", self.base(proc))
+
+    def test_beta_falls_back_while_the_beta_tag_is_missing(self):
+        proc, _log = self.run_script("0.3.0b18", beta_exists=False)
+        self.assertNotIn("-beta", self.base(proc))
+        self.assertIn("not found", proc.stderr)
+
+    def test_channel_can_be_chosen(self):
+        proc, _log = self.run_script("0.3.0b18", channel="stable")
+        self.assertNotIn("-beta", self.base(proc))
+        proc, _log = self.run_script("1.2.0", channel="beta")
+        self.assertIn("hub-api-2-beta", self.base(proc))
+        proc, _log = self.run_script("1.2.0", channel="nightly")
+        self.assertEqual(proc.returncode, 2)
