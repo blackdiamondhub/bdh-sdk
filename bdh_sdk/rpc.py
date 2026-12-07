@@ -54,6 +54,10 @@ _READ_OPS = frozenset({
     "displays.status", "stays.current", "tools.list", "assistant.status",
 })
 _RETRY_STATUS = frozenset({502, 503, 504})
+# The op :func:`announce` sends: a read of the app's own state keys, served by
+# every hub to every app with no grant. (Not ``hub.brand``: hubs up to the one
+# that fixed it answer that with a 500.)
+ANNOUNCE_OP = "state.keys"
 
 
 class BrokerError(Exception):
@@ -665,15 +669,17 @@ def install(rpc_client=None):
 
 
 def announce():
-    """Tell the hub this container is up: one cheap read (``hub.brand``, which
-    every hub serves to every app) on the background thread. The hub sees
-    this container's own token on it, which is what lets an update's new
-    Home Assistant access start without waiting for the app's first real
-    call. Never raises; does nothing when the broker isn't installed."""
+    """Tell the hub this container is up: one cheap read of the app's own
+    state keys (:data:`ANNOUNCE_OP` for ``BDH_APP_ID``, which every hub serves
+    to every app for its own data, with no grant) on the background thread.
+    The hub sees this container's own token on it, which is what lets an
+    update's new Home Assistant access start without waiting for the app's
+    first real call. Never raises; does nothing when the broker isn't
+    installed."""
     with _lock:
         bg = _background
     if bg is not None:
-        bg.send("hub.brand", {})
+        bg.send(ANNOUNCE_OP, {"app": os.environ.get(APP_ENV, "")})
 
 
 def uninstall():

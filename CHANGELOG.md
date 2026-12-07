@@ -49,8 +49,9 @@ Includes everything in 0.65.0b3 below.
 - `FakeBroker` enforces scoped grants like the hub: `pick()` plays the
   admin's picks, `ha_legacy_ok = False` plays a hub that refuses legacy
   grants, and refusals carry `reason`/`entity_name`.
-- The runtime announces its container to the hub at startup (one
-  `hub.brand` read), so after an update the hub settles the app's Home
+- The runtime announces its container to the hub at startup (one read of
+  its own state keys, `state.keys`, which needs no grant; not `hub.brand`,
+  which hubs answered with a 500), so after an update the hub settles the app's Home
   Assistant access without waiting for its first real call.
 
 ## 0.65.0b3 (2026-12-06)

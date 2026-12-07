@@ -645,12 +645,33 @@ class AnnounceTests(unittest.TestCase):
         self.broker = FakeBroker().start()
         self.addCleanup(self.broker.stop)
         self.addCleanup(rpc.uninstall)
+        env = mock.patch.dict(os.environ, {rpc.APP_ENV: self.broker.app_id})
+        env.start()
+        self.addCleanup(env.stop)
 
     def test_announce_sends_one_cheap_read_with_the_token(self):
         rpc.install(rpc.Client(self.broker.url, self.broker.token, retries=0))
         rpc.announce()
         self.assertTrue(rpc.flush())
-        self.assertEqual(self.broker.ops("hub.brand"), [{}])
+        self.assertEqual(self.broker.ops(rpc.ANNOUNCE_OP), [{"app": self.broker.app_id}])
+
+    def test_announce_uses_a_grant_free_read_every_hub_serves(self):
+        # The startup announce goes to every hub an app may meet, so it must be
+        # a read (safe to repeat), need no grant, and be an op hubs have always
+        # answered cleanly. hub.brand isn't: older hubs answer it with a 500.
+        from bdh_sdk import testing
+
+        self.assertIn(rpc.ANNOUNCE_OP, rpc._READ_OPS)
+        self.assertNotEqual(rpc.ANNOUNCE_OP, "hub.brand")
+        self.assertIn(testing.PERMISSION_RULES[rpc.ANNOUNCE_OP], (testing._own_app, testing._anyone))
+        # An app with no grants at all: the hub's own rules accept it, so nothing is logged.
+        broker = FakeBroker(grants=(), permissions=[]).start()
+        self.addCleanup(broker.stop)
+        rpc.install(rpc.Client(broker.url, broker.token, retries=0))
+        with self.assertNoLogs("bdh_sdk.rpc", "WARNING"):
+            rpc.announce()
+            self.assertTrue(rpc.flush())
+        self.assertEqual(len(broker.ops(rpc.ANNOUNCE_OP)), 1)
 
     def test_announce_without_a_broker_does_nothing(self):
         rpc.uninstall()
@@ -661,7 +682,7 @@ class AnnounceTests(unittest.TestCase):
 
         def refuse(payload):
             raise FakeBroker.Error("not_found", status=404)
-        self.broker.on("hub.brand", refuse)
+        self.broker.on(rpc.ANNOUNCE_OP, refuse)
         with self.assertLogs("bdh_sdk.rpc", "WARNING"):
             rpc.announce()
             self.assertTrue(rpc.flush())
@@ -680,9 +701,9 @@ class AnnounceTests(unittest.TestCase):
         with mock.patch.dict(os.environ, env):
             headless.setup(types.SimpleNamespace(app="json", startup=""))
             self.assertTrue(rpc.flush())
-            self.assertEqual(len(self.broker.ops("hub.brand")), 1)
+            self.assertEqual(len(self.broker.ops(rpc.ANNOUNCE_OP)), 1)
             rpc.uninstall()
             with mock.patch("django.setup"):
                 runtime.setup()
             self.assertTrue(rpc.flush())
-            self.assertEqual(len(self.broker.ops("hub.brand")), 2)
+            self.assertEqual(len(self.broker.ops(rpc.ANNOUNCE_OP)), 2)
