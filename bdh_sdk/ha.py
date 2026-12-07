@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import time
 from urllib.parse import urljoin
 
 from .settings import _django_settings
@@ -117,8 +118,21 @@ def _headers(token):
     }
 
 
-def _kw(instance):
-    return {} if instance is None else {"instance": instance}
+def _kw(instance, deadline=None):
+    kw = {} if instance is None else {"instance": instance}
+    if deadline is not None:
+        kw["deadline"] = deadline
+    return kw
+
+
+def _timeout(deadline):
+    """Per-request timeout: :data:`TIMEOUT`, or less when ``deadline`` is near."""
+    if deadline is None:
+        return TIMEOUT
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise HAError("deadline passed")
+    return min(TIMEOUT, remaining)
 
 
 def instances():
@@ -129,20 +143,25 @@ def instances():
     return (_provider or _EnvProvider()).instances()
 
 
-def get_entity_state(entity_id, instance=None):
-    """State dict (``entity_id``, ``state``, ``attributes``) or None on failure."""
+def get_entity_state(entity_id, instance=None, *, deadline=None):
+    """State dict (``entity_id``, ``state``, ``attributes``) or None on failure.
+
+    ``deadline`` (a ``time.monotonic()`` value) bounds the call, here and in
+    the other helpers that take it.
+    """
     if _backend is not None:
-        return _backend.get_entity_state(entity_id, **_kw(instance))
+        return _backend.get_entity_state(entity_id, **_kw(instance, deadline))
     import requests
 
     try:
         base, token = _conn(instance)
+        timeout = _timeout(deadline)
     except HAError as exc:
         logger.error("%s", exc)
         return None
     url = urljoin(base, f"/api/states/{entity_id}")
     try:
-        resp = requests.get(url, headers=_headers(token), timeout=TIMEOUT)
+        resp = requests.get(url, headers=_headers(token), timeout=timeout)
         if resp.status_code == 200:
             return resp.json()
         logger.warning("HA returned %s for %s", resp.status_code, entity_id)
@@ -218,7 +237,8 @@ def get_history(entity_ids, start, end=None, instance=None):
     return {}
 
 
-def call_service(domain, service, entity_id, extra_data=None, instance=None, path=None):
+def call_service(domain, service, entity_id, extra_data=None, instance=None, path=None,
+                 *, deadline=None):
     """Call ``domain.service`` on ``entity_id``. Returns (success, error or None).
 
     Pass ``entity_id=None`` for services that take no entity (e.g. ``notify``).
@@ -229,16 +249,21 @@ def call_service(domain, service, entity_id, extra_data=None, instance=None, pat
     :class:`bdh_sdk.rpc.PermissionDenied` with ``reason`` and ``entity_name``.
     ``path`` names the app feature making the call (one of its manifest
     ``ha_paths``) so the admin can see each was exercised.
+
+    A refusal by Home Assistant reads ``"HA returned <status>: ..."``; any
+    other error means the outcome is unknown (the call may still apply).
     """
     if _backend is not None:
         if path is not None:
             return _backend.call_service(domain, service, entity_id, extra_data, path=path,
-                                         **_kw(instance))
-        return _backend.call_service(domain, service, entity_id, extra_data, **_kw(instance))
+                                         **_kw(instance, deadline))
+        return _backend.call_service(domain, service, entity_id, extra_data,
+                                     **_kw(instance, deadline))
     import requests
 
     try:
         base, token = _conn(instance)
+        timeout = _timeout(deadline)
     except HAError as exc:
         return False, str(exc)
     url = urljoin(base, f"/api/services/{domain}/{service}")
@@ -246,7 +271,7 @@ def call_service(domain, service, entity_id, extra_data=None, instance=None, pat
     if extra_data:
         payload.update(extra_data)
     try:
-        resp = requests.post(url, headers=_headers(token), json=payload, timeout=TIMEOUT)
+        resp = requests.post(url, headers=_headers(token), json=payload, timeout=timeout)
         if resp.status_code == 200:
             return True, None
         msg = f"HA returned {resp.status_code}: {resp.text[:200]}"
@@ -376,16 +401,17 @@ def tts_audio_url(base, path):
     return url
 
 
-def get_all_states(instance=None):
+def get_all_states(instance=None, *, deadline=None):
     """Every entity state of one instance as a list. Raises HAError on failure."""
     if _backend is not None:
-        return _backend.get_all_states(**_kw(instance))
+        return _backend.get_all_states(**_kw(instance, deadline))
     import requests
 
     base, token = _conn(instance)
     url = urljoin(base, "/api/states")
+    timeout = _timeout(deadline)
     try:
-        resp = requests.get(url, headers=_headers(token), timeout=TIMEOUT)
+        resp = requests.get(url, headers=_headers(token), timeout=timeout)
     except requests.RequestException as exc:
         raise HAError(f"states fetch failed: {exc}") from exc
     if resp.status_code != 200:

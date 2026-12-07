@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.65.0b5 (2026-12-06)
+
+Includes everything in 0.65.0b4 below.
+
+Homepage row steppers (blackdiamondhub/bdh-sdk#117, bdh-app-speakers#22).
+
+- `Stepper(down, up, text, icon="")` and `StatusRow.stepper`: a
+  `[down] text [up]` control on a second line under a status row, e.g.
+  volume in 5% steps. `text` is at most `STEPPER_TEXT_MAX` (8) characters;
+  a row with a stepper has at most `STEPPER_MAX_ACTIONS` (2) actions; the
+  two ids are slugs distinct from each other and from the row's actions.
+  A stepper that breaks a rule is dropped and its row is kept. Stepper ids
+  reach `run_action` only from the homepage, never from the assistant.
+- `Action.disabled`: drawn but not pressable; the hub refuses it. On the
+  wire `"disabled": true` appears only when set, so existing statuses are
+  byte-identical.
+- `Status.fresh` (default True): False tells the homepage the status was
+  built from older or partial data (`"fresh": false` on the wire).
+- `bdh_sdk.hooks.clean_action(d)` / `clean_stepper(d, row_action_ids)`: the
+  wire rules, shared as test vectors with the hub. Flags must be real bools
+  (no coercion): an action with `primary=1` is now dropped.
+- `bdh_sdk.testing.status_wire(status)`: the wire dict, raising
+  `StatusDropped` when a row, action or stepper would be left out (the
+  class of bug behind bdh-app-speakers#22, where every row was dropped).
+- `bdh_sdk.settings.strict(deadline=None)`: inside it saved settings are
+  read from the hub now (`SettingsLookup.fresh`), and a failure raises
+  `SettingsUnavailable` instead of using a cached value.
+- `rpc.Client.call(..., deadline=)` and `deadline=` on `ha.get_entity_state`,
+  `ha.call_service` and `ha.get_all_states`: one monotonic deadline for the
+  whole call, retries included; a reply still arriving at the deadline is
+  cut off. Writes are still never retried. `AppState.get(key, default,
+  deadline=)` passes it to the broker state read.
+
 ## 0.65.0b4 (2026-12-06)
 
 Includes everything in 0.65.0b3 below.
