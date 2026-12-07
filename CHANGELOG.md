@@ -2,6 +2,8 @@
 
 ## 0.65.0b5 (2026-12-06)
 
+Includes everything in 0.65.0b4 below.
+
 Homepage row steppers (blackdiamondhub/bdh-sdk#117, bdh-app-speakers#22).
 
 - `Stepper(down, up, text, icon="")` and `StatusRow.stepper`: a
@@ -28,7 +30,8 @@ Homepage row steppers (blackdiamondhub/bdh-sdk#117, bdh-app-speakers#22).
 - `rpc.Client.call(..., deadline=)` and `deadline=` on `ha.get_entity_state`,
   `ha.call_service` and `ha.get_all_states`: one monotonic deadline for the
   whole call, retries included; a reply still arriving at the deadline is
-  cut off. Writes are still never retried.
+  cut off. Writes are still never retried. `AppState.get(key, default,
+  deadline=)` passes it to the broker state read.
 
 ## 0.65.0b4 (2026-12-06)
 

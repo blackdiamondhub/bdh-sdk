@@ -290,6 +290,20 @@ class DeadlineTests(unittest.TestCase):
         ha.get_entity_state("media_player.k")
         self.assertNotIn("deadline", client.call.call_args.kwargs)
 
+    def test_app_state_passes_the_deadline(self):
+        from bdh_sdk import storage
+
+        client = mock.Mock()
+        client.call.return_value = {"found": True, "value": 5}
+        storage.set_state_backend(rpc.StateBackend(client))
+        self.addCleanup(storage.set_state_backend, None)
+        self.assertEqual(storage.app_state("speakers").get("k", deadline=9.0), 5)
+        self.assertEqual(client.call.call_args.kwargs["deadline"], 9.0)
+        storage.app_state("speakers").get("k")
+        self.assertNotIn("deadline", client.call.call_args.kwargs)
+        storage.set_state_backend(None)  # memory backend ignores it
+        self.assertEqual(storage.app_state("speakers").get("k", 1, deadline=9.0), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

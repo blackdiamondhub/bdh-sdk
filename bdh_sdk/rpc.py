@@ -429,11 +429,14 @@ class SettingsLookup:
 class StateBackend:
     """``storage.set_state_backend`` backend backed by the broker."""
 
+    takes_deadline = True  # AppState.get(..., deadline=) reaches get()
+
     def __init__(self, client):
         self.client = client
 
-    def get(self, app_id, key):
-        res = self.client.call("state.get", {"app": app_id, "key": key})
+    def get(self, app_id, key, deadline=None):
+        kw = {} if deadline is None else {"deadline": deadline}
+        res = self.client.call("state.get", {"app": app_id, "key": key}, **kw)
         if not res.get("found"):
             raise KeyError(key)
         return res.get("value")
