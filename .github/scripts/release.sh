@@ -3,15 +3,17 @@
 # published, and only then move the major tag ($MAJOR, e.g. v0).
 #
 # Safe to rerun: it finishes whatever an earlier run left undone. A tag with
-# no release gets its release, a release missing an asset gets the asset, and
-# $MAJOR moves only once the release has both verified assets. Apps reference
+# no release gets its release, a release missing an asset gets the asset, a
+# draft gets published, and $MAJOR moves only once both assets download from
+# the public release URL and verify. Apps reference
 # app-ci.yml@v0, and the hub pins the release wheel URL, so v0 must never
 # point at a version whose wheel isn't downloadable.
 #
 # Env: VERSION TAG MAJOR PRERELEASE (true|false), DIST (default dist; must
 # hold the built wheel and sdist whenever an asset still has to be uploaded),
 # SCRIPTS (where newest_stable.py is; default .github/scripts),
-# GITHUB_REPOSITORY. Uses git (origin) and gh.
+# GITHUB_REPOSITORY, DOWNLOAD_BASE (tests only; default the public
+# https://github.com/<repo>/releases/download). Uses git (origin), gh and curl.
 set -euo pipefail
 : "${VERSION:?}" "${TAG:?}" "${MAJOR:?}" "${PRERELEASE:?}"
 DIST=${DIST:-dist}
@@ -78,15 +80,28 @@ else
   say "created release $TAG"
 fi
 
-# 3. Verify what's published: both assets download, the wheel is a valid zip
-# for this version, the sdist a valid tarball, and anything this run uploaded
-# is byte-for-byte what it built.
+# 3. Published, not a draft. gh release create makes a draft, uploads, then
+# publishes; a run that died in between leaves a draft whose assets only an
+# authenticated API call can see, so pip and the hub's pinned URL get a 404.
+draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+if [ "$draft" = "true" ]; then
+  gh release edit "$TAG" --draft=false || die "can't publish the draft release $TAG"
+  say "published the draft release $TAG"
+  draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+fi
+[ "$draft" = "false" ] || die "$TAG is still a draft (isDraft=$draft)"
+
+# 4. Verify what the world sees: both assets download from the public,
+# unauthenticated release URL (the one the hub pins), the wheel is a valid
+# zip for this version, the sdist a valid tarball, and anything this run
+# uploaded is byte-for-byte what it built.
+base=${DOWNLOAD_BASE:-https://github.com/${GITHUB_REPOSITORY}/releases/download}
 check=$(mktemp -d)
 trap 'rm -rf "$check"' EXIT
-gh release download "$TAG" --dir "$check" --pattern "$wheel_name" --pattern "$sdist_name" \
-  || die "can't download the assets of $TAG"
 for name in "$wheel_name" "$sdist_name"; do
-  [ -s "$check/$name" ] || die "$TAG has no $name after publishing"
+  curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "$check/$name" "$base/$TAG/$name" \
+    || die "$base/$TAG/$name isn't publicly downloadable"
+  [ -s "$check/$name" ] || die "$base/$TAG/$name is empty"
 done
 python3 - "$check/$wheel_name" "$VERSION" <<'PY' || die "$wheel_name on $TAG isn't a valid bdh-sdk $VERSION wheel"
 import sys, zipfile
@@ -101,9 +116,9 @@ tar -tzf "$check/$sdist_name" >/dev/null || die "$sdist_name on $TAG isn't a val
 for name in ${uploaded[@]+"${uploaded[@]}"}; do
   cmp -s "$DIST/$name" "$check/$name" || die "$name on $TAG differs from the one this run uploaded"
 done
-say "verified $wheel_name and $sdist_name on $TAG"
+say "verified $wheel_name and $sdist_name at $base/$TAG"
 
-# 4. Only now the major tag. Betas don't move it; an app opts in with
+# 5. Only now the major tag. Betas don't move it; an app opts in with
 # sdk_ref: v<beta>. Nor does a maintenance release older than the newest
 # stable one (0.63.1 after 0.64.0): it never moves backwards.
 if [ "$PRERELEASE" = "true" ]; then
