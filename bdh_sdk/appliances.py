@@ -1,13 +1,25 @@
 """Appliances: connectors that read vendor devices and say what their data means.
 
-A *connector* is an app with ``kind="connector"`` that knows one vendor or
-model family (say a Rheem heat pump water heater). The hub owns the device
-connection and the admin-approved mapping; the connector only decodes::
+A *connector* is an app with a ``connector`` module that knows one vendor or
+model family. It gets its data one of two ways (``PluginSpec.sources``):
+
+- ``bridge``: the hub owns the device link and the admin-approved mapping;
+  the connector only decodes (below).
+- ``self``: the connector talks to its vendor itself. It proposes the
+  devices it finds with :func:`register`, pushes values with :func:`report`
+  once an admin has connected them, and carries out hub commands in
+  ``execute(appliance, command)``, calling :func:`preflight` right before
+  its one vendor write (``docs/appliance-seam.md`` S4). Other apps read and
+  command appliances through :data:`client`, a command with a principal
+  ticket (:func:`ticket`). ``python -m bdh_sdk.scaffold <id> <dir>
+  --connector`` writes a working example.
+
+A bridge connector::
 
     from bdh_sdk import appliances as ap
 
     # plugin.py
-    spec = PluginSpec(id="rheem_hpwh", app="rheem_hpwh", kind="connector",
+    spec = PluginSpec(id="rheem_hpwh", app="rheem_hpwh",
                       appliance_types=("water_heater/1",), connector="rheem_hpwh.connector",
                       permissions=("appliances.report",), lifecycle="always")
 

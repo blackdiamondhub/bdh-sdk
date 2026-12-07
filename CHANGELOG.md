@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.66.0b1 (unreleased)
+
+The appliance model for connectors that talk to their own vendor, and
+appliance control (BDH M5 with M3; seam `docs/appliance-seam.md`, `seam: 1`,
+co-signed). Needs a hub with the matching broker ops before apps use it.
+
+- **Capabilities.** A connector may have pages, tiles and tools. `kind` is
+  derived; the manifest carries `capabilities` (`ui`, `tools`,
+  `connector`), `sources` (`bridge`, `self`, `hybrid`), `extensions` and
+  `requires`.
+- **Contracts** (`bdh_sdk.appliance_contracts`): the base types `lights/1`
+  and `pet_feeder/1` join `water_heater/1` and `heat_pump/1` with controls;
+  apps add namespaced `Extension`s. `check_command` is shared with the hub.
+- **Connectors:** `ap.register`, `ap.mine`, `ap.describe`; `execute` with
+  `ap.preflight` (the hub's one write permit per command), served as the
+  signed `POST /_bdh/appliances/execute` with a local command store and the
+  image/version/binding fence; `ap.report(..., command=cmd)` as evidence.
+- **Consumers:** `ap.client` (`state`, `history`, `command`, `status`,
+  `wait`, `next_allowed`) with permissions
+  `appliances.read|history|control:<contract>`; `ap.ticket(request)`;
+  `ap.result_text`. `command` retries a lost answer once with the same
+  `request_id` and reports "Not confirmed" when the hub may have taken it.
+- **embed.js:** `bdh.ticket({key, control, value})` and
+  `bdh.confirm({key, control, value})` through the hub shell; a string
+  `bdh.confirm(message)` is unchanged.
+- **Control translation** for bridge connectors (`ClimateCmd`, `SelectCmd`,
+  M3).
+- **Testing:** `FakeAppliances`, `ExecuteHarness`, `VendorDouble` and the
+  shared seam vectors. `bdh_sdk.testing` is now a package (imports are
+  unchanged).
+- **Scaffold:** `--connector [--no-ui]` writes a connector + UI starter.
+- **Lint:** the connector/UI import split.
+
 ## 0.64.0 (2026-12-06)
 
 Promotes 0.64.0b4 to stable with no code changes (soaked on Mercer Island
