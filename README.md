@@ -524,18 +524,21 @@ mapping; the connector only says what the data means. It declares itself in
 its spec:
 
 ```python
-PluginSpec(id="rheem_hpwh", app="rheem_hpwh", kind="connector", headless=True,
+PluginSpec(id="rheem_hpwh", app="rheem_hpwh", headless=True,
            appliance_types=("water_heater/1",), connector="rheem_hpwh.connector",
            permissions=("appliances.report",), lifecycle="always")
 ```
 
-A connector has no pages of its own (the hub and its UI apps show appliance
-data from the hub's appliance and history APIs), so it should be
-[headless](#headless-apps-no-django).
+A connector without pages should be [headless](#headless-apps-no-django). A
+connector may also have pages, tiles and tools (a *connector + UI* app, see
+[below](#connectors-that-talk-to-their-vendor-sdk-066)).
 
-`kind` is `"app"` (default) or `"connector"`. A connector needs
-`appliance_types` (known ids from `appliances.TYPES`) and `connector`, a module
-with two functions; an app may set neither.
+A connector needs `appliance_types` (base ids from `appliances.TYPES`, plus
+its own extension ids) and `connector`, its module, and runs with
+`lifecycle="always"`. `kind` is derived (`"connector"` for a connector
+without pages, else `"app"`); the manifest's `capabilities` (`ui`, `tools`,
+`connector`) say what the app does. A *bridge* connector (the default
+`sources=("bridge",)`) has the two functions below.
 
 ```python
 from bdh_sdk import appliances as ap
@@ -626,6 +629,70 @@ they are the broker ops `appliances.report` (`{key, values, observed_at, source?
 (`{key, signal}`), each answering `{"accepted": bool}`. Without a backend they
 are recorded in memory (`ap.sent()`); `FakeBroker` keeps them in
 `broker.appliance_reports` (set `broker.appliance_keys` to refuse other keys).
+
+### Connectors that talk to their vendor (SDK 0.66)
+
+The full rules are the seam, [`docs/appliance-seam.md`](docs/appliance-seam.md)
+(S1-S16); this is the summary. Start from the scaffold, which is tested in
+SDK CI:
+
+```sh
+python -m bdh_sdk.scaffold lamps ../bdh-app-lamps --title Lamps --connector          # connector + UI
+python -m bdh_sdk.scaffold relay ../bdh-app-relay --title Relay --connector --no-ui  # headless
+```
+
+```python
+PluginSpec(id="petkit", app="petkit", connector="petkit.connector", sources=("self",),
+           appliance_types=("pet_feeder/1", "petkit.feeder/1"), extensions=(FEEDER,),
+           permissions=("appliances.register", "appliances.report"), lifecycle="always", ...)
+```
+
+- **Contracts.** A base type (`lights/1`, `pet_feeder/1`, `water_heater/1`,
+  `heat_pump/1`) lists sensors and controls; `bdh_sdk.appliance_contracts`
+  holds them and `check_command`, which the hub and the test fake share. An
+  app adds an `Extension` of one base type in its own namespace
+  (`petkit.feeder/1`), with sensors and controls named `petkit_*`, listed in
+  `extensions` and `appliance_types`. `requires` names contracts the app
+  needs another connector to serve.
+- **Devices.** `ap.register(local_id, type, name, identity=None,
+  extends=None)` proposes a device; it stays `proposed` (nothing is
+  reported) until an admin connects it under Settings -> Connectors, then
+  `connected` with its `key`. `ap.mine()` lists the connected ones.
+  `ap.describe(key, descriptor)` narrows a control for one device (its
+  dynamic choices or range).
+- **Commands** (`execute(appliance, cmd) -> ap.Accepted | ap.Refused`, in the
+  connector module). Read first and refuse when nothing can be sent; then
+  `ap.preflight(cmd)` asks the hub for the command's one write permit and
+  returns a `Refused` to return as it is; then make **one** vendor write and
+  never retry it; report what the device shows with
+  `ap.report(key, values, command=cmd)` and return `Accepted`. After
+  preflight passed, never return `Refused`. The runtime serves the signed
+  `POST /_bdh/appliances/execute`, keeps a local command store (a command it
+  already answered is never written twice) and checks the fence (image
+  digest, version, binding).
+- **Reading and commanding** (any app with grants
+  `appliances.read|history:<contract|*>`, `appliances.control:<contract>[.<control>]`):
+  `ap.client.state(key)`, `history(...)`, `next_allowed(key, control)` and
+  `command(key, control, value, ticket, request_id=...)`, which answers at once
+  (`accepted`, or `refused` with a reason) and never waits for the device;
+  follow it with `status(id)` or `wait(id)`. On a lost answer it retries once
+  with the same `request_id`; when the hub may have taken it, the result is
+  `timed_out` ("Not confirmed"). Show results with `ap.result_text(state,
+  reason, device=...)`; never invent words.
+- **Tickets.** A command needs a principal ticket: the page calls
+  `bdh.ticket({key, control, value})` (embed.js, through the hub shell) and
+  posts `bdh_ticket` to its own backend, which reads it with
+  `ap.ticket(request)`. Controls that need a screen confirmation go through
+  `bdh.confirm({key, control, value})`, which opens the hub's sheet.
+- **Tests.** `bdh_sdk.testing` has `FakeAppliances` (the hub's appliance
+  side: registry, permits, tickets, evidence and time), `ExecuteHarness` (the
+  real signed execute endpoint against the fake) and `VendorDouble` (counts
+  reads and writes and fails a write made without a passed preflight). The
+  shared seam vectors (`bdh_sdk/testing/seam_vectors.json`) are what the hub
+  runs too.
+- **Lint.** `python -m bdh_sdk.lint` keeps the split: `connector/` imports
+  no Django and nothing of the app outside it; pages, tiles and tools import
+  only `connector.reads`, and only `apps.py` may start `connector.worker`.
 
 ## Events
 

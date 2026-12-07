@@ -41,6 +41,9 @@ from .plugins import (
     Stay,
     Status,
     StatusRow,
+    Stepper,
+    STEPPER_MAX_ACTIONS,
+    STEPPER_TEXT_MAX,
     Tile,
 )
 from .auth import is_admin
@@ -49,7 +52,7 @@ from .provides import (
     Stat,
 )
 
-__version__ = "0.65.0b4"
+__version__ = "0.66.0b1"
 
 __all__ = [
     "__version__",
@@ -68,6 +71,9 @@ __all__ = [
     "STATUS_LEVELS",
     "Status",
     "StatusRow",
+    "Stepper",
+    "STEPPER_MAX_ACTIONS",
+    "STEPPER_TEXT_MAX",
     "Action",
     "Shortcut",
     "Stay",

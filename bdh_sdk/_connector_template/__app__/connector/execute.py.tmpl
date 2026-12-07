@@ -1,0 +1,48 @@
+"""``execute(appliance, cmd)``: one hub command attempt (seam S4).
+
+The order is fixed:
+
+1. Read what you need from the vendor (reads may be retried).
+2. Refuse with :class:`~bdh_sdk.appliances.Refused` when nothing can be sent.
+3. Call :func:`bdh_sdk.appliances.preflight` right before the write. It
+   asks the hub for the command's one write permit; return its refusal as
+   it is.
+4. Make **one** vendor write. Never retry it.
+5. Report what the device shows with ``command=cmd`` (the hub's evidence)
+   and return :class:`~bdh_sdk.appliances.Accepted`.
+
+Once preflight has passed, never return ``Refused``: the write may have
+left. If the write raises, let it: the runtime answers ``uncertain`` and the
+device's next reading settles the command.
+"""
+
+import logging
+
+from bdh_sdk import appliances as ap
+
+from . import client
+from .reads import values
+
+log = logging.getLogger(__name__)
+
+CONTROLS = ("power", "brightness_pct")
+
+
+def execute(appliance, cmd):
+    if cmd.control not in CONTROLS:
+        return ap.Refused("invalid_value", f"This lamp has no {cmd.control} control.")
+    try:
+        client.vendor.read(appliance.local_id)
+    except (ConnectionError, TimeoutError):
+        return ap.Refused("offline", "The lamp didn't answer.")
+    refused = ap.preflight(cmd)
+    if refused:
+        return refused
+    client.vendor.write(appliance.local_id, cmd.control, cmd.value)
+    try:
+        after = client.vendor.read(appliance.local_id)
+    except (ConnectionError, TimeoutError):
+        log.info("%s: no read-back after the write; the next poll settles it", appliance.key)
+        return ap.Accepted("Sent; the lamp's next reading confirms it.")
+    ap.report(appliance.key, values(after), command=cmd)
+    return ap.Accepted()

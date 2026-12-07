@@ -1,0 +1,14 @@
+from bdh_sdk import INFO, ON, Status
+
+from .lights import Unavailable, lamps
+
+
+def status(mode=None):
+    try:
+        found = lamps()
+    except Unavailable:
+        return Status("Lights: status unavailable", level=INFO, refresh=60)
+    if not found:
+        return Status("No lights connected yet", level=INFO, refresh=300)
+    lit = sum(1 for lamp in found if lamp["on"] is True and lamp["online"] is not False)
+    return Status(f"{lit} of {len(found)} on" if lit else "All off", level=ON if lit else INFO, refresh=60)

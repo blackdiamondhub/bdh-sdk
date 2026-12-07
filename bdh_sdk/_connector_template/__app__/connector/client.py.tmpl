@@ -1,0 +1,58 @@
+"""The vendor client. Replace :class:`ExampleLamps` with the real API.
+
+This is the one module that sends bytes to the vendor. Rules for the real one:
+
+- **One attempt per write.** No retries here or inside the vendor library
+  (turn off ``requests``/``urllib3`` retries); a timeout after the request
+  left is not "nothing happened". The hub decides on any new attempt.
+- Reads may be retried; writes may not.
+- Raise ``ConnectionError`` or ``TimeoutError`` when the device can't be
+  reached, so :mod:`.execute` can refuse with ``offline`` before writing.
+- Never log credentials or tokens.
+
+The example keeps two lamps in memory and changes no real equipment.
+"""
+
+import copy
+import threading
+
+
+class ExampleLamps:
+    """A stand-in vendor API: ``devices()``, ``read(local_id)`` and ``write(local_id, control, value)``."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._lamps = {
+            "lamp-1": {"name": "Example lamp", "on": False, "brightness_pct": 80},
+            "lamp-2": {"name": "Example lamp 2", "on": True, "brightness_pct": 40},
+        }
+
+    def devices(self):
+        """``{local_id: name}`` for every device the account has."""
+        with self._lock:
+            return {local_id: lamp["name"] for local_id, lamp in self._lamps.items()}
+
+    def read(self, local_id):
+        """The device's current state; ``ConnectionError`` when it can't be reached."""
+        with self._lock:
+            if local_id not in self._lamps:
+                raise ConnectionError(f"no device {local_id!r}")
+            return copy.deepcopy(self._lamps[local_id])
+
+    def write(self, local_id, control, value):
+        """The single vendor write for one command. Never retried."""
+        with self._lock:
+            lamp = self._lamps.get(local_id)
+            if lamp is None:
+                raise ConnectionError(f"no device {local_id!r}")
+            if control == "power":
+                lamp["on"] = bool(value)
+            elif control == "brightness_pct":
+                lamp["brightness_pct"] = int(value)
+                lamp["on"] = True
+            else:
+                raise ValueError(f"unknown control {control!r}")
+
+
+#: The client the connector uses. Tests swap it for a counting double.
+vendor = ExampleLamps()

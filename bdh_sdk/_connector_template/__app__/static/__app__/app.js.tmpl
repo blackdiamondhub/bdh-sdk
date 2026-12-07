@@ -1,0 +1,112 @@
+(() => {
+  "use strict";
+  // Each change: a one-use ticket from the hub shell (bdh.ticket), then our backend passes it
+  // to the hub with the command. The hub decides; this page only shows what the hub says.
+  const root = document.querySelector(".lights");
+  const grid = root.querySelector(".lights-grid");
+  const error = root.querySelector(".lights-error");
+  const empty = root.querySelector(".lights-empty");
+  const card = document.getElementById("lamp-card");
+  const csrf = root.querySelector("[name=csrfmiddlewaretoken]").value;
+  const cards = new Map();
+  const busy = new Set();
+
+  function showError(message) { error.textContent = message; error.hidden = !message; }
+
+  async function request(url, options = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const response = await fetch(url, {...options, signal: controller.signal, cache: "no-store"});
+      const data = await response.json();
+      if (!response.ok && !data.text) throw new Error(data.error || "The request failed.");
+      return data;
+    } finally { clearTimeout(timer); }
+  }
+
+  function showResult(el, res) {
+    const line = el.querySelector(".lamp-result");
+    line.textContent = res.text.words + (res.text.detail ? ". " + res.text.detail : "");
+    line.dataset.tone = res.text.tone;
+  }
+
+  function draw(lamp) {
+    let el = cards.get(lamp.key);
+    if (!el) {
+      el = card.content.firstElementChild.cloneNode(true);
+      el.querySelector(".lamp-power").addEventListener("click", () =>
+        send(lamp.key, "power", !(el.dataset.on === "true")));
+      el.querySelector(".lamp-brightness").addEventListener("change", (e) =>
+        send(lamp.key, "brightness_pct", Number(e.target.value)));
+      cards.set(lamp.key, el);
+      grid.append(el);
+    }
+    const known = lamp.online !== false && typeof lamp.on === "boolean";
+    el.dataset.on = String(lamp.on === true);
+    el.querySelector(".lamp-name").textContent = lamp.name;
+    el.querySelector(".lamp-state").textContent =
+      lamp.online === false ? "Offline" : !known ? "Unknown" : lamp.on ? `On · ${lamp.brightness_pct ?? "?"}%` : "Off";
+    const power = el.querySelector(".lamp-power");
+    power.textContent = lamp.on ? "Turn off" : "Turn on";
+    power.disabled = !known || busy.has(lamp.key);
+    const dim = el.querySelector(".lamp-brightness");
+    dim.disabled = !known || busy.has(lamp.key);
+    if (typeof lamp.brightness_pct === "number" && !busy.has(lamp.key)) dim.value = lamp.brightness_pct;
+  }
+
+  async function refresh() {
+    try {
+      const data = await request(root.dataset.stateUrl);
+      data.lamps.forEach(draw);
+      empty.hidden = data.lamps.length > 0;
+      showError("");
+    } catch (failure) {
+      showError("Status unavailable. " + (cards.size ? "Showing the last known state. " : "") + failure.message);
+    } finally { grid.setAttribute("aria-busy", "false"); }
+  }
+
+  async function follow(el, res) {
+    // Poll the hub's answer until it is final; "Sent" is not "Set".
+    const end = Date.now() + 20000;
+    while (res.command_id && !res.final && Date.now() < end) {
+      await new Promise((r) => setTimeout(r, 1000));
+      res = await request(`${root.dataset.commandUrl}${encodeURIComponent(res.command_id)}/`);
+      showResult(el, res);
+    }
+  }
+
+  async function send(key, control, value) {
+    const el = cards.get(key);
+    if (busy.has(key)) return;
+    busy.add(key);
+    el.querySelector(".lamp-power").disabled = true;
+    try {
+      let granted;
+      try {
+        granted = await window.bdh.ticket({key, control, value});
+      } catch (failure) {
+        el.querySelector(".lamp-result").textContent = failure.code === "no_shell"
+          ? "Open this on the hub to change the lights." : "Not sent: the hub didn't allow it.";
+        return;
+      }
+      const res = await request(root.dataset.commandUrl, {
+        method: "POST",
+        headers: {"Content-Type": "application/json", "X-CSRFToken": csrf},
+        body: JSON.stringify({key, control, value, request_id: granted.request_id, bdh_ticket: granted.ticket}),
+      });
+      showResult(el, res);
+      await follow(el, res);
+    } catch (failure) {
+      el.querySelector(".lamp-result").textContent = "Not confirmed. This shows the lamp's next reading.";
+    } finally {
+      busy.delete(key);
+      await refresh();
+    }
+  }
+
+  async function poll() {
+    if (!document.hidden) await refresh();
+    setTimeout(poll, 15000);
+  }
+  poll();
+})();

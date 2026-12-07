@@ -15,8 +15,17 @@ table-heavy pages (up to 1864 px). hub_settings/_layout.html owns both; a page
 that sets its own ``max-width`` on ``.hst-main`` (a ``<style>`` rule, a .css
 file or an inline style) drifts from every other page. Widths on things inside
 the column (``.hst-main table``) are fine.
+
+Connector split: in an app with a ``<app>/connector/`` package, the connector is
+the only code that talks to the vendor, and it runs without Django.
+``connector/`` imports no ``django`` and nothing of the app outside
+``connector/``; the rest of the app imports only ``<app>.connector.reads``
+from it (a read-only facade), never the client or ``execute``. The one
+exception is ``<app>/apps.py``, which may import ``<app>.connector.worker``
+to start the connector's background work. Tests are not checked.
 """
 
+import ast
 import re
 import subprocess
 import sys
@@ -64,6 +73,74 @@ def native_dialogs(root):
             for m in DIALOG.finditer(line):
                 found.append((str(rel).replace("\\", "/"), n, m.group(1), raw[n - 1].strip()))
     return found
+
+
+def _imports(tree, module, is_package):
+    """(line, absolute name, from_base) for each import in ``tree``.
+
+    ``from m import a`` yields ``m`` with ``from_base`` True (only the names are taken) and then
+    ``m.a``, which may be a submodule or an attribute.
+    """
+    package = module.split(".") if is_package else module.split(".")[:-1]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                yield node.lineno, alias.name, False
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                if node.level - 1 > len(package):
+                    continue
+                base = package[:len(package) - (node.level - 1)]
+                target = ".".join(base + ([node.module] if node.module else []))
+            else:
+                target = node.module or ""
+            yield node.lineno, target, True
+            for alias in node.names:
+                yield node.lineno, f"{target}.{alias.name}" if alias.name != "*" else target, False
+
+
+def _within(name, prefix):
+    return name == prefix or name.startswith(prefix + ".")
+
+
+def _connector_problem(module, name, from_base, pkg):
+    conn = pkg + ".connector"
+    if _within(module, conn):
+        if _within(name, "django"):
+            return f"connector/ imports {name}; the connector runs without Django"
+        if _within(name, pkg) and not _within(name, conn) and not (from_base and name == pkg):
+            return f"connector/ imports {name}; it may use only connector/ and libraries"
+        return None
+    if module == pkg + ".apps" and _within(name, conn + ".worker"):
+        return None  # the AppConfig starts the connector's background work, and nothing else
+    if _within(name, conn) and not _within(name, conn + ".reads") and not (from_base and name == conn):
+        return f"imports {name}; outside connector/ use only {conn}.reads"
+    return None
+
+
+def connector_imports(root):
+    """[(relative path, line number, problem)] for imports that break the connector split."""
+    py = list(_files(root, {".py"}))
+    apps = sorted({rel.parts[:-2] for _, rel in py
+                   if len(rel.parts) > 2 and rel.parts[-2:] == ("connector", "__init__.py")})
+    found = {}
+    for path, rel in py:
+        parts = rel.with_suffix("").parts
+        app = next((a for a in apps if parts[:len(a)] == a), None)
+        if app is None:
+            continue
+        is_package = parts[-1] == "__init__"
+        module = ".".join(parts[:-1] if is_package else parts)
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8"), str(rel))
+        except (OSError, UnicodeDecodeError, SyntaxError):
+            continue
+        for line, name, from_base in _imports(tree, module, is_package):
+            problem = _connector_problem(module, name, from_base, ".".join(app))
+            if problem:
+                # One problem per line: `from .connector.client import x` is one bad import.
+                found.setdefault((str(rel).replace("\\", "/"), line), problem)
+    return sorted((rel, line, problem) for (rel, line), problem in found.items())
 
 
 CSS_SUFFIXES = {".css", ".html", ".htm"}
@@ -274,6 +351,13 @@ def main(argv=None):
         status = 1
     else:
         print("No settings width overrides.")
+    split = connector_imports(root)
+    for rel, n, problem in split:
+        print(f"{rel}:{n}: {problem}")
+    if split:
+        print("\nOnly connector/ talks to the vendor, without Django; the rest reads through "
+              "connector/reads.py and writes through hub commands. See bdh_sdk/lint.py.")
+        status = 1
     return status
 
 if __name__ == "__main__":

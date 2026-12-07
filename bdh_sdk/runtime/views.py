@@ -105,6 +105,34 @@ def appliances_decode(request):
     return _answer(endpoints.appliances_decode(app_spec(), endpoints.json_body(request.body)))
 
 
+@csrf_exempt
+@require_POST
+def appliances_translate(request):
+    """``{"appliance", "control", "value", "snapshot"}`` -> the device commands the hub should send."""
+    from . import app_spec
+
+    if not _internal(request):
+        return _answer(endpoints.FORBIDDEN)
+    return _answer(endpoints.appliances_translate(app_spec(), endpoints.json_body(request.body)))
+
+
+@csrf_exempt
+async def appliances_execute(request):
+    """One signed hub command attempt (seam S4), run off the request thread so pages stay responsive."""
+    import asyncio
+
+    from . import app_spec, commands
+
+    if request.method != "POST":
+        return JsonResponse({"error": "method not allowed"}, status=405)
+    if not _internal(request):
+        return _answer(endpoints.FORBIDDEN)
+    loop = asyncio.get_running_loop()
+    result = await loop.run_in_executor(commands.EXECUTOR, endpoints.appliances_execute, app_spec(),
+                                        endpoints.json_body(request.body))
+    return _answer(result)
+
+
 @require_GET
 def tts(request):
     """``?text=`` spoken by Home Assistant (``chimes.js`` ``say()``)."""

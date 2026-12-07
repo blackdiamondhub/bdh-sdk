@@ -14,14 +14,15 @@ Alerts and events are fire-and-forget: they go out on one background thread
 so the caller never blocks.
 """
 import base64
+import http.client
 import json
 import logging
 import os
 import queue
+import socket
 import threading
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 from datetime import datetime
 
 __all__ = [
@@ -52,7 +53,10 @@ _READ_OPS = frozenset({
     "ha.get_all_states", "ha.get_static", "ha.instances", "ha.registry", "speakers.list", "speakers.devices",
     "secrets.get",
     "displays.status", "stays.current", "tools.list", "assistant.status",
+    "appliances.mine", "appliances.state", "appliances.history", "appliances.command_status",
+    "appliances.next_allowed", "appliances.open_commands",
 })
+# Never in _READ_OPS: appliances.preflight (one answer or fail closed) and appliances.command.
 _RETRY_STATUS = frozenset({502, 503, 504})
 # The op :func:`announce` sends: a read of the app's own state keys, served by
 # every hub to every app with no grant. (Not ``hub.brand``: hubs up to the one
@@ -61,9 +65,16 @@ ANNOUNCE_OP = "state.keys"
 
 
 class BrokerError(Exception):
-    """The broker refused or failed a call."""
+    """The broker refused or failed a call.
 
-    def __init__(self, message, code="error", status=None, reason=None, entity_name=None):
+    ``maybe_sent`` is True when the hub may have acted on it anyway: a 5xx,
+    a timeout or reset once connected, or an answer that can't be read (a
+    truncated or non-JSON body, a 200 without ``ok``). It is False only when
+    nothing reached the hub (the connection was never made) or the hub
+    answered a readable no (a 4xx error object).
+    """
+
+    def __init__(self, message, code="error", status=None, reason=None, entity_name=None, *, maybe_sent=False):
         super().__init__(message)
         self.code = code
         self.status = status
@@ -71,6 +82,7 @@ class BrokerError(Exception):
         # and the friendly name of what it was about.
         self.reason = reason
         self.entity_name = entity_name
+        self.maybe_sent = maybe_sent
 
 
 class PermissionDenied(BrokerError):
@@ -91,54 +103,148 @@ class Client:
         self.retries = retries
         self.backoff = backoff
 
-    def call(self, op, payload=None, *, timeout=None):
-        """Run ``op`` and return its result; raises :class:`BrokerError`."""
+    def call(self, op, payload=None, *, timeout=None, deadline=None):
+        """Run ``op`` and return its result; raises :class:`BrokerError`.
+
+        ``deadline`` (a ``time.monotonic()`` value) bounds the whole call,
+        retries included: each attempt gets ``min(remaining, timeout)``, a
+        retry is made only if it still fits, and a reply that hasn't fully
+        arrived by the deadline is cut off (the socket is shut down, so a
+        broker that drips bytes can't hold the caller). Past the deadline the
+        call raises ``BrokerError`` with code ``"timeout"``. Writes are never
+        retried. Note a write cut off this way may still be applied by the
+        hub after the caller gave up (``maybe_sent`` says so).
+        """
         body = json.dumps(payload or {}).encode()
         attempts = 1 + (self.retries if op in _READ_OPS else 0)
+        per_try = timeout or self.timeout
         for attempt in range(attempts):
             try:
-                return self._send(op, body, timeout or self.timeout)
+                if deadline is None:
+                    return self._send(op, body, per_try)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise BrokerError(f"{op}: deadline passed", "timeout")
+                return self._send_by(op, body, min(per_try, remaining), deadline)
             except _Retry as exc:
                 if attempt + 1 >= attempts:
-                    raise BrokerError(str(exc), "unavailable", exc.status) from None
-                time.sleep(self.backoff * (2 ** attempt))
+                    raise BrokerError(str(exc), "unavailable", exc.status, maybe_sent=exc.maybe_sent) from None
+                pause = self.backoff * (2 ** attempt)
+                if deadline is not None and time.monotonic() + pause >= deadline:
+                    raise BrokerError(str(exc), "unavailable", exc.status, maybe_sent=exc.maybe_sent) from None
+                time.sleep(pause)
+
+    def _connection(self, op, timeout):
+        parts = urllib.parse.urlsplit(f"{self.url}/rpc/{op}")
+        cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        path = parts.path + (f"?{parts.query}" if parts.query else "")
+        return cls(parts.hostname, parts.port, timeout=timeout), path
+
+    def _headers(self):
+        return {"Content-Type": "application/json", "Authorization": f"Bearer {self.token}"}
 
     def _send(self, op, body, timeout):
-        req = urllib.request.Request(
-            f"{self.url}/rpc/{op}", data=body, method="POST",
-            headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {self.token}"},
-        )
+        conn, path = self._connection(op, timeout)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            try:
+                conn.connect()
+            except OSError as exc:
+                # No connection, so not one byte of the call left: the hub can't have seen it.
+                raise _Retry(f"broker unreachable: {exc}", None, maybe_sent=False) from None
+            try:
+                conn.request("POST", path, body=body, headers=self._headers())
+                resp = conn.getresponse()
                 status, raw = resp.status, resp.read()
-        except urllib.error.HTTPError as exc:
-            status, raw = exc.code, exc.read()
-        except (urllib.error.URLError, OSError) as exc:
-            raise _Retry(f"broker unreachable: {exc}", None) from None
-        if status in _RETRY_STATUS:
-            raise _Retry(f"broker returned {status}", status)
+            except (OSError, http.client.HTTPException) as exc:
+                # Connected: some or all of the call may have reached the hub (a timeout, a reset,
+                # a truncated answer). Never "not sent".
+                raise _Retry(f"broker connection failed after connecting: {type(exc).__name__}", None) from None
+        finally:
+            conn.close()
+        return _parse(status, raw)
+
+    def _send_by(self, op, body, timeout, deadline):
+        """``_send`` with a hard ``deadline`` on the whole exchange."""
+        conn, path = self._connection(op, timeout)
+        expired = threading.Event()
+        # Our own reference: http.client detaches conn.sock from a
+        # "Connection: close" response, which would leave cut() nothing to
+        # shut while the body drips in.
+        held = [None]
+
+        def cut():
+            expired.set()
+            sock = held[0]
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+        timer = threading.Timer(max(0.0, deadline - time.monotonic()), cut)
+        timer.daemon = True
         try:
-            data = json.loads(raw or b"{}")
-        except ValueError:
-            raise BrokerError(f"broker returned {status} with a non-JSON body",
-                              "bad_response", status) from None
-        if status == 200 and data.get("ok"):
-            return data.get("result")
-        error = data.get("error") or {}
-        code = error.get("code") or "error"
-        message = error.get("message") or f"broker returned {status}"
-        reason = error.get("reason") if isinstance(error.get("reason"), str) else None
-        name = error.get("entity_name") if isinstance(error.get("entity_name"), str) else None
-        if status == 403 or code == "forbidden":
-            raise PermissionDenied(message, code, status, reason, name)
-        raise BrokerError(message, code, status, reason, name)
+            try:
+                conn.connect()
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise BrokerError(f"{op}: deadline passed", "timeout") from None
+                raise _Retry(f"broker unreachable: {exc}", None, maybe_sent=False) from None
+            held[0] = conn.sock
+            timer.start()
+            if time.monotonic() >= deadline:
+                # The deadline passed while connecting: send nothing.
+                raise BrokerError(f"{op}: deadline passed", "timeout")
+            try:
+                conn.request("POST", path, body=body, headers=self._headers())
+                resp = conn.getresponse()
+                status, raw = resp.status, resp.read()
+            except (http.client.HTTPException, OSError) as exc:
+                if expired.is_set() or time.monotonic() >= deadline:
+                    raise BrokerError(f"{op}: deadline passed", "timeout", maybe_sent=True) from None
+                if isinstance(exc, (socket.timeout, TimeoutError)):
+                    raise BrokerError(f"{op}: timed out", "timeout", maybe_sent=True) from None
+                raise _Retry(f"broker connection failed after connecting: {type(exc).__name__}", None) from None
+        finally:
+            timer.cancel()
+            conn.close()
+        if expired.is_set():
+            raise BrokerError(f"{op}: deadline passed", "timeout", maybe_sent=True)
+        return _parse(status, raw)
+
+
+def _parse(status, raw):
+    """The result of a broker answer, or the :class:`BrokerError` it means.
+
+    Only a readable no (a 4xx with an error object) is ``maybe_sent=False``:
+    anything unreadable may hide a call the hub carried out.
+    """
+    if status in _RETRY_STATUS:
+        raise _Retry(f"broker returned {status}", status)
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+    if status == 200 and isinstance(data, dict) and data.get("ok") is True:
+        return data.get("result")
+    error = data.get("error") if isinstance(data, dict) else None
+    if not 400 <= status < 600 or not isinstance(error, dict):
+        raise BrokerError(f"broker returned {status} with an answer that can't be read", "bad_response",
+                          status, maybe_sent=True)
+    code = error.get("code") if isinstance(error.get("code"), str) and error.get("code") else "error"
+    message = error.get("message") or f"broker returned {status}"
+    reason = error.get("reason") if isinstance(error.get("reason"), str) else None
+    name = error.get("entity_name") if isinstance(error.get("entity_name"), str) else None
+    if status == 403 or code == "forbidden":
+        raise PermissionDenied(message, code, status, reason, name, maybe_sent=status >= 500)
+    raise BrokerError(message, code, status, reason, name, maybe_sent=status >= 500)
 
 
 class _Retry(Exception):
-    def __init__(self, message, status):
+    def __init__(self, message, status, maybe_sent=True):
         super().__init__(message)
         self.status = status
+        self.maybe_sent = maybe_sent
 
 
 def _b64(data):
@@ -326,6 +432,28 @@ class SettingsLookup:
             raise KeyError(key)
         return value
 
+    def fresh(self, app_id, key, deadline=None):
+        """The saved value read from the broker now, never from the cache.
+
+        Raises ``settings.SettingsUnavailable`` when the broker can't answer
+        (by ``deadline`` if given) and ``KeyError`` when nothing is saved.
+        Used under ``settings.strict()``.
+        """
+        from .settings import SettingsUnavailable
+
+        try:
+            res = self.client.call("settings.get", {"app": app_id, "key": key}, deadline=deadline)
+        except BrokerError as exc:
+            raise SettingsUnavailable(f"setting {app_id}.{key}: {exc}") from None
+        if not isinstance(res, dict):
+            raise SettingsUnavailable(f"setting {app_id}.{key}: bad reply")
+        found, value = bool(res.get("found")), res.get("value")
+        with self._lock:
+            self._cache[(app_id, key)] = (time.monotonic(), (found, value))
+        if not found:
+            raise KeyError(key)
+        return value
+
     @staticmethod
     def _stale(hit, key):
         found, value = hit[1]
@@ -341,11 +469,14 @@ class SettingsLookup:
 class StateBackend:
     """``storage.set_state_backend`` backend backed by the broker."""
 
+    takes_deadline = True  # AppState.get(..., deadline=) reaches get()
+
     def __init__(self, client):
         self.client = client
 
-    def get(self, app_id, key):
-        res = self.client.call("state.get", {"app": app_id, "key": key})
+    def get(self, app_id, key, deadline=None):
+        kw = {} if deadline is None else {"deadline": deadline}
+        res = self.client.call("state.get", {"app": app_id, "key": key}, **kw)
         if not res.get("found"):
             raise KeyError(key)
         return res.get("value")
@@ -444,6 +575,22 @@ class AppliancesBackend:
     def signal(self, app_id, payload):
         return self._call("signal", payload)
 
+    def register(self, app_id, payload):
+        return self.client.call("appliances.register", payload) or {}
+
+    def mine(self, app_id, payload):
+        return self.client.call("appliances.mine", payload) or {}
+
+    def describe(self, app_id, payload):
+        return self._call("describe", payload)
+
+    def preflight(self, app_id, payload, timeout):
+        # Never retried (not a read op): a lost answer fails closed in ap.preflight.
+        return self.client.call("appliances.preflight", payload, timeout=timeout) or {}
+
+    def consumer(self, op, payload):
+        return self.client.call(f"appliances.{op}", payload)
+
 
 class HABackend:
     """``ha.set_backend`` backend: Home Assistant calls go via the broker,
@@ -452,10 +599,13 @@ class HABackend:
     def __init__(self, client):
         self.client = client
 
-    def _call(self, op, payload=None, *, timeout=None):
+    def _call(self, op, payload=None, *, timeout=None, deadline=None):
         from . import ha
+        kw = {"timeout": timeout}
+        if deadline is not None:
+            kw["deadline"] = deadline
         try:
-            return self.client.call(f"ha.{op}", payload, timeout=timeout)
+            return self.client.call(f"ha.{op}", payload, **kw)
         except PermissionDenied:
             raise
         except BrokerError as exc:
@@ -478,8 +628,9 @@ class HABackend:
         # A hub from before multi-instance support has just the default.
         return [{"id": ha.DEFAULT_INSTANCE, "name": "Home Assistant", "site": "", "default": True}]
 
-    def get_entity_state(self, entity_id, instance=None):
-        return self._call("get_entity_state", self._with({"entity_id": entity_id}, instance))
+    def get_entity_state(self, entity_id, instance=None, deadline=None):
+        return self._call("get_entity_state", self._with({"entity_id": entity_id}, instance),
+                          deadline=deadline)
 
     def get_entity_states(self, entity_ids, instance=None):
         return self._call("get_entity_states",
@@ -491,12 +642,13 @@ class HABackend:
                                                    instance)) or {}
         return {eid: [tuple(p) for p in points] for eid, points in res.items()}
 
-    def call_service(self, domain, service, entity_id, extra_data=None, instance=None, path=None):
+    def call_service(self, domain, service, entity_id, extra_data=None, instance=None, path=None,
+                     deadline=None):
         payload = {"domain": domain, "service": service, "entity_id": entity_id,
                    "extra_data": extra_data}
         if path is not None:
             payload["path"] = path
-        ok, err = self._call("call_service", self._with(payload, instance))
+        ok, err = self._call("call_service", self._with(payload, instance), deadline=deadline)
         return ok, err
 
     def allowed_targets(self, domain, service, instance=None):
@@ -521,8 +673,9 @@ class HABackend:
                                                 "options": options}, instance), timeout=60)
         return _unb64(res["audio"]), res["content_type"]
 
-    def get_all_states(self, instance=None):
-        return self._call("get_all_states", self._with({}, instance) or None) or []
+    def get_all_states(self, instance=None, deadline=None):
+        return self._call("get_all_states", self._with({}, instance) or None,
+                          deadline=deadline) or []
 
     def get_static(self, path, instance=None):
         return _unb64(self._call("get_static", self._with({"path": path}, instance)))

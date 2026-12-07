@@ -1,5 +1,96 @@
 # Changelog
 
+## 0.66.0b1 (unreleased)
+
+The appliance model for connectors that talk to their own vendor, and
+appliance control (BDH M5 with M3; seam `docs/appliance-seam.md`, `seam: 1`,
+co-signed). Needs a hub with the matching broker ops before apps use it.
+
+- **Capabilities.** A connector may have pages, tiles and tools. `kind` is
+  derived; the manifest carries `capabilities` (`ui`, `tools`,
+  `connector`), `sources` (`bridge`, `self`, `hybrid`), `extensions` and
+  `requires`.
+- **Contracts** (`bdh_sdk.appliance_contracts`): the base types `lights/1`
+  and `pet_feeder/1` join `water_heater/1` and `heat_pump/1` with controls;
+  apps add namespaced `Extension`s. `check_command` is shared with the hub.
+- **Connectors:** `ap.register`, `ap.mine`, `ap.describe`; `execute` with
+  `ap.preflight` (the hub's one write permit per command), served as the
+  signed `POST /_bdh/appliances/execute` with a local command store and the
+  image/version/binding fence; `ap.report(..., command=cmd)` as evidence.
+  `ap.preflight` checks `send_by` again after the hub's answer and the
+  permit's commit: a late one is `Refused("deadline")`, with no write and
+  the permit still used.
+- **Consumers:** `ap.client` (`state`, `history`, `command`, `status`,
+  `wait`, `next_allowed`) with permissions
+  `appliances.read|history|control:<contract>`; `ap.ticket(request)`;
+  `ap.result_text`. `command` retries a lost answer once with the same
+  `request_id` and reports "Not confirmed" when the hub may have taken it.
+  After a maybe-sent attempt, only a command or a refusal the hub marks as
+  the replay of that `request_id` (`replayed: true` plus the same
+  `request_id`) settles it; a readable 4xx or a fresh refusal on the retry
+  stays "Not confirmed". The fake hub marks its replays the same way.
+  `CommandResult.from_dict` rejects any state but `refused` without a valid
+  `command_id` (a refusal may have none, never a bad one); such an answer is
+  malformed, so maybe sent. Every reply, first or retry, goes through one
+  check: a valid result and, when the hub echoes a `request_id`, ours; an
+  answer for another request is malformed too.
+- **rpc:** `BrokerError.maybe_sent` (keyword-only). Only a connection that
+  was never made, or a readable 4xx error, is "not sent"; a timeout or reset
+  once connected, a 5xx, or an answer that can't be read (truncated, not
+  JSON, a 200 without `ok`) may have been acted on. The client connects with
+  `http.client` so the two are told apart.
+- **embed.js:** `bdh.ticket({key, control, value})` and
+  `bdh.confirm({key, control, value})` through the hub shell; a string
+  `bdh.confirm(message)` is unchanged.
+- **Control translation** for bridge connectors (`ClimateCmd`, `SelectCmd`,
+  M3).
+- **Testing:** `FakeAppliances`, `ExecuteHarness`, `VendorDouble` and the
+  shared seam vectors. `bdh_sdk.testing` is now a package (imports are
+  unchanged).
+- **Scaffold:** `--connector [--no-ui]` writes a connector + UI starter.
+- **Lint:** the connector/UI import split.
+- **Displays:** `displays.status()` adds `screens`: each enrolled wall screen by its stable
+  id and name, with its newest signed render sample from BDH Display 1.19
+  (`observed_at`, `received_at`, `eligible`, `data`) or `None`. Only samples
+  whose HMAC checked out on the hub get here; `eligible` is False for one
+  that echoes no recent hub nonce or was over 90 s old on arrival (never
+  count it toward an action). Screens are never joined to `clients` by IP.
+  Older hubs read as `screens == []`. `FakeBroker.screens` sets them in
+  tests. For the unifi_screens frozen-screen reboot (0.2.0b1).
+
+## 0.65.0b5 (2026-12-06)
+
+Includes everything in 0.65.0b4 below.
+
+Homepage row steppers (blackdiamondhub/bdh-sdk#117, bdh-app-speakers#22).
+
+- `Stepper(down, up, text, icon="")` and `StatusRow.stepper`: a
+  `[down] text [up]` control on a second line under a status row, e.g.
+  volume in 5% steps. `text` is at most `STEPPER_TEXT_MAX` (8) characters;
+  a row with a stepper has at most `STEPPER_MAX_ACTIONS` (2) actions; the
+  two ids are slugs distinct from each other and from the row's actions.
+  A stepper that breaks a rule is dropped and its row is kept. Stepper ids
+  reach `run_action` only from the homepage, never from the assistant.
+- `Action.disabled`: drawn but not pressable; the hub refuses it. On the
+  wire `"disabled": true` appears only when set, so existing statuses are
+  byte-identical.
+- `Status.fresh` (default True): False tells the homepage the status was
+  built from older or partial data (`"fresh": false` on the wire).
+- `bdh_sdk.hooks.clean_action(d)` / `clean_stepper(d, row_action_ids)`: the
+  wire rules, shared as test vectors with the hub. Flags must be real bools
+  (no coercion): an action with `primary=1` is now dropped.
+- `bdh_sdk.testing.status_wire(status)`: the wire dict, raising
+  `StatusDropped` when a row, action or stepper would be left out (the
+  class of bug behind bdh-app-speakers#22, where every row was dropped).
+- `bdh_sdk.settings.strict(deadline=None)`: inside it saved settings are
+  read from the hub now (`SettingsLookup.fresh`), and a failure raises
+  `SettingsUnavailable` instead of using a cached value.
+- `rpc.Client.call(..., deadline=)` and `deadline=` on `ha.get_entity_state`,
+  `ha.call_service` and `ha.get_all_states`: one monotonic deadline for the
+  whole call, retries included; a reply still arriving at the deadline is
+  cut off. Writes are still never retried. `AppState.get(key, default,
+  deadline=)` passes it to the broker state read.
+
 ## 0.65.0b4 (2026-12-06)
 
 Includes everything in 0.65.0b3 below.

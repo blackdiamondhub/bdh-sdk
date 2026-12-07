@@ -1,0 +1,19 @@
+"""Read-only facade over the connector, for the rest of the app.
+
+Pages, tools and the tile import only this module from ``connector/``
+(``bdh_sdk.lint`` enforces it). Nothing here writes to the vendor. Prefer
+the hub's view (``ap.client.state``) for anything a user sees; use this for
+connector facts the hub doesn't keep.
+"""
+
+from . import client
+
+
+def values(lamp):
+    """The ``lights/1`` readings for one vendor state dict."""
+    return {"online": True, "on": bool(lamp["on"]), "brightness_pct": int(lamp["brightness_pct"])}
+
+
+def devices():
+    """``{local_id: name}`` the account has, connected to the hub or not."""
+    return client.vendor.devices()
