@@ -243,8 +243,9 @@ Wording, for app authors:
   so it can't be mistaken for a saved value. One line, at most 120
   characters.
 - The help says in plain words what the app does with the text, and who
-  may see or hear it (for example, that it goes to an outside service and
-  may be read out to guests).
+  may see or hear it (for example, that it's sent over the internet to an
+  outside provider and may be read out to guests). Call an outside company
+  a "provider", not a "service".
 - Don't put the limit in the help; the counter shows it. Don't repeat the
   place's name or city either; `site_facts_note` shows those.
 
