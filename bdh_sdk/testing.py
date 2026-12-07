@@ -9,7 +9,8 @@ import subprocess
 import sys
 import time
 
-__all__ = ["FakeBroker", "PluginImportError", "assert_plugin_importable", "probe_plugin_import"]
+__all__ = ["FakeBroker", "PluginImportError", "StatusDropped", "assert_plugin_importable",
+           "probe_plugin_import", "status_wire"]
 
 DEFAULT_FORBIDDEN = ("requests",)
 
@@ -114,6 +115,28 @@ def assert_plugin_importable(module_path, **kwargs):
             f"{module_path} is not a clean plugin module: " + "; ".join(problems)
         )
     return result
+
+
+class StatusDropped(AssertionError):
+    """``status_wire`` found a row, action or stepper the hub would never see."""
+
+
+def status_wire(status):
+    """The wire dict the hub gets for ``status``; raises if anything was dropped.
+
+    The runtime quietly leaves out rows, actions and steppers that break the
+    status rules (a bad id, a non-bool flag, a stepper over budget) and only
+    logs a warning, so a tile can lose its buttons with no test failing. Use
+    this in app tests instead of building the status and hoping. Raises
+    :class:`StatusDropped` (an ``AssertionError``) naming what was dropped.
+    """
+    from .hooks import status_value
+
+    dropped = []
+    value = status_value(status, dropped)
+    if dropped:
+        raise StatusDropped("status would drop: " + ", ".join(f"{k} {v!r}" for k, v in dropped))
+    return value
 
 def _utcnow():
     from datetime import datetime, timezone
