@@ -17,6 +17,15 @@ CI-only maintenance release on `release/0.64` so `v0` (and every app's
   ref older than the hub's pin still fails.
 - stack-e2e gets the same default: an empty `sdk_ref` (or `v0`) uses the SDK
   of the stack's pinned hub.
+- The new `sdk` job resolves `hub_ref` and any explicit `sdk_ref` to commits
+  once; the hub, selenium, image and stack-e2e jobs use those commits, so a
+  branch that moves mid-run can't give jobs different code.
+- A hub bdh-sdk pin app-ci can't read (markers, `--hash`, continuations, `-r`
+  or `-c` includes, VCS pins other than `@v<version>`, more than one line)
+  fails the run with a clear message instead of being taken for "no pin".
+- `release.yml` publishes and verifies the release assets before moving `v0`
+  (`.github/scripts/release.sh`). A rerun finishes a release an earlier run
+  left half done: a tag with no release, or a release missing an asset.
 - New CI job `app-ci-defaults`: a scaffold app through `app-ci.yml` on its
   default inputs against hub main (input `scaffold`, for bdh-sdk's own CI).
 

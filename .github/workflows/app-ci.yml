@@ -99,16 +99,26 @@ permissions:
 
 jobs:
   sdk:
-    # Which bdh-sdk the hub and selenium jobs install: the checked-out hub's
-    # own pin, or sdk_ref when it is set and no older than that pin. Before
-    # this, sdk_ref defaulted to v0 and was installed over the hub's pin, so
-    # hub main needing a newer SDK broke every app on the defaults.
+    # Which hub commit and which bdh-sdk every other job uses, resolved once
+    # here so the jobs can't test different commits when a branch moves
+    # mid-run. bdh-sdk is the checked-out hub's own pin, or sdk_ref when it
+    # is set and no older than that pin. Before this, sdk_ref defaulted to v0
+    # and was installed over the hub's pin, so hub main needing a newer SDK
+    # broke every app on the defaults.
     runs-on: ubuntu-22.04
     outputs:
+      # The hub commit hub_ref named when this run started.
+      hub_sha: ${{ steps.pick.outputs.hub_sha }}
+      # What the hub and selenium jobs pip install (a wheel URL, a version
+      # pin or a git+...@<sha> spec; never a moving git ref).
       spec: ${{ steps.pick.outputs.spec }}
       version: ${{ steps.pick.outputs.version }}
       hub_pin: ${{ steps.pick.outputs.hub_pin }}
+      # The commit of an explicit sdk_ref; empty means the hub's pin (and,
+      # for stack-e2e, its stack.lock.json's SDK).
       sdk_ref: ${{ steps.pick.outputs.sdk_ref }}
+      # The bdh-sdk commit the image job takes its builder scripts from.
+      builder_sha: ${{ steps.pick.outputs.builder_sha }}
     steps:
       - name: Checkout the hub's requirements
         uses: actions/checkout@v4
@@ -126,33 +136,104 @@ jobs:
 
       # Written from this file, not imported from bdh-sdk, so it matches this
       # workflow whatever sdk_ref the app sets. tests/test_ci_sdk_pin.py runs it.
-      - name: Pick the SDK
+      - name: Pick the hub commit and the SDK
         id: pick
         env:
           SDK_REF: ${{ inputs.sdk_ref }}
           HUB_REF: ${{ inputs.hub_ref }}
         run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/bdh_ci"
           cat > "$RUNNER_TEMP/bdh_ci/bdh_sdk_pin.py" <<'PY'
           # BEGIN bdh_sdk_pin
           """Pick the bdh-sdk an app is tested with (bdh-sdk app-ci.yml).
 
           No sdk_ref, or v0 (the moving "current stable" alias): exactly the
-          hub's own requirements.txt pin. Any other sdk_ref:
-          that ref, but never older than the hub's pin (the hub imports what
+          hub's own requirements.txt pin. Any other sdk_ref: that ref's
+          commit, but never older than the hub's pin (the hub imports what
           its pin provides, so an older SDK fails with an ImportError deep in
-          the hub instead of a clear message).
+          the hub instead of a clear message). Moving refs are resolved to a
+          commit once, so every job installs the same SDK.
 
             python bdh_sdk_pin.py plan <requirements.txt> <sdk_ref>
             python bdh_sdk_pin.py check <hub_pin> <sdk_ref> <hub_ref>
           """
           import re
+          import subprocess
           import sys
 
           REPO = "https://github.com/blackdiamondhub/bdh-sdk"
-          NAME = re.compile(r"^bdh[-_.]sdk(?![\w.-])", re.I)
+          # Any mention of the package outside a comment: a requirement, a URL
+          # or an #egg= fragment. "bdh-sdk-extras" is another package.
+          MENTION = re.compile(r"(?<![\w.-])bdh[-_.]sdk(?![\w.-])", re.I)
+          INCLUDE = re.compile(r"^(-r|-c|--requirement|--constraint)(\s|=|$)")
+          # The pin forms app-ci understands. Anything else that mentions
+          # bdh-sdk fails the run rather than being read as "no pin".
+          FORMS = (
+              re.compile(r"^bdh[-_.]sdk\s*==\s*v?(?P<v>[0-9][0-9A-Za-z.+!]*)$", re.I),
+              re.compile(r"^bdh[-_.]sdk\s*@\s*https://github\.com/blackdiamondhub/bdh-sdk/releases/download/"
+                         r"v(?P<v>[0-9][^/\s]*)/bdh_sdk-(?P=v)-py3-none-any\.whl(#sha256=[0-9a-f]{64})?$", re.I),
+              re.compile(r"^bdh[-_.]sdk\s*@\s*git\+https://github\.com/blackdiamondhub/bdh-sdk(\.git)?"
+                         r"@v(?P<v>[0-9]+\.[0-9]+[0-9A-Za-z.+!]*)$", re.I),
+          )
+          SUPPORTED = ("bdh-sdk==<version>, the release wheel URL (bdh-sdk @ .../releases/download/"
+                       "v<version>/bdh_sdk-<version>-py3-none-any.whl, optionally #sha256=...) or "
+                       "bdh-sdk @ git+https://github.com/blackdiamondhub/bdh-sdk@v<version>")
           # Moving aliases that mean "the hub's pin", not a fixed SDK.
           ALIASES = ("v0",)
+          SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+          class PinError(Exception):
+              """The hub's requirements or sdk_ref can't be used as given."""
+
+
+          def logical_lines(text):
+              """(line without comment, had a continuation) per requirement line."""
+              out, parts = [], []
+              for raw in text.splitlines():
+                  line = re.sub(r"(^|\s)#.*$", "", raw).rstrip()
+                  if line.endswith("\\"):
+                      parts.append(line[:-1].strip())
+                      continue
+                  if parts:
+                      out.append((" ".join(parts + [line.strip()]).strip(), True))
+                      parts = []
+                  elif line.strip():
+                      out.append((line.strip(), False))
+              if parts:
+                  out.append((" ".join(parts).strip(), True))
+              return out
+
+
+          def hub_pin(text):
+              """(requirement, version) for the hub's bdh-sdk line, (None, None) if it has none.
+
+              Raises PinError for a form app-ci can't read, so an unread pin is
+              never mistaken for "the hub doesn't pin bdh-sdk".
+              """
+              lines = logical_lines(text)
+              for line, _ in lines:
+                  if INCLUDE.match(line):
+                      raise PinError(f"the hub's requirements.txt includes another file ({line}), which "
+                                     f"app-ci can't read for a bdh-sdk pin. Pin bdh-sdk in requirements.txt "
+                                     f"itself as {SUPPORTED}.")
+              found = [(line, cont) for line, cont in lines if MENTION.search(line)]
+              if not found:
+                  return None, None
+              if len(found) > 1:
+                  raise PinError(f"the hub's requirements.txt mentions bdh-sdk on {len(found)} lines "
+                                 f"({'; '.join(line for line, _ in found)}). Keep exactly one pin.")
+              line, cont = found[0]
+              if "--hash" in line or cont:
+                  raise PinError(f"the hub's bdh-sdk pin uses a continuation or --hash ({line}), which "
+                                 f"app-ci can't install as one spec. Use {SUPPORTED}.")
+              for form in FORMS:
+                  m = form.match(line)
+                  if m:
+                      return line, m.group("v")
+              raise PinError(f"the hub's bdh-sdk pin ({line}) isn't a form app-ci understands. "
+                             f"Use {SUPPORTED}.")
 
 
           def effective_ref(sdk_ref):
@@ -161,41 +242,50 @@ jobs:
               return "" if sdk_ref in ALIASES else sdk_ref
 
 
-          def hub_pin(text):
-              """(requirement, version or None) for the bdh-sdk line, else (None, None)."""
-              for raw in text.splitlines():
-                  line = re.sub(r"(^|\s)#.*$", "", raw).strip()
-                  if line and NAME.match(line):
-                      return line, pin_version(line)
-              return None, None
+          def pick_sha(ref, ls_remote):
+              """The commit `ref` names in `git ls-remote REPO` output."""
+              if SHA.match(ref):
+                  return ref
+              refs = {}
+              for row in ls_remote.splitlines():
+                  if "\t" in row:
+                      sha, name = row.split("\t", 1)
+                      refs[name.strip()] = sha.strip()
+              tag = refs.get(f"refs/tags/{ref}^{{}}") or refs.get(f"refs/tags/{ref}")
+              branch = refs.get(f"refs/heads/{ref}")
+              if tag and branch and tag != branch:
+                  raise PinError(f"sdk_ref {ref} names both a bdh-sdk tag and a branch. Use the full "
+                                 f"refs/tags/... name's commit or a SHA.")
+              sha = tag or branch
+              if not sha:
+                  raise PinError(f"sdk_ref {ref} isn't a tag, branch or full commit SHA of {REPO}.")
+              return sha
 
 
-          def pin_version(line):
-              for pattern in (r"==\s*v?([0-9][^\s;,]*)",
-                              r"bdh_sdk-([0-9][^-/\s]*)-[^/\s]*\.whl",
-                              r"/download/v([0-9][^/\s]*)/",
-                              r"@v([0-9]+\.[0-9]+[^\s/;@]*)\s*(?:;.*)?$"):
-                  m = re.search(pattern, line)
-                  if m:
-                      return m.group(1)
-              return None
+          def ls_remote(ref):
+              return subprocess.run(["git", "ls-remote", REPO, ref, f"{ref}^{{}}"],
+                                    capture_output=True, text=True, check=True).stdout
 
 
-          def plan(text, sdk_ref):
-              """{spec, hub_pin, sdk_ref, note} to install for this hub and sdk_ref."""
+          def plan(text, sdk_ref, resolve=None):
+              """{spec, hub_pin, sdk_ref, builder_sha, note} for this hub and sdk_ref."""
+              resolve = resolve or (lambda ref: pick_sha(ref, ls_remote(ref)))
               line, version = hub_pin(text)
               given = (sdk_ref or "").strip()
               sdk_ref = effective_ref(given)
               if sdk_ref:
-                  return {"spec": f"bdh-sdk @ git+{REPO}@{sdk_ref}", "hub_pin": version or "",
-                          "sdk_ref": sdk_ref, "note": f"sdk_ref {sdk_ref}"}
+                  sha = resolve(sdk_ref)
+                  return {"spec": f"bdh-sdk @ git+{REPO}@{sha}", "hub_pin": version or "",
+                          "sdk_ref": sha, "builder_sha": sha,
+                          "note": f"sdk_ref {sdk_ref} ({sha})"}
+              stable = resolve("v0")
               alias = f" (sdk_ref {given} means the hub's pin)" if given else ""
               if line:
-                  return {"spec": line, "hub_pin": version or "", "sdk_ref": "",
+                  return {"spec": line, "hub_pin": version, "sdk_ref": "", "builder_sha": stable,
                           "note": "the hub's pin" + alias}
               # A hub from before it pinned bdh-sdk: the stable SDK, as before.
-              return {"spec": f"bdh-sdk @ git+{REPO}@v0", "hub_pin": "", "sdk_ref": "",
-                      "note": "v0 (the hub doesn't pin bdh-sdk)"}
+              return {"spec": f"bdh-sdk @ git+{REPO}@{stable}", "hub_pin": "", "sdk_ref": "",
+                      "builder_sha": stable, "note": f"v0 ({stable}; the hub doesn't pin bdh-sdk)"}
 
 
           def problem(installed, hub_pin_version, sdk_ref, hub_ref):
@@ -219,8 +309,13 @@ jobs:
           def main(argv):
               if argv[1] == "plan":
                   with open(argv[2], encoding="utf-8") as f:
-                      out = plan(f.read(), argv[3] if len(argv) > 3 else "")
-                  for key in ("spec", "hub_pin", "sdk_ref"):
+                      text = f.read()
+                  try:
+                      out = plan(text, argv[3] if len(argv) > 3 else "")
+                  except PinError as e:
+                      print(f"::error title=bdh-sdk pin::{e}", file=sys.stderr)
+                      return 1
+                  for key in ("spec", "hub_pin", "sdk_ref", "builder_sha"):
                       print(f"{key}={out[key]}")
                   print(f"Installing bdh-sdk from {out['note']}: {out['spec']}", file=sys.stderr)
                   return 0
@@ -241,6 +336,8 @@ jobs:
           # END bdh_sdk_pin
           PY
           pin="$RUNNER_TEMP/bdh_ci/bdh_sdk_pin.py"
+          hub_sha=$(git -C hub rev-parse HEAD)
+          echo "hub_sha=$hub_sha" >> "$GITHUB_OUTPUT"
           python "$pin" plan hub/requirements.txt "$SDK_REF" > "$RUNNER_TEMP/plan.txt"
           cat "$RUNNER_TEMP/plan.txt" >> "$GITHUB_OUTPUT"
           spec=$(sed -n 's/^spec=//p' "$RUNNER_TEMP/plan.txt")
@@ -248,7 +345,10 @@ jobs:
           python -m pip install --upgrade pip packaging
           pip install --no-deps "$spec"
           python "$pin" check "$hub_pin" "$SDK_REF" "$HUB_REF" >> "$GITHUB_OUTPUT"
-          echo "bdh-sdk: \`$spec\` (hub pin ${hub_pin:-none})" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "hub: \`${HUB_REF:-main}\` = \`$hub_sha\`"
+            echo "bdh-sdk: \`$spec\` (hub pin ${hub_pin:-none})"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   hub:
     needs: sdk
@@ -274,7 +374,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: blackdiamondhub/BlackDiamondHub
-          ref: ${{ inputs.hub_ref }}
+          # The commit the sdk job resolved hub_ref to, never the moving name.
+          ref: ${{ needs.sdk.outputs.hub_sha }}
           path: hub
           token: ${{ secrets.hub_token || github.token }}
 
@@ -399,7 +500,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: blackdiamondhub/BlackDiamondHub
-          ref: ${{ inputs.hub_ref }}
+          # The commit the sdk job resolved hub_ref to, never the moving name.
+          ref: ${{ needs.sdk.outputs.hub_sha }}
           path: hub
           token: ${{ secrets.hub_token || github.token }}
 
@@ -586,6 +688,7 @@ jobs:
           docker logs -t go2rtc 2>&1 | tail -n 600
 
   image:
+    needs: sdk
     if: ${{ inputs.image }}
     runs-on: ubuntu-latest
     steps:
@@ -594,8 +697,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: blackdiamondhub/bdh-sdk
-          # The image builder scripts; the stable ones unless sdk_ref is set.
-          ref: ${{ inputs.sdk_ref || 'v0' }}
+          # The image builder scripts: sdk_ref's commit when it is set, else
+          # the commit v0 named when the sdk job ran.
+          ref: ${{ needs.sdk.outputs.builder_sha }}
           path: .bdh-sdk
 
       - uses: actions/setup-python@v5
@@ -658,6 +762,6 @@ jobs:
     with:
       app_artifact: stack-e2e-app
       # Same rule: empty (or v0) means the SDK the stack's pinned hub uses
-      # (its stack.lock.json); an explicit sdk_ref has passed the sdk job's
-      # check. The sdk job's output has v0 already mapped to empty.
+      # (its stack.lock.json, which pins commits). An explicit sdk_ref is
+      # passed as the commit the sdk job resolved and checked.
       sdk_ref: ${{ needs.sdk.outputs.sdk_ref }}
