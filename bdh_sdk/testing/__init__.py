@@ -149,7 +149,7 @@ def status_wire(status):
     this in app tests instead of building the status and hoping. Raises
     :class:`StatusDropped` (an ``AssertionError``) naming what was dropped.
     """
-    from .hooks import status_value
+    from ..hooks import status_value
 
     dropped = []
     value = status_value(status, dropped)

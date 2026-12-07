@@ -1461,6 +1461,9 @@ def describe(key, descriptor, contract_id=None):
 #: How long :func:`preflight` waits for the hub before it fails closed.
 PREFLIGHT_TIMEOUT = 1.0
 
+#: The wall clock the send-by checks read (tests swap it to step time at each wait).
+_clock = time.time
+
 
 class _ExecuteScope:
     """One ``execute`` call: the command, how many preflights ran, and the runtime's permit hook."""
@@ -1509,7 +1512,8 @@ def preflight(command):
             return ap.Accepted()
 
     It fails closed: a hub error or no answer within 1 s is
-    ``Refused("hub_unreachable")``. It may be called once per ``execute``;
+    ``Refused("hub_unreachable")``, and a send-by time that passes while it
+    waits (for the hub, or to record the permit) is ``Refused("deadline")``. It may be called once per ``execute``;
     a second call raises (one write per dispatch).
     """
     scope = _SCOPE.get()
@@ -1525,7 +1529,7 @@ def preflight(command):
         scope.refused = Refused(reason, message)
         return scope.refused
 
-    if time.time() >= command.send_by:
+    if _clock() >= command.send_by:
         return refuse("deadline", "The command's send-by time passed.")
     started = time.monotonic()
     res = _ask_preflight({"attempt_id": command.attempt_id, "binding_gen": command.binding_gen,
@@ -1547,6 +1551,10 @@ def preflight(command):
         if refused is not None:
             scope.refused = refused
             return refused
+    if _clock() >= command.send_by:
+        # The hub's answer or the permit's commit took us past send-by: no write. The permit stays
+        # used (hub side and in the claim store), so no later attempt can write under it either.
+        return refuse("deadline", "The command's send-by time passed before the write.")
     scope.passed = True
     return None
 
@@ -1603,6 +1611,9 @@ class HubError(Exception):
         self.maybe_sent = maybe_sent
 
 
+#: Error codes of the transport, not of the hub: never a "no" from the hub.
+_TRANSPORT_CODES = frozenset({"unavailable", "bad_response", "timeout"})
+
 #: How long ``client.command`` waits before its one retry.
 COMMAND_RETRY_DELAY = 0.5
 
@@ -1651,12 +1662,14 @@ class _Client:
         the same ``request_id`` (made up here when not given; the hub answers a
         replay with the original command). Then:
 
-        - the hub answered no: ``refused`` with its reason (``hub_unreachable``
-          when the reason isn't a command reason);
-        - nothing reached the hub (connection refused both times):
-          ``refused(hub_unreachable)``;
-        - the hub may have taken it: ``timed_out`` with no ``command_id``,
-          shown as "Not confirmed"; the appliance's next reading settles it.
+        - the hub answered a readable no: ``refused`` with its reason
+          (``hub_unreachable`` when the reason isn't a command reason);
+        - nothing reached the hub either time (no connection was made):
+          ``refused(hub_unreachable)``, "Not sent";
+        - anything else, including an answer that can't be read (truncated,
+          not JSON, a 200 without ``ok``), a timeout or a 5xx: the hub may
+          have taken it, so ``timed_out`` with no ``command_id``, shown as
+          "Not confirmed"; the appliance's next reading settles it.
         """
         payload = {"key": _name("appliance key", key, _KEY_RE), "control": _name("control", control),
                    "value": value, "ticket": ticket,
@@ -1671,18 +1684,25 @@ class _Client:
         maybe = False
         for attempt in range(2):
             try:
-                return CommandResult.from_dict(self._call("command", payload))
+                answer = self._call("command", payload)
             except HubError as exc:
-                if not exc.maybe_sent and exc.code != "unavailable":
+                if not exc.maybe_sent and exc.code not in _TRANSPORT_CODES:
                     # The hub answered: with idempotent accept, a replay of a taken command
                     # would have returned it, so this is a real no.
                     reason = exc.code if exc.code in REASONS else "hub_unreachable"
                     return CommandResult(None, "refused", reason, time.time())
-                maybe = maybe or exc.maybe_sent
-                if attempt == 0:
-                    log.warning("appliances.command %s: hub unreachable (%s); retrying once",
-                                payload["request_id"], exc.code)
-                    time.sleep(COMMAND_RETRY_DELAY)
+                maybe = maybe or exc.maybe_sent or exc.code == "bad_response"
+                why = exc.code
+            else:
+                try:
+                    return CommandResult.from_dict(answer)
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    # The hub said ok with a result that isn't one: it may have taken the command.
+                    maybe, why = True, "bad_response"
+            if attempt == 0:
+                log.warning("appliances.command %s: no readable answer from the hub (%s); retrying once",
+                            payload["request_id"], why)
+                time.sleep(COMMAND_RETRY_DELAY)
         if maybe:
             return CommandResult(None, "timed_out", None, time.time())
         return CommandResult(None, "refused", "hub_unreachable", time.time())

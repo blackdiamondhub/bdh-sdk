@@ -1,5 +1,8 @@
 """bdh_sdk.testing.appliances: the fake hub, the seam vectors and the signed execute harness (seam S4-S16)."""
+import json
 import os
+import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -469,6 +472,288 @@ class ExecuteHarnessTests(unittest.TestCase):
         self.hub.ack(cmd.attempt_id, answer)
         self.assertEqual(self.hub.status(cid).state, "observed")
         self.assertNotIn("timed_out", self.hub.history_of(cid))
+
+
+class SendByAtEveryWaitTests(unittest.TestCase):
+    """The send-by time passing at any wait or commit before the vendor call means zero vendor writes.
+
+    The clock (``ap._clock``) is stepped past ``send_by`` at exactly one point per run: the vendor read,
+    the claim commit, the hub's preflight answer and the permit commit. Then a forced later attempt
+    must not write either (the permit stays used).
+    """
+
+    POINTS = ("read", "claim", "preflight_answer", "permit_commit")
+
+    def setUp(self):
+        global VENDOR
+        VENDOR = VendorDouble()
+        MODE.clear()
+        self.hub = FakeAppliances("lamp")
+        self.harness = ExecuteHarness(SPEC, self.hub, vendor=VENDOR)
+        self.addCleanup(self.harness.close)
+        self.ref = self.hub.add("lamp1", "lights/1", values={"online": True, "on": False})
+        self.hub.auto_dispatch = False
+        self.now = time.time()
+        p = mock.patch.object(ap, "_clock", lambda: self.now)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _run(self, point):
+        cid = self.hub._op_command({"key": "lamp1", "control": "power", "value": True,
+                                    "ticket": self.hub.ticket("lamp1", "power", True)})["command_id"]
+        cmd = self.hub.begin(cid)
+        fired = []
+
+        def late(where):
+            if where == point and not fired:
+                fired.append(where)
+                self.now = cmd.send_by + 1
+
+        claims = commands.store()
+        claim, permit, hub_preflight = claims.claim, claims.permit, self.hub.preflight
+
+        def wrap(where, fn):
+            def run(*a, **kw):
+                out = fn(*a, **kw)
+                late(where)
+                return out
+            return run
+
+        VENDOR.read_hook = lambda what: late("read")
+        with mock.patch.object(claims, "claim", wrap("claim", claim)), \
+                mock.patch.object(claims, "permit", wrap("permit_commit", permit)), \
+                mock.patch.object(self.hub, "preflight", wrap("preflight_answer", hub_preflight)):
+            answer = self.harness.send(self.ref, cmd)
+        VENDOR.read_hook = None
+        return cid, answer, fired
+
+    def test_late_at_every_point_writes_nothing(self):
+        for point in self.POINTS:
+            with self.subTest(point=point):
+                self.now = time.time()
+                cid, answer, fired = self._run(point)
+                self.assertEqual(fired, [point])  # the clock really moved there
+                self.assertEqual((answer["result"], answer.get("reason")), ("refused", "deadline"))
+                self.assertEqual(VENDOR.writes, [])
+                # A forced later attempt can't write under the used permit (or past send-by) either.
+                cmd2 = self.hub.begin(cid, force=True)
+                again = self.harness.send(self.ref, cmd2)
+                self.assertNotEqual(again.get("result"), "accepted")
+                self.assertEqual(VENDOR.writes, [])
+
+    def test_permit_stays_used_after_a_late_commit(self):
+        cid, answer, _ = self._run("permit_commit")
+        self.assertEqual(answer.get("reason"), "deadline")
+        self.assertEqual(self.hub.commands[cid]["permit"], self.hub.commands[cid]["attempts"][0]["id"])
+        self.now = time.time()  # even with time back in hand, the permit is gone
+        cmd2 = self.hub.begin(cid, force=True)
+        self.assertEqual(self.harness.send(self.ref, cmd2)["reason"], "already_permitted")
+        self.assertEqual(VENDOR.writes, [])
+
+    def test_control_in_time_writes_once(self):
+        # Negative control: with no point late, the same path writes exactly once.
+        cid, answer, fired = self._run("never")
+        self.assertEqual((fired, answer["result"]), ([], "accepted"))
+        self.assertEqual(len(VENDOR.writes), 1)
+
+
+class _RawBroker:
+    """A socket server that answers ``/rpc/appliances.command`` in one broken way per run."""
+
+    def __init__(self, mode):
+        self.mode, self.requests, self.stop = mode, [], threading.Event()
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.sock.settimeout(0.1)
+        self.url = f"http://127.0.0.1:{self.sock.getsockname()[1]}/_broker"
+        self.threads = []
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.stop.set()
+        self.thread.join(2)
+        for t in self.threads:
+            t.join(2)
+        self.sock.close()
+
+    def _serve(self):
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except (socket.timeout, OSError):
+                continue
+            t = threading.Thread(target=self._one, args=(conn,), daemon=True)
+            t.start()
+            self.threads.append(t)
+
+    def _one(self, conn):
+        with conn:
+            conn.settimeout(2)
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+            head, _, body = data.partition(b"\r\n\r\n")
+            length = int(next((ln.split(b":")[1] for ln in head.split(b"\r\n")
+                               if ln.lower().startswith(b"content-length")), b"0"))
+            while len(body) < length:
+                body += conn.recv(65536)
+            path = head.split(b" ")[1].decode()
+            if path.endswith("/rpc/appliances.command"):
+                self.requests.append(json.loads(body))
+            self._answer(conn)
+
+    def _answer(self, conn):
+        def http(status, body, length=None, ctype="application/json"):
+            conn.sendall(b"HTTP/1.1 %d X\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+                         % (status, ctype.encode(), len(body) if length is None else length) + body)
+
+        m = self.mode
+        if m == "timeout_after_send":
+            time.sleep(0.8)  # past the client's 0.5 s, after it sent everything
+        elif m == "reset_after_send":
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        elif m == "truncated_body":
+            http(200, b'{"ok": true, "result": {"command_id": "c1", "sta', length=80)
+        elif m == "non_json_200":
+            http(200, b"<html>ok</html>", ctype="text/html")
+        elif m == "empty_200":
+            http(200, b"")
+        elif m == "wrong_schema_200_list":
+            http(200, b"[1, 2]")
+        elif m == "wrong_schema_200_no_ok":
+            http(200, b'{"result": {"command_id": "c1", "state": "accepted"}}')
+        elif m == "wrong_schema_200_ok_false":
+            http(200, b'{"ok": false, "error": {"code": "invalid"}}')
+        elif m == "wrong_schema_200_bad_result":
+            http(200, b'{"ok": true, "result": {"state": "sideways"}}')
+        elif m == "http_500_json":
+            http(500, b'{"ok": false, "error": {"code": "error", "message": "boom"}}')
+        elif m == "http_500_html":
+            http(500, b"<html>boom</html>", ctype="text/html")
+        elif m == "http_502":
+            http(502, b"bad gateway", ctype="text/plain")
+        elif m == "http_503_json":
+            http(503, b'{"ok": false, "error": {"code": "unavailable"}}')
+        elif m == "http_404_html":
+            http(404, b"<html>nope</html>", ctype="text/html")
+        elif m == "readable_no_400":
+            http(400, b'{"ok": false, "error": {"code": "invalid", "message": "bad value"}}')
+        else:
+            raise AssertionError(m)
+
+
+class TransportFailureTests(unittest.TestCase):
+    """Every way ``client.command`` can fail to get a readable answer, through the real rpc client.
+
+    Only two are definitely not sent (no connection was ever made); every other one may hide a
+    command the hub took, so it must never read "Not sent": it retries once with the same request
+    id and then shows "Not confirmed".
+    """
+
+    NOT_SENT = ("connect_refused", "connect_timeout")
+    MAYBE_SENT = ("timeout_after_send", "reset_after_send", "truncated_body", "non_json_200", "empty_200",
+                  "wrong_schema_200_list", "wrong_schema_200_no_ok", "wrong_schema_200_ok_false",
+                  "wrong_schema_200_bad_result", "http_500_json", "http_500_html", "http_502", "http_503_json",
+                  "http_404_html")
+
+    def setUp(self):
+        p = mock.patch.object(ap, "COMMAND_RETRY_DELAY", 0)
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(rpc.uninstall)
+
+    def _command(self, url):
+        rpc.install(rpc.Client(url, "tok", retries=0, timeout=0.5))
+        with self.assertLogs("bdh_sdk.appliances", "WARNING"):
+            return ap.client.command("lamp1", "power", True, "bdhpt1.x", request_id="r-1")
+
+    def _words(self, res):
+        return ap.result_text(res.state, res.reason).words
+
+    def test_definitely_not_sent(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()  # nothing listens: refused
+        res = self._command(f"http://127.0.0.1:{port}/_broker")
+        self.assertEqual((res.state, res.reason, self._words(res)), ("refused", "hub_unreachable", "Not sent"))
+
+        server = _RawBroker("readable_no_400")
+        self.addCleanup(server.close)
+
+        def no_connect(conn):
+            raise TimeoutError("timed out")  # the connect timed out: no byte left
+
+        with mock.patch("http.client.HTTPConnection.connect", no_connect):
+            res = self._command(server.url)
+        self.assertEqual((res.state, res.reason, self._words(res)), ("refused", "hub_unreachable", "Not sent"))
+        self.assertEqual(server.requests, [])
+
+    def test_maybe_sent_is_never_not_sent(self):
+        for mode in self.MAYBE_SENT:
+            with self.subTest(mode=mode):
+                server = _RawBroker(mode)
+                try:
+                    res = self._command(server.url)
+                finally:
+                    server.close()
+                self.assertEqual((res.state, res.command_id), ("timed_out", None))
+                self.assertEqual(self._words(res), "Not confirmed")
+                self.assertNotEqual(self._words(res), "Not sent")
+                # One retry, with the same request id, and only then "Not confirmed".
+                self.assertEqual([r["request_id"] for r in server.requests], ["r-1", "r-1"])
+
+    def test_every_mode_is_classified(self):
+        self.assertFalse(set(self.NOT_SENT) & set(self.MAYBE_SENT))
+        modes = {ln.split('"')[1] for ln in Path(__file__).read_text(encoding="utf-8").splitlines()
+                 if ln.strip().startswith(("if m == \"", "elif m == \""))}
+        self.assertEqual(modes - {"readable_no_400"}, set(self.MAYBE_SENT))
+
+    def test_control_a_readable_no_is_refused_without_retry(self):
+        # Negative control: the hub's readable no is a real refusal, sent once and never retried.
+        server = _RawBroker("readable_no_400")
+        self.addCleanup(server.close)
+        rpc.install(rpc.Client(server.url, "tok", retries=0, timeout=0.5))
+        res = ap.client.command("lamp1", "power", True, "bdhpt1.x", request_id="r-1")
+        self.assertEqual((res.state, res.reason), ("refused", "hub_unreachable"))
+        self.assertEqual(len(server.requests), 1)
+
+    def test_rpc_errors_say_maybe_sent(self):
+        for mode in self.MAYBE_SENT:
+            if mode == "wrong_schema_200_bad_result":
+                continue  # a readable envelope: the SDK's CommandResult check catches it (above)
+            for deadline in (None, 5.0):  # _send and the deadline-bound _send_by
+                with self.subTest(mode=mode, deadline=deadline):
+                    server = _RawBroker(mode)
+                    try:
+                        with self.assertRaises(rpc.BrokerError) as e:
+                            rpc.Client(server.url, "tok", retries=0, timeout=0.5).call(
+                                "appliances.command", {},
+                                deadline=None if deadline is None else time.monotonic() + deadline)
+                    finally:
+                        server.close()
+                    self.assertTrue(e.exception.maybe_sent)
+
+    def test_rpc_connect_failures_say_not_sent(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        for deadline in (None, 5.0):
+            with self.subTest(deadline=deadline):
+                with self.assertRaises(rpc.BrokerError) as e:
+                    rpc.Client(f"http://127.0.0.1:{port}/_broker", "tok", retries=0, timeout=0.5).call(
+                        "appliances.command", {}, deadline=None if deadline is None else time.monotonic() + deadline)
+                self.assertFalse(e.exception.maybe_sent)
+
+    def test_maybe_sent_is_keyword_only(self):
+        with self.assertRaises(TypeError):
+            rpc.BrokerError("m", "c", 500, None, None, True)
 
 
 if __name__ == "__main__":

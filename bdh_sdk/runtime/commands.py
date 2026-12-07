@@ -257,7 +257,7 @@ def execute(module, appliance, command, target, claims=None):
 
     claims = claims or store()
     claims.prune()
-    if time.time() >= command.send_by:
+    if ap._clock() >= command.send_by:
         return refused("deadline", "The command's send-by time passed.")
     try:
         what, answer = claims.claim(command, target)

@@ -17,11 +17,19 @@ co-signed). Needs a hub with the matching broker ops before apps use it.
   `ap.preflight` (the hub's one write permit per command), served as the
   signed `POST /_bdh/appliances/execute` with a local command store and the
   image/version/binding fence; `ap.report(..., command=cmd)` as evidence.
+  `ap.preflight` checks `send_by` again after the hub's answer and the
+  permit's commit: a late one is `Refused("deadline")`, with no write and
+  the permit still used.
 - **Consumers:** `ap.client` (`state`, `history`, `command`, `status`,
   `wait`, `next_allowed`) with permissions
   `appliances.read|history|control:<contract>`; `ap.ticket(request)`;
   `ap.result_text`. `command` retries a lost answer once with the same
   `request_id` and reports "Not confirmed" when the hub may have taken it.
+- **rpc:** `BrokerError.maybe_sent` (keyword-only). Only a connection that
+  was never made, or a readable 4xx error, is "not sent"; a timeout or reset
+  once connected, a 5xx, or an answer that can't be read (truncated, not
+  JSON, a 200 without `ok`) may have been acted on. The client connects with
+  `http.client` so the two are told apart.
 - **embed.js:** `bdh.ticket({key, control, value})` and
   `bdh.confirm({key, control, value})` through the hub shell; a string
   `bdh.confirm(message)` is unchanged.
