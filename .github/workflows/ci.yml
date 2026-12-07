@@ -89,3 +89,13 @@ jobs:
       sdk_repo: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
       sdk_ref: ${{ github.event.pull_request.head.sha || github.sha }}
       sdk_in_runtime: true
+
+  app-ci-defaults:
+    # The class test for app-ci's SDK choice: a scaffold app through this
+    # commit's app-ci.yml on default inputs (hub main, no sdk_ref), so a hub
+    # that needs a newer SDK than v0 can't break every app's CI unnoticed.
+    uses: ./.github/workflows/app-ci.yml
+    with:
+      app_id: sample_app
+      scaffold: true
+      image: false

@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.64.1 (2026-12-07)
+
+CI-only maintenance release on `release/0.64` so `v0` (and every app's
+`app-ci.yml@v0`) picks it up; no runtime or library changes.
+
+- `app-ci.yml` installs exactly the bdh-sdk the checked-out hub pins in its
+  `requirements.txt` when `sdk_ref` is empty, which is now the default (was
+  `v0`). It used to install `v0` over the hub's pin, so when hub main moved to
+  0.65.0b3 every app on the defaults failed with `ImportError: cannot import
+  name 'TEXT'` (BlackDiamondHub#549).
+- An explicit `sdk_ref` older than the hub's pin fails in a new `sdk` job with
+  a message saying what to change, instead of deep in the hub.
+- `sdk_ref: v0`, the moving "current stable" alias, means the same as empty
+  (the hub's pin), so apps that still set it keep passing. Any other explicit
+  ref older than the hub's pin still fails.
+- stack-e2e gets the same default: an empty `sdk_ref` (or `v0`) uses the SDK
+  of the stack's pinned hub.
+- The new `sdk` job resolves `hub_ref` and any explicit `sdk_ref` to commits
+  once; the hub, selenium, image and stack-e2e jobs use those commits, so a
+  branch that moves mid-run can't give jobs different code.
+- A hub bdh-sdk pin app-ci can't read (markers, `--hash`, continuations, `-r`
+  or `-c` includes, VCS pins other than `@v<version>`, more than one line)
+  fails the run with a clear message instead of being taken for "no pin".
+- `release.yml` publishes and verifies the release assets before moving `v0`
+  (`.github/scripts/release.sh`). A rerun finishes a release an earlier run
+  left half done: a tag with no release, a release missing an asset, or a
+  draft left by a create that died before publishing (published explicitly).
+  v0 moves only after both assets download from the public, unauthenticated
+  release URL the hub pins.
+- New CI job `app-ci-defaults`: a scaffold app through `app-ci.yml` on its
+  default inputs against hub main (input `scaffold`, for bdh-sdk's own CI).
+
 ## 0.64.0 (2026-12-06)
 
 Promotes 0.64.0b4 to stable with no code changes (soaked on Mercer Island
