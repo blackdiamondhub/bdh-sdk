@@ -7,16 +7,20 @@ old un-namespaced names keep working during migration.
 
 This module does not import Django at import time.
 """
+import contextlib
+import contextvars
 import os
 import re
 import sys
 import unicodedata
 
-__all__ = ["MissingSetting", "app_setting", "as_bool", "clean_text", "normalize_text", "set_store",
-           "setting_name"]
+__all__ = ["MissingSetting", "SettingsUnavailable", "app_setting", "as_bool", "clean_text",
+           "normalize_text", "set_store", "setting_name", "strict"]
 
 _MISSING = object()
 _store = None
+# Set inside strict(): (deadline,) - a tuple so None (no deadline) is distinct from unset.
+_strict = contextvars.ContextVar("bdh_settings_strict", default=None)
 _NON_ALNUM = re.compile(r"[^A-Za-z0-9]")
 
 _TRUE = frozenset({"1", "true", "yes", "on"})
@@ -28,6 +32,29 @@ class MissingSetting(KeyError):
 
     def __str__(self):
         return str(self.args[0]) if self.args else "missing setting"
+
+
+class SettingsUnavailable(Exception):
+    """Under :func:`strict`, the saved-settings store couldn't be read."""
+
+
+@contextlib.contextmanager
+def strict(deadline=None):
+    """Read saved settings authoritatively inside this block.
+
+    Normally :func:`app_setting` may answer from a short cache, or from the
+    last value it saw when the hub can't be reached. Inside ``strict()`` each
+    lookup asks the store now and raises :class:`SettingsUnavailable` when it
+    can't (by ``deadline``, a ``time.monotonic()`` value, if given). "Nothing
+    saved" still falls through to the environment and the default. Use it
+    for a check that must not act on an old value, e.g. a safety limit read
+    right before a write.
+    """
+    token = _strict.set((deadline,))
+    try:
+        yield
+    finally:
+        _strict.reset(token)
 
 
 def setting_name(app_id, key):
@@ -166,10 +193,23 @@ def app_setting(app_id, key, default=_MISSING, *, legacy=(), cast=None):
     value = _MISSING
 
     if _store is not None:
+        mode = _strict.get()
         try:
-            value = _store(app_id, key)
+            if mode is None:
+                value = _store(app_id, key)
+            elif hasattr(_store, "fresh"):
+                value = _store.fresh(app_id, key, deadline=mode[0])
+            else:
+                # A store without a cache (the hub's own, on its database).
+                value = _store(app_id, key)
         except KeyError:
             value = _MISSING
+        except SettingsUnavailable:
+            raise
+        except Exception as exc:
+            if mode is None:
+                raise
+            raise SettingsUnavailable(f"setting {app_id}.{key}: {exc}") from exc
 
     if value is _MISSING:
         for env_name in (name, *legacy):

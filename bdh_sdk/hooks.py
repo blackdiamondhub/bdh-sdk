@@ -16,7 +16,8 @@ from datetime import timezone
 from importlib import import_module
 
 from .plugins import (
-    STATUS_LEVELS, INFO, Action, Card, Reading, Shortcut, Status, StatusRow, Stay,
+    STATUS_LEVELS, STEPPER_MAX_ACTIONS, STEPPER_TEXT_MAX, INFO, Action, Card, Reading, Shortcut,
+    Status, StatusRow, Stay, Stepper,
 )
 from .provides import (
     BACKGROUNDS, LIVE, MAX_SAVER_IMAGES, SAVER, SAVER_TEXT_MAX, SEASON, STATS, Background,
@@ -24,7 +25,7 @@ from .provides import (
 )
 from .settings import _django_settings
 
-__all__ = ["HOOKS", "HookNotFound", "run"]
+__all__ = ["HOOKS", "HookNotFound", "clean_action", "clean_stepper", "run"]
 
 log = logging.getLogger(__name__)
 
@@ -83,17 +84,83 @@ def _image_url(url):
     return url if re.match(r"(https?://|/(?!/))", url) else ""
 
 
-def _actions_value(actions):
+def _action_dict(a):
+    if not isinstance(a, Action):
+        raise TypeError(f"status action is {type(a).__name__}")
+    return {"id": a.id, "icon": a.icon, "label": a.label, "primary": a.primary,
+            "disabled": getattr(a, "disabled", False)}
+
+
+def clean_action(d):
+    """The wire form of one action dict, or None when it breaks a rule.
+
+    ``id`` must be a slug, ``icon`` and ``label`` strs, ``primary`` and
+    ``disabled`` real bools when present (never coerced; a missing one is
+    False). The hub checks the same rules on what it receives; both suites
+    share one table of test vectors (``tests/test_status_wire.py``).
+    """
+    if not isinstance(d, dict):
+        return None
+    aid, icon, label = d.get("id"), d.get("icon", ""), d.get("label", "")
+    primary, disabled = d.get("primary", False), d.get("disabled", False)
+    if not isinstance(aid, str) or not _SLUG.fullmatch(aid):
+        return None
+    if not isinstance(icon, str) or not isinstance(label, str):
+        return None
+    if type(primary) is not bool or type(disabled) is not bool:
+        return None
+    out = {"id": aid, "icon": icon, "label": label, "primary": primary}
+    if disabled:
+        out["disabled"] = True  # left out when False, so old wire dicts are unchanged
+    return out
+
+
+def clean_stepper(d, row_action_ids):
+    """The wire form of a row's stepper dict, or None when it breaks a rule.
+
+    ``down`` and ``up`` must be valid actions with ids distinct from each
+    other and from every regular action on the row (``row_action_ids``);
+    ``text`` a str of at most :data:`STEPPER_TEXT_MAX` characters; ``icon``
+    a str. The row may carry at most :data:`STEPPER_MAX_ACTIONS` regular
+    actions. A stepper that fails is dropped; its row is kept.
+    """
+    if not isinstance(d, dict):
+        return None
+    ids = list(row_action_ids)
+    if len(ids) > STEPPER_MAX_ACTIONS:
+        return None
+    down, up = clean_action(d.get("down")), clean_action(d.get("up"))
+    text, icon = d.get("text"), d.get("icon", "")
+    if down is None or up is None or down["id"] == up["id"]:
+        return None
+    if down["id"] in ids or up["id"] in ids:
+        return None
+    if not isinstance(text, str) or len(text) > STEPPER_TEXT_MAX or not isinstance(icon, str):
+        return None
+    return {"down": down, "up": up, "text": text, "icon": icon}
+
+
+def _actions_value(actions, dropped=None):
     items = []
     for a in actions:
-        if not isinstance(a, Action):
-            raise TypeError(f"status action is {type(a).__name__}")
-        if not _SLUG.fullmatch(a.id):
-            log.warning("Skipping status action with invalid id %r", a.id)
+        item = clean_action(_action_dict(a))
+        if item is None:
+            log.warning("Skipping status action %r: invalid", getattr(a, "id", a))
+            if dropped is not None:
+                dropped.append(("action", getattr(a, "id", a)))
             continue
-        items.append({"id": a.id, "icon": a.icon, "label": a.label,
-                      "primary": bool(a.primary)})
+        items.append(item)
     return items
+
+
+def _stepper_dict(s):
+    if not isinstance(s, Stepper):
+        return None
+    try:
+        return {"down": _action_dict(s.down), "up": _action_dict(s.up),
+                "text": s.text, "icon": s.icon}
+    except TypeError:
+        return None
 
 
 def readings_value(readings, what):
@@ -105,7 +172,13 @@ def readings_value(readings, what):
     return items
 
 
-def status_value(result):
+def status_value(result, dropped=None):
+    """The wire dict for a status hook's result.
+
+    Invalid rows, actions and steppers are logged and left out; when
+    ``dropped`` is a list, each one left out is appended to it
+    (``bdh_sdk.testing.status_wire`` uses this to fail loudly).
+    """
     if result is None:
         return None
     if isinstance(result, str):
@@ -119,18 +192,30 @@ def status_value(result):
     for row in result.rows:
         if not isinstance(row, StatusRow):
             raise TypeError(f"status row is {type(row).__name__}")
-        if not _SLUG.fullmatch(row.id):
+        if not isinstance(row.id, str) or not _SLUG.fullmatch(row.id):
             log.warning("Skipping status row with invalid id %r", row.id)
+            if dropped is not None:
+                dropped.append(("row", row.id))
             continue
-        rows.append({
+        item = {
             "id": row.id,
             "title": row.title,
             **countdown("detail", row.detail, row.ends_at, now),
             "image": _image_url(row.image),
             "dimmed": bool(row.dimmed),
-            "actions": _actions_value(row.actions),
-        })
-    actions = _actions_value(result.actions)
+            "actions": _actions_value(row.actions, dropped),
+        }
+        raw = getattr(row, "stepper", None)
+        if raw is not None:
+            stepper = clean_stepper(_stepper_dict(raw), [a["id"] for a in item["actions"]])
+            if stepper is None:
+                log.warning("Skipping invalid stepper on status row %r", row.id)
+                if dropped is not None:
+                    dropped.append(("stepper", row.id))
+            else:
+                item["stepper"] = stepper
+        rows.append(item)
+    actions = _actions_value(result.actions, dropped)
     readings = readings_value(result.readings, "status")
     if rows:
         value["rows"] = rows
@@ -140,6 +225,8 @@ def status_value(result):
         value["readings"] = readings
     if result.refresh:
         value["refresh"] = max(MIN_REFRESH, int(result.refresh))
+    if getattr(result, "fresh", True) is not True:
+        value["fresh"] = False
     return value
 
 

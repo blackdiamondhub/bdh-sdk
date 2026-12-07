@@ -64,8 +64,12 @@ class AppState:
     def __init__(self, app_id):
         self.app_id = _check_app_id(app_id)
 
-    def get(self, key, default=None):
+    def get(self, key, default=None, *, deadline=None):
+        """The value, or ``default`` when unset. ``deadline`` (``time.monotonic()``)
+        bounds a broker read; backends without it (memory, the hub's own) ignore it."""
         try:
+            if deadline is not None and getattr(_backend, "takes_deadline", False):
+                return _backend.get(self.app_id, key, deadline=deadline)
             return _backend.get(self.app_id, key)
         except KeyError:
             return default
