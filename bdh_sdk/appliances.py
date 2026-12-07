@@ -1183,9 +1183,22 @@ class CommandResult:
 
     @classmethod
     def from_dict(cls, d):
+        """Parse the hub's result; ``ValueError`` when it isn't one.
+
+        Every state but ``refused`` is a command the hub holds, so it needs a
+        valid ``command_id``: an answer that claims ``accepted`` or ``observed``
+        without one is malformed (and, in :meth:`_Client.command`, maybe sent).
+        A ``refused`` result may have none (it was turned away before it became
+        a command), but an id it does carry must be valid.
+        """
         _dict("command result", d)
-        return cls(d.get("command_id") or d.get("id"), d.get("state"), d.get("reason"), d.get("at"),
-                   d.get("value_observed"))
+        cid = d["command_id"] if "command_id" in d else d.get("id")
+        state = d.get("state")
+        if state == "refused":
+            cid = _id("command id", cid, optional=True)
+        else:
+            cid = _id("command id", cid)
+        return cls(cid, state, d.get("reason"), d.get("at"), d.get("value_observed"))
 
 
 @dataclass(frozen=True)
@@ -1673,11 +1686,12 @@ class _Client:
         - nothing reached the hub either time (no connection was made):
           ``refused(hub_unreachable)``, "Not sent";
         - once an attempt may have been sent (an answer that can't be read,
-          a timeout, a 5xx), the retry settles it only with a command
-          (accepted or later) or with a refusal the hub marks as the replay
-          of this ``request_id`` (``replayed: true`` and the same
-          ``request_id``). Any other answer, a readable 4xx or a fresh
-          refusal included, says nothing about the first attempt, so it's
+          a timeout, a 5xx), the retry settles it only with a command that
+          has a valid ``command_id`` (and this ``request_id`` when the hub
+          echoes one) or with a refusal the hub marks as the replay of this
+          ``request_id`` (``replayed: true`` and the same ``request_id``).
+          Any other answer, a readable 4xx, a fresh refusal or a result
+          without a valid ``command_id`` included, says nothing about the first attempt, so it's
           ``timed_out`` with no ``command_id``, shown as "Not confirmed";
           the appliance's next reading settles it.
         """
@@ -1712,9 +1726,15 @@ class _Client:
                     # The hub said ok with a result that isn't one: it may have taken the command.
                     maybe, why = True, "bad_response"
                 else:
-                    if not maybe or result.state != "refused" or _replay_of(answer, payload["request_id"]):
+                    echoed = answer.get("request_id", payload["request_id"])
+                    if not maybe:
                         return result
-                    why = "refusal_not_a_replay"
+                    if echoed != payload["request_id"]:
+                        why = "another_request"  # the hub's answer to some other request: says nothing
+                    elif result.state != "refused" or _replay_of(answer, payload["request_id"]):
+                        return result  # a command (with its id) or the recorded refusal of this request
+                    else:
+                        why = "refusal_not_a_replay"
             if attempt == 0:
                 log.warning("appliances.command %s: no readable answer from the hub (%s); retrying once",
                             payload["request_id"], why)

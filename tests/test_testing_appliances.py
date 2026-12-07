@@ -558,6 +558,47 @@ class SendByAtEveryWaitTests(unittest.TestCase):
         self.assertEqual(len(VENDOR.writes), 1)
 
 
+class CommandResultParseTests(unittest.TestCase):
+    """``CommandResult.from_dict`` across every state: only ``refused`` may lack a command id."""
+
+    BAD_IDS = {"missing": ..., "null": None, "empty": "", "int": 7, "list": ["c1"], "control_char": "c\x001",
+               "too_long": "c" * 300}
+
+    def _d(self, state, cid):
+        d = {"state": state, "reason": "send_error" if state in ("failed", "refused") else None, "at": 1.0}
+        if cid is not ...:
+            d["command_id"] = cid
+        return d
+
+    def test_every_state_with_a_valid_id_parses(self):
+        for state in ap.STATES:
+            with self.subTest(state=state):
+                self.assertEqual(ap.CommandResult.from_dict(self._d(state, "c1")).command_id, "c1")
+                self.assertEqual(ap.CommandResult.from_dict({"id": "c1", "state": state,
+                                                             "reason": self._d(state, 1)["reason"]}).command_id, "c1")
+
+    def test_a_command_state_without_a_valid_id_is_malformed(self):
+        for state in ap.STATES:
+            if state == "refused":
+                continue
+            for name, cid in self.BAD_IDS.items():
+                with self.subTest(state=state, id=name):
+                    with self.assertRaises(ValueError):
+                        ap.CommandResult.from_dict(self._d(state, cid))
+
+    def test_a_refusal_may_have_no_id_but_not_a_bad_one(self):
+        for name, cid in self.BAD_IDS.items():
+            with self.subTest(id=name):
+                if name in ("missing", "null"):
+                    self.assertIsNone(ap.CommandResult.from_dict(self._d("refused", cid)).command_id)
+                else:
+                    with self.assertRaises(ValueError):
+                        ap.CommandResult.from_dict(self._d("refused", cid))
+
+    def test_every_state_is_covered(self):
+        self.assertEqual(set(ap.STATES), {"accepted", "dispatched", "observed", "timed_out", "refused", "failed"})
+
+
 class _RawBroker:
     """A socket server that answers ``/rpc/appliances.command`` in one way per request.
 
@@ -675,6 +716,25 @@ class _RawBroker:
         elif m == "replayed_refusal":
             http(200, b'{"ok": true, "result": {"command_id": null, "state": "refused", "reason": "rate_limited",'
                       b' "request_id": "r-1", "replayed": true}}')
+        elif m == "no_id_observed":
+            http(200, b'{"ok": true, "result": {"state": "observed"}}')
+        elif m == "no_id_accepted":
+            http(200, b'{"ok": true, "result": {"state": "accepted", "request_id": "r-1"}}')
+        elif m == "null_id_dispatched":
+            http(200, b'{"ok": true, "result": {"command_id": null, "state": "dispatched"}}')
+        elif m == "empty_id_observed":
+            http(200, b'{"ok": true, "result": {"command_id": "", "state": "observed"}}')
+        elif m == "wrong_type_id_observed":
+            http(200, b'{"ok": true, "result": {"command_id": 7, "state": "observed"}}')
+        elif m == "malformed_id_failed":
+            http(200, b'{"ok": true, "result": {"command_id": "c\\u00001", "state": "failed", "reason": "send_error"}}')
+        elif m == "too_long_id_timed_out":
+            http(200, b'{"ok": true, "result": {"command_id": "' + b"c" * 300 + b'", "state": "timed_out"}}')
+        elif m == "bad_id_refusal_replayed":
+            http(200, b'{"ok": true, "result": {"command_id": 7, "state": "refused", "reason": "rate_limited",'
+                      b' "request_id": "r-1", "replayed": true}}')
+        elif m == "other_request_accepted":
+            http(200, b'{"ok": true, "result": {"command_id": "c2", "state": "accepted", "request_id": "r-2"}}')
         elif m == "success_accepted":
             http(200, b'{"ok": true, "result": {"command_id": "c1", "state": "accepted"}}')
         elif m == "success_replayed":
@@ -696,7 +756,13 @@ class TransportFailureTests(unittest.TestCase):
     MAYBE_SENT = ("timeout_after_send", "reset_after_send", "truncated_body", "non_json_200", "empty_200",
                   "wrong_schema_200_list", "wrong_schema_200_no_ok", "wrong_schema_200_ok_false",
                   "wrong_schema_200_bad_result", "http_500_json", "http_500_html", "http_502", "http_503_json",
-                  "http_404_html")
+                  "http_404_html", "no_id_observed", "no_id_accepted", "null_id_dispatched", "empty_id_observed",
+                  "wrong_type_id_observed", "malformed_id_failed", "too_long_id_timed_out",
+                  "bad_id_refusal_replayed")
+    #: Readable ok envelopes whose result isn't a valid CommandResult (the rpc layer passes them).
+    BAD_RESULTS = ("wrong_schema_200_bad_result", "no_id_observed", "no_id_accepted", "null_id_dispatched",
+                   "empty_id_observed", "wrong_type_id_observed", "malformed_id_failed", "too_long_id_timed_out",
+                   "bad_id_refusal_replayed")
 
     def setUp(self):
         p = mock.patch.object(ap, "COMMAND_RETRY_DELAY", 0)
@@ -748,7 +814,8 @@ class TransportFailureTests(unittest.TestCase):
     # Answers a retry can get after the first attempt may have been sent, besides MAYBE_SENT.
     READABLE_NOS = ("readable_no_400", "http_400_reason", "http_401_json", "http_403_json", "http_404_json",
                     "http_409_reused", "http_429_json")
-    UNATTRIBUTED_REFUSALS = ("fresh_refusal_200", "refusal_request_id_only", "replayed_refusal_other_id")
+    UNATTRIBUTED_REFUSALS = ("fresh_refusal_200", "refusal_request_id_only", "replayed_refusal_other_id",
+                             "other_request_accepted")
     #: The only retry answers that settle a maybe-sent first attempt, and what they settle it to.
     SETTLES = {"success_accepted": ("accepted", None), "success_replayed": ("dispatched", None),
                "replayed_refusal": ("refused", "rate_limited")}
@@ -817,7 +884,7 @@ class TransportFailureTests(unittest.TestCase):
 
     def test_rpc_errors_say_maybe_sent(self):
         for mode in self.MAYBE_SENT:
-            if mode == "wrong_schema_200_bad_result":
+            if mode in self.BAD_RESULTS:
                 continue  # a readable envelope: the SDK's CommandResult check catches it (above)
             for deadline in (None, 5.0):  # _send and the deadline-bound _send_by
                 with self.subTest(mode=mode, deadline=deadline):
@@ -842,6 +909,18 @@ class TransportFailureTests(unittest.TestCase):
                     rpc.Client(f"http://127.0.0.1:{port}/_broker", "tok", retries=0, timeout=0.5).call(
                         "appliances.command", {}, deadline=None if deadline is None else time.monotonic() + deadline)
                 self.assertFalse(e.exception.maybe_sent)
+
+    def test_bad_results_are_rpc_successes(self):
+        # Control for the skip above: the rpc layer hands these over; only CommandResult rejects them.
+        for mode in self.BAD_RESULTS:
+            with self.subTest(mode=mode):
+                server = _RawBroker(mode)
+                try:
+                    answer = rpc.Client(server.url, "tok", retries=0, timeout=0.5).call("appliances.command", {})
+                finally:
+                    server.close()
+                with self.assertRaises(ValueError):
+                    ap.CommandResult.from_dict(answer)
 
     def test_maybe_sent_is_keyword_only(self):
         with self.assertRaises(TypeError):
