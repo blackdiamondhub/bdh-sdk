@@ -41,7 +41,8 @@ on:
         description: >-
           Git ref of blackdiamondhub/bdh-sdk to install. Empty (the default)
           installs exactly the bdh-sdk the checked-out hub pins in its
-          requirements.txt, so the hub and SDK can't be out of step. A ref
+          requirements.txt, so the hub and SDK can't be out of step. `v0`
+          (the moving stable alias) means the same as empty. Any other ref
           older than the hub's pin fails the run.
         required: false
         type: string
@@ -115,6 +116,7 @@ jobs:
       spec: ${{ steps.pick.outputs.spec }}
       version: ${{ steps.pick.outputs.version }}
       hub_pin: ${{ steps.pick.outputs.hub_pin }}
+      sdk_ref: ${{ steps.pick.outputs.sdk_ref }}
     steps:
       - name: Checkout the hub's requirements
         uses: actions/checkout@v4
@@ -143,7 +145,8 @@ jobs:
           # BEGIN bdh_sdk_pin
           """Pick the bdh-sdk an app is tested with (bdh-sdk app-ci.yml).
 
-          No sdk_ref: exactly the hub's own requirements.txt pin. An sdk_ref:
+          No sdk_ref, or v0 (the moving "current stable" alias): exactly the
+          hub's own requirements.txt pin. Any other sdk_ref:
           that ref, but never older than the hub's pin (the hub imports what
           its pin provides, so an older SDK fails with an ImportError deep in
           the hub instead of a clear message).
@@ -156,6 +159,14 @@ jobs:
 
           REPO = "https://github.com/blackdiamondhub/bdh-sdk"
           NAME = re.compile(r"^bdh[-_.]sdk(?![\w.-])", re.I)
+          # Moving aliases that mean "the hub's pin", not a fixed SDK.
+          ALIASES = ("v0",)
+
+
+          def effective_ref(sdk_ref):
+              """The sdk_ref app-ci applies: "" (the hub's pin) for empty or an alias."""
+              sdk_ref = (sdk_ref or "").strip()
+              return "" if sdk_ref in ALIASES else sdk_ref
 
 
           def hub_pin(text):
@@ -179,21 +190,25 @@ jobs:
 
 
           def plan(text, sdk_ref):
-              """{spec, hub_pin, note} to install for this hub and sdk_ref."""
+              """{spec, hub_pin, sdk_ref, note} to install for this hub and sdk_ref."""
               line, version = hub_pin(text)
-              sdk_ref = (sdk_ref or "").strip()
+              given = (sdk_ref or "").strip()
+              sdk_ref = effective_ref(given)
               if sdk_ref:
                   return {"spec": f"bdh-sdk @ git+{REPO}@{sdk_ref}", "hub_pin": version or "",
-                          "note": f"sdk_ref {sdk_ref}"}
+                          "sdk_ref": sdk_ref, "note": f"sdk_ref {sdk_ref}"}
+              alias = f" (sdk_ref {given} means the hub's pin)" if given else ""
               if line:
-                  return {"spec": line, "hub_pin": version or "", "note": "the hub's pin"}
+                  return {"spec": line, "hub_pin": version or "", "sdk_ref": "",
+                          "note": "the hub's pin" + alias}
               # A hub from before it pinned bdh-sdk: the stable SDK, as before.
-              return {"spec": f"bdh-sdk @ git+{REPO}@v0", "hub_pin": "",
+              return {"spec": f"bdh-sdk @ git+{REPO}@v0", "hub_pin": "", "sdk_ref": "",
                       "note": "v0 (the hub doesn't pin bdh-sdk)"}
 
 
           def problem(installed, hub_pin_version, sdk_ref, hub_ref):
               """Why this install mustn't be tested against this hub, or None."""
+              sdk_ref = effective_ref(sdk_ref)
               if not hub_pin_version:
                   return None
               from packaging.version import Version
@@ -213,7 +228,7 @@ jobs:
               if argv[1] == "plan":
                   with open(argv[2], encoding="utf-8") as f:
                       out = plan(f.read(), argv[3] if len(argv) > 3 else "")
-                  for key in ("spec", "hub_pin"):
+                  for key in ("spec", "hub_pin", "sdk_ref"):
                       print(f"{key}={out[key]}")
                   print(f"Installing bdh-sdk from {out['note']}: {out['spec']}", file=sys.stderr)
                   return 0
@@ -659,6 +674,7 @@ jobs:
     uses: blackdiamondhub/BlackDiamondHub/.github/workflows/stack-e2e.yml@b106d68367b10e64228bc0573728b9ade58760ef
     with:
       app_artifact: stack-e2e-app
-      # Same rule: empty means the SDK the stack's pinned hub uses (its
-      # stack.lock.json); an explicit sdk_ref has passed the sdk job's check.
-      sdk_ref: ${{ inputs.sdk_ref }}
+      # Same rule: empty (or v0) means the SDK the stack's pinned hub uses
+      # (its stack.lock.json); an explicit sdk_ref has passed the sdk job's
+      # check. The sdk job's output has v0 already mapped to empty.
+      sdk_ref: ${{ needs.sdk.outputs.sdk_ref }}
