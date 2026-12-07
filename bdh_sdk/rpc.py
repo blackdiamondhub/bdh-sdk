@@ -54,19 +54,29 @@ _READ_OPS = frozenset({
     "displays.status", "stays.current", "tools.list", "assistant.status",
 })
 _RETRY_STATUS = frozenset({502, 503, 504})
+# The op :func:`announce` sends: a read of the app's own state keys, served by
+# every hub to every app with no grant. (Not ``hub.brand``: hubs up to the one
+# that fixed it answer that with a 500.)
+ANNOUNCE_OP = "state.keys"
 
 
 class BrokerError(Exception):
     """The broker refused or failed a call."""
 
-    def __init__(self, message, code="error", status=None):
+    def __init__(self, message, code="error", status=None, reason=None, entity_name=None):
         super().__init__(message)
         self.code = code
         self.status = status
+        # For a refused Home Assistant call: why (bdh_sdk.ha_scope.REASONS)
+        # and the friendly name of what it was about.
+        self.reason = reason
+        self.entity_name = entity_name
 
 
 class PermissionDenied(BrokerError):
-    """The app wasn't granted what the call needs."""
+    """The app wasn't granted what the call needs. For an ``ha.call_service``
+    outside the app's scope, ``reason`` says why (e.g. ``"out_of_scope"``)
+    and ``entity_name`` names the thing, so the app can tell its user."""
 
 
 class Client:
@@ -118,9 +128,11 @@ class Client:
         error = data.get("error") or {}
         code = error.get("code") or "error"
         message = error.get("message") or f"broker returned {status}"
+        reason = error.get("reason") if isinstance(error.get("reason"), str) else None
+        name = error.get("entity_name") if isinstance(error.get("entity_name"), str) else None
         if status == 403 or code == "forbidden":
-            raise PermissionDenied(message, code, status)
-        raise BrokerError(message, code, status)
+            raise PermissionDenied(message, code, status, reason, name)
+        raise BrokerError(message, code, status, reason, name)
 
 
 class _Retry(Exception):
@@ -479,11 +491,24 @@ class HABackend:
                                                    instance)) or {}
         return {eid: [tuple(p) for p in points] for eid, points in res.items()}
 
-    def call_service(self, domain, service, entity_id, extra_data=None, instance=None):
-        ok, err = self._call("call_service", self._with({"domain": domain, "service": service,
-                                                         "entity_id": entity_id,
-                                                         "extra_data": extra_data}, instance))
+    def call_service(self, domain, service, entity_id, extra_data=None, instance=None, path=None):
+        payload = {"domain": domain, "service": service, "entity_id": entity_id,
+                   "extra_data": extra_data}
+        if path is not None:
+            payload["path"] = path
+        ok, err = self._call("call_service", self._with(payload, instance))
         return ok, err
+
+    def allowed_targets(self, domain, service, instance=None):
+        try:
+            # None (a legacy grant: the hub can't list what it reaches) stays
+            # None, so the app falls back to its own list until the admin saves.
+            return self._call("targets", self._with({"domain": domain, "service": service},
+                                                    instance))
+        except BrokerError as exc:
+            if exc.code != "unknown_op":
+                raise
+        return None  # a hub from before scoped grants: no list
 
     def upload_media(self, folder, filename, data, content_type, instance=None):
         return self._call("upload_media", self._with({"folder": folder, "filename": filename,
@@ -503,8 +528,10 @@ class HABackend:
         return _unb64(self._call("get_static", self._with({"path": path}, instance)))
 
     def ws_commands(self, *messages, instance=None):
-        return self._call("ws_commands", self._with({"messages": list(messages)}, instance),
-                          timeout=30)
+        from . import ha
+        # Raw WebSocket commands aren't available to apps: they reach every
+        # part of Home Assistant. Use registry() and the scoped calls.
+        raise ha.HAError("ws_commands is not available to apps")
 
     def get_registry(self, platform=None, instance=None):
         payload = {} if platform is None else {"platform": platform}
@@ -639,6 +666,20 @@ def install(rpc_client=None):
     _unsubscribe = events.add_listener(
         lambda patterns: desired.set("events", "events.subscribe", {"patterns": patterns}))
     return rpc_client
+
+
+def announce():
+    """Tell the hub this container is up: one cheap read of the app's own
+    state keys (:data:`ANNOUNCE_OP` for ``BDH_APP_ID``, which every hub serves
+    to every app for its own data, with no grant) on the background thread.
+    The hub sees this container's own token on it, which is what lets an
+    update's new Home Assistant access start without waiting for the app's
+    first real call. Never raises; does nothing when the broker isn't
+    installed."""
+    with _lock:
+        bg = _background
+    if bg is not None:
+        bg.send(ANNOUNCE_OP, {"app": os.environ.get(APP_ENV, "")})
 
 
 def uninstall():
