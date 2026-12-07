@@ -181,7 +181,7 @@ class RuntimeBaseTests(unittest.TestCase):
             'case "$*" in\n'
             f'  "pull -q "*-beta) {"exit 0" if beta_exists else "exit 1"} ;;\n'
             '  "pull -q "*) exit 0 ;;\n'
-            '  "image inspect "*) echo "${@: -1}@sha256:abc" | sed "s/:hub-api/-pinned:hub-api/" ;;\n'
+            '  "image inspect "*) for a; do last=$a; done; echo "$last@sha256:abc" ;;\n'
             "esac\n")
         fake.chmod(0o755)
         (Path(tmp) / "pyproject.toml").write_text(f'[project]\nname = "x"\nversion = "{version}"\n')
