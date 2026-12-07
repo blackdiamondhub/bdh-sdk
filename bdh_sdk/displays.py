@@ -27,10 +27,12 @@ def status():
     ``clients``: ``[{"ip", "last_seen", "age_seconds"}]``.
     ``screens``: ``[{"id", "name", "render"}]``, where ``render`` is ``None``
     or ``{"observed_at", "received_at", "eligible", "data"}``: ``received_at``
-    is the hub's clock when the sample arrived, ``observed_at`` the earlier of
-    that and the device's send time, less the device's own monotonic age of
-    the sample. ``eligible`` is False when the sample spent more than 10 s in
-    transit: keep it for display, but never count it toward an action.
+    is the hub's clock when the sample arrived, ``observed_at`` when the hub
+    issued the nonce the sample echoes, less the device's own monotonic age of
+    the sample (never later than the truth; never from the device clock).
+    ``eligible`` is False when the sample echoes no recent hub nonce, or was
+    over 90 s old on arrival: keep it for display, but never count it toward
+    an action.
     ``data`` is the v1 sample dict (``screen_on``, ``visible``,
     ``fault_lines``, ``frame_age_s``, ...).
 

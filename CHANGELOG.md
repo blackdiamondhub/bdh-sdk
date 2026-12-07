@@ -6,7 +6,8 @@
   id and name, with its newest signed render sample from BDH Display 1.19
   (`observed_at`, `received_at`, `eligible`, `data`) or `None`. Only samples
   whose HMAC checked out on the hub get here; `eligible` is False for one
-  that spent more than 10 s in transit (never count it toward an action).
+  that echoes no recent hub nonce or was over 90 s old on arrival (never
+  count it toward an action).
   Screens are never joined to `clients` by IP. Older hubs read as
   `screens == []`. `FakeBroker.screens` sets them in tests. For the
   unifi_screens frozen-screen reboot (BlackDiamondHub
