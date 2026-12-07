@@ -536,12 +536,21 @@
         var r = holdOf(e);
         if (r) cancel(r.el, 'release');
     }, true);
-    function interrupted(e) {
+    document.addEventListener('pointercancel', function (e) {
         var r = holdOf(e);
         if (r) cancel(r.el, 'cancel');
-    }
-    document.addEventListener('pointercancel', interrupted, true);
-    document.addEventListener('lostpointercapture', interrupted, true);
+    }, true);
+    // Losing capture isn't the pointer ending: Chrome can drop a mouse's capture
+    // on the next move while the button is still down. The hold carries on
+    // without it (the move and pointerout checks above), and ends only when the
+    // pointer is no longer pressed. A removed or disabled button is cancelled by
+    // the observer as 'invalid'; pointerup and pointercancel come as their own events.
+    document.addEventListener('lostpointercapture', function (e) {
+        var r = holdOf(e);
+        if (!r) return;
+        if (!eligible(r.el)) { cancel(r.el, 'invalid'); return; }
+        if (typeof e.buttons === 'number' && !(e.buttons & 1)) cancel(r.el, 'cancel');
+    }, true);
 
     document.addEventListener('click', function (e) {
         var el = holdFrom(e.target);

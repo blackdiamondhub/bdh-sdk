@@ -245,6 +245,63 @@ class HoldButtonBrowserTests(_Browser):
         self.tick(5000)
         self.assertEqual(self.holds(), [])
 
+    # Losing pointer capture (Chrome can drop a mouse's capture on the next move with the
+    # button still down) is not the pointer ending. Each way a held pointer goes on after
+    # losing it: staying on, sliding off, letting go; and a capture lost with nothing pressed.
+    def lose_capture(self):
+        x, y = self.centre("bar")
+        # Capture set in pointerdown takes effect with the next event; release it once it has.
+        self.js("() => { window.got = 0; document.addEventListener('gotpointercapture', () => window.got++, true); }")
+        self.page.mouse.move(x + 2, y + 1)
+        self.assertEqual(self.js("window.got"), 1, "the hold never took capture")
+        self.js("""() => {
+            window.lost = 0;
+            document.addEventListener('lostpointercapture', () => window.lost++, true);
+            document.getElementById('bar').releasePointerCapture(1);
+        }""")
+        self.page.mouse.move(x + 4, y + 2)  # Chrome hands over the loss with the next event
+        self.assertEqual(self.js("window.lost"), 1)
+        self.assertFalse(self.js("document.getElementById('bar').hasPointerCapture(1)"))
+
+    def test_losing_capture_with_the_button_held_keeps_holding(self):
+        self.press()
+        self.tick(500)
+        self.lose_capture()
+        self.assertEqual(self.state(), "holding")
+        self.assertEqual(self.cancels(), [])
+        self.tick(2500)
+        self.page.mouse.up()
+        self.assertEqual(self.holds(), [["hold", "bar", "pointer"]])
+
+    def test_losing_capture_then_sliding_off_is_a_slide(self):
+        self.press()
+        self.tick(500)
+        self.lose_capture()
+        b = self.box("bar")
+        self.page.mouse.move(b["x"] + b["width"] / 2, b["y"] + b["height"] + 60)
+        self.assertEqual(self.cancels(), [["holdcancel", "bar", "slide"]])
+        self.tick(5000)
+        self.page.mouse.up()
+        self.assertEqual(self.holds(), [])
+
+    def test_losing_capture_then_letting_go_is_a_release(self):
+        self.press()
+        self.tick(800)
+        self.lose_capture()
+        self.page.mouse.up()
+        self.assertEqual(self.cancels(), [["holdcancel", "bar", "release"]])
+        self.tick(5000)
+        self.assertEqual(self.holds(), [])
+
+    def test_losing_capture_with_nothing_pressed_cancels(self):
+        self.synthetic("bar", "pointerdown", kind="mouse")
+        self.tick(500)
+        self.js("""() => document.getElementById('bar').dispatchEvent(new PointerEvent('lostpointercapture',
+            {bubbles: true, pointerId: 7, pointerType: 'mouse', isPrimary: true, buttons: 0}))""")
+        self.assertEqual(self.cancels(), [["holdcancel", "bar", "cancel"]])
+        self.tick(5000)
+        self.assertEqual(self.holds(), [])
+
     def test_other_pointers_cannot_touch_a_hold(self):
         self.synthetic("bar", "pointerdown", pid=7)
         self.tick(1000)
