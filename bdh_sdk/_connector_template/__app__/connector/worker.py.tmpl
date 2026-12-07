@@ -1,0 +1,59 @@
+"""The connector's background poll: propose devices, then report the connected ones.
+
+``register`` is safe to repeat: a device stays ``proposed`` until an admin
+connects it in hub Settings, and only then gets a key to report against.
+A device that can't be read reports ``online: false`` rather than going
+quiet, so the hub never shows a stale "on" as current.
+"""
+
+import logging
+import os
+import threading
+
+from bdh_sdk import appliances as ap
+
+from . import client
+from .reads import values
+
+log = logging.getLogger(__name__)
+
+APP_ID = "@@APP_ID@@"
+TYPE = "lights/1"
+POLL_S = 30
+
+
+def sync_once():
+    """One pass over the account's devices; the keys of the connected ones."""
+    keys = []
+    for local_id, name in client.vendor.devices().items():
+        reg = ap.register(local_id, TYPE, name)
+        if not reg.connected:
+            continue
+        keys.append(reg.key)
+        try:
+            ap.report(reg.key, values(client.vendor.read(local_id)))
+        except (ConnectionError, TimeoutError):
+            ap.report(reg.key, {"online": False})
+    return keys
+
+
+def _run(stop):
+    while not stop.is_set():
+        try:
+            sync_once()
+        except Exception:
+            log.exception("poll failed; trying again in %s s", POLL_S)
+        stop.wait(POLL_S)
+
+
+_started = None
+
+
+def start():
+    """Start the poll thread once, and only inside this app's container (not in tests or hub_smoke)."""
+    global _started
+    if _started is not None or os.environ.get("BDH_APP_ID") != APP_ID:
+        return None
+    _started = threading.Event()
+    threading.Thread(target=_run, args=(_started,), name=f"{APP_ID}-poll", daemon=True).start()
+    return _started

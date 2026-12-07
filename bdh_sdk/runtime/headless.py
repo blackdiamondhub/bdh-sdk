@@ -11,8 +11,9 @@ It answers the hub exactly like the Django runtime (the same
 
 - ``GET|HEAD /_bdh/health``: unsigned liveness for the supervisor.
 - ``GET /_bdh/manifest``, ``POST /_bdh/hook``, ``POST /_bdh/events``,
-  ``GET /_bdh/push/authorize``, ``GET /_bdh/appliances/mapping`` and
-  ``POST /_bdh/appliances/decode``.
+  ``GET /_bdh/push/authorize``, ``GET /_bdh/appliances/mapping``,
+  ``POST /_bdh/appliances/decode``, ``POST /_bdh/appliances/execute`` and
+  ``POST /_bdh/appliances/translate``.
 
 Every other request must carry the hub's signature like
 :class:`bdh_sdk.identity.IdentityMiddleware` checks it (method, full path,
@@ -79,7 +80,15 @@ def _routes():
         "/_bdh/appliances/mapping": ("GET", lambda spec, req: endpoints.appliances_mapping(spec)),
         "/_bdh/appliances/decode": (
             "POST", lambda spec, req: endpoints.appliances_decode(spec, endpoints.json_body(req.body))),
+        "/_bdh/appliances/execute": (
+            "POST", lambda spec, req: endpoints.appliances_execute(spec, endpoints.json_body(req.body))),
+        "/_bdh/appliances/translate": (
+            "POST", lambda spec, req: endpoints.appliances_translate(spec, endpoints.json_body(req.body))),
     }
+
+
+# Routes that run on the execute pool instead of the single worker (a vendor call can take seconds).
+_OWN_POOL = frozenset({"/_bdh/appliances/execute"})
 
 
 async def _send_json(send, status, payload, head=False):
@@ -172,7 +181,12 @@ def application(spec, token=None):
             return await _send_json(send, 405, {"error": "method not allowed"})
         # Every route is under /_bdh/, so the signature covered the body too.
         loop = asyncio.get_running_loop()
-        status, payload = await loop.run_in_executor(worker, handler, spec, request)
+        pool = worker
+        if path in _OWN_POOL:
+            from . import commands
+
+            pool = commands.EXECUTOR
+        status, payload = await loop.run_in_executor(pool, handler, spec, request)
         await _send_json(send, status, payload)
 
     return app

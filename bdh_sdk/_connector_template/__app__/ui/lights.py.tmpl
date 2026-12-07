@@ -1,0 +1,40 @@
+"""The page's view of the lights, read through the hub (never from the connector directly).
+
+The hub is the authority on what the app may show and who may change what:
+reads go through ``ap.client.state`` and changes through ``ap.client.command``
+with the person's ticket, so the same rules apply here as everywhere else.
+"""
+
+from bdh_sdk import appliances as ap
+
+TYPE = "lights/1"
+
+
+class Unavailable(Exception):
+    """The hub couldn't answer."""
+
+
+def lamps():
+    """``[{key, name, online, on, brightness_pct, observed_at}]`` for this app's lights."""
+    try:
+        data = ap.client.state()
+    except (ap.HubError, RuntimeError) as exc:
+        raise Unavailable(str(exc)) from None
+    out = []
+    for a in (data or {}).get("appliances", []):
+        if a.get("type") != TYPE:
+            continue
+        values = a.get("values") or {}
+        out.append({
+            "key": a["key"], "name": a.get("name") or a["key"],
+            # Unknown is not "off": None stays None all the way to the page.
+            "online": values.get("online"), "on": values.get("on"),
+            "brightness_pct": values.get("brightness_pct"), "observed_at": a.get("observed_at"),
+        })
+    return sorted(out, key=lambda lamp: lamp["name"].lower())
+
+
+def result(res):
+    """A :class:`~bdh_sdk.appliances.CommandResult` and the words to show for it."""
+    return {**res.to_dict(), "final": res.final,
+            "text": ap.result_text(res.state, res.reason, device="lamp").to_dict()}

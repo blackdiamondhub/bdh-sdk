@@ -1,0 +1,22 @@
+from bdh_sdk import ALL_MODES, PluginSpec, Tile
+
+spec = PluginSpec(
+    id="@@APP_ID@@",
+    app="@@APP_ID@@",
+    urls="@@APP_ID@@.ui.urls",
+    tiles=(
+        Tile(@@APP_TITLE_PY@@, "@@APP_ID@@_index", "@@APP_ID@@/hub/icon.svg",
+             section="lodge", modes=ALL_MODES, subtitle="Lights"),
+    ),
+    status="@@APP_ID@@.ui.homepage.status",
+    # The connector half: the hub sends commands to @@APP_ID@@.connector.execute.
+    connector="@@APP_ID@@.connector",
+    appliance_types=("lights/1",),
+    sources=("self",),
+    api_version=2,
+    permissions=("appliances.register", "appliances.report"),
+    # The example talks to nothing. A cloud vendor needs "outbound", a LAN device "lan".
+    network="none",
+    lifecycle="always",
+    memory_mb=96,
+)

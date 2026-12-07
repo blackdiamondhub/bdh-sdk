@@ -1,0 +1,18 @@
+from bdh_sdk import PluginSpec
+
+spec = PluginSpec(
+    id="@@APP_ID@@",
+    app="@@APP_ID@@",
+    # No pages: the runtime serves only the hub's /_bdh/ endpoints, without Django.
+    headless=True,
+    startup="@@APP_ID@@.connector.worker.start",
+    connector="@@APP_ID@@.connector",
+    appliance_types=("lights/1",),
+    sources=("self",),
+    api_version=2,
+    permissions=("appliances.register", "appliances.report"),
+    # The example talks to nothing. A cloud vendor needs "outbound", a LAN device "lan".
+    network="none",
+    lifecycle="always",
+    memory_mb=48,
+)

@@ -14,14 +14,15 @@ Alerts and events are fire-and-forget: they go out on one background thread
 so the caller never blocks.
 """
 import base64
+import http.client
 import json
 import logging
 import os
 import queue
+import socket
 import threading
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 from datetime import datetime
 
 __all__ = [
@@ -52,7 +53,10 @@ _READ_OPS = frozenset({
     "ha.get_all_states", "ha.get_static", "ha.instances", "ha.registry", "speakers.list", "speakers.devices",
     "secrets.get",
     "displays.status", "stays.current", "tools.list", "assistant.status",
+    "appliances.mine", "appliances.state", "appliances.history", "appliances.command_status",
+    "appliances.next_allowed", "appliances.open_commands",
 })
+# Never in _READ_OPS: appliances.preflight (one answer or fail closed) and appliances.command.
 _RETRY_STATUS = frozenset({502, 503, 504})
 # The op :func:`announce` sends: a read of the app's own state keys, served by
 # every hub to every app with no grant. (Not ``hub.brand``: hubs up to the one
@@ -61,9 +65,16 @@ ANNOUNCE_OP = "state.keys"
 
 
 class BrokerError(Exception):
-    """The broker refused or failed a call."""
+    """The broker refused or failed a call.
 
-    def __init__(self, message, code="error", status=None, reason=None, entity_name=None):
+    ``maybe_sent`` is True when the hub may have acted on it anyway: a 5xx,
+    a timeout or reset once connected, or an answer that can't be read (a
+    truncated or non-JSON body, a 200 without ``ok``). It is False only when
+    nothing reached the hub (the connection was never made) or the hub
+    answered a readable no (a 4xx error object).
+    """
+
+    def __init__(self, message, code="error", status=None, reason=None, entity_name=None, *, maybe_sent=False):
         super().__init__(message)
         self.code = code
         self.status = status
@@ -71,6 +82,7 @@ class BrokerError(Exception):
         # and the friendly name of what it was about.
         self.reason = reason
         self.entity_name = entity_name
+        self.maybe_sent = maybe_sent
 
 
 class PermissionDenied(BrokerError):
@@ -101,7 +113,7 @@ class Client:
         broker that drips bytes can't hold the caller). Past the deadline the
         call raises ``BrokerError`` with code ``"timeout"``. Writes are never
         retried. Note a write cut off this way may still be applied by the
-        hub after the caller gave up.
+        hub after the caller gave up (``maybe_sent`` says so).
         """
         body = json.dumps(payload or {}).encode()
         attempts = 1 + (self.retries if op in _READ_OPS else 0)
@@ -116,21 +128,44 @@ class Client:
                 return self._send_by(op, body, min(per_try, remaining), deadline)
             except _Retry as exc:
                 if attempt + 1 >= attempts:
-                    raise BrokerError(str(exc), "unavailable", exc.status) from None
+                    raise BrokerError(str(exc), "unavailable", exc.status, maybe_sent=exc.maybe_sent) from None
                 pause = self.backoff * (2 ** attempt)
                 if deadline is not None and time.monotonic() + pause >= deadline:
-                    raise BrokerError(str(exc), "unavailable", exc.status) from None
+                    raise BrokerError(str(exc), "unavailable", exc.status, maybe_sent=exc.maybe_sent) from None
                 time.sleep(pause)
+
+    def _connection(self, op, timeout):
+        parts = urllib.parse.urlsplit(f"{self.url}/rpc/{op}")
+        cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
+        path = parts.path + (f"?{parts.query}" if parts.query else "")
+        return cls(parts.hostname, parts.port, timeout=timeout), path
+
+    def _headers(self):
+        return {"Content-Type": "application/json", "Authorization": f"Bearer {self.token}"}
+
+    def _send(self, op, body, timeout):
+        conn, path = self._connection(op, timeout)
+        try:
+            try:
+                conn.connect()
+            except OSError as exc:
+                # No connection, so not one byte of the call left: the hub can't have seen it.
+                raise _Retry(f"broker unreachable: {exc}", None, maybe_sent=False) from None
+            try:
+                conn.request("POST", path, body=body, headers=self._headers())
+                resp = conn.getresponse()
+                status, raw = resp.status, resp.read()
+            except (OSError, http.client.HTTPException) as exc:
+                # Connected: some or all of the call may have reached the hub (a timeout, a reset,
+                # a truncated answer). Never "not sent".
+                raise _Retry(f"broker connection failed after connecting: {type(exc).__name__}", None) from None
+        finally:
+            conn.close()
+        return _parse(status, raw)
 
     def _send_by(self, op, body, timeout, deadline):
         """``_send`` with a hard ``deadline`` on the whole exchange."""
-        import http.client
-        import socket
-        from urllib.parse import urlsplit
-
-        parts = urlsplit(self.url)
-        cls = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-        conn = cls(parts.hostname, parts.port, timeout=timeout)
+        conn, path = self._connection(op, timeout)
         expired = threading.Event()
         # Our own reference: http.client detaches conn.sock from a
         # "Connection: close" response, which would leave cut() nothing to
@@ -149,70 +184,67 @@ class Client:
         timer = threading.Timer(max(0.0, deadline - time.monotonic()), cut)
         timer.daemon = True
         try:
-            conn.connect()
+            try:
+                conn.connect()
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise BrokerError(f"{op}: deadline passed", "timeout") from None
+                raise _Retry(f"broker unreachable: {exc}", None, maybe_sent=False) from None
             held[0] = conn.sock
             timer.start()
             if time.monotonic() >= deadline:
                 # The deadline passed while connecting: send nothing.
                 raise BrokerError(f"{op}: deadline passed", "timeout")
-            conn.request("POST", f"{parts.path}/rpc/{op}", body=body,
-                         headers={"Content-Type": "application/json",
-                                  "Authorization": f"Bearer {self.token}"})
-            resp = conn.getresponse()
-            status, raw = resp.status, resp.read()
-        except (http.client.HTTPException, OSError) as exc:
-            if expired.is_set() or time.monotonic() >= deadline:
-                raise BrokerError(f"{op}: deadline passed", "timeout") from None
-            if isinstance(exc, (socket.timeout, TimeoutError)):
-                raise BrokerError(f"{op}: timed out", "timeout") from None
-            raise _Retry(f"broker unreachable: {exc}", None) from None
+            try:
+                conn.request("POST", path, body=body, headers=self._headers())
+                resp = conn.getresponse()
+                status, raw = resp.status, resp.read()
+            except (http.client.HTTPException, OSError) as exc:
+                if expired.is_set() or time.monotonic() >= deadline:
+                    raise BrokerError(f"{op}: deadline passed", "timeout", maybe_sent=True) from None
+                if isinstance(exc, (socket.timeout, TimeoutError)):
+                    raise BrokerError(f"{op}: timed out", "timeout", maybe_sent=True) from None
+                raise _Retry(f"broker connection failed after connecting: {type(exc).__name__}", None) from None
         finally:
             timer.cancel()
             conn.close()
         if expired.is_set():
-            raise BrokerError(f"{op}: deadline passed", "timeout")
-        return self._result(status, raw)
+            raise BrokerError(f"{op}: deadline passed", "timeout", maybe_sent=True)
+        return _parse(status, raw)
 
-    def _send(self, op, body, timeout):
-        req = urllib.request.Request(
-            f"{self.url}/rpc/{op}", data=body, method="POST",
-            headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {self.token}"},
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                status, raw = resp.status, resp.read()
-        except urllib.error.HTTPError as exc:
-            status, raw = exc.code, exc.read()
-        except (urllib.error.URLError, OSError) as exc:
-            raise _Retry(f"broker unreachable: {exc}", None) from None
-        return self._result(status, raw)
 
-    @staticmethod
-    def _result(status, raw):
-        if status in _RETRY_STATUS:
-            raise _Retry(f"broker returned {status}", status)
-        try:
-            data = json.loads(raw or b"{}")
-        except ValueError:
-            raise BrokerError(f"broker returned {status} with a non-JSON body",
-                              "bad_response", status) from None
-        if status == 200 and data.get("ok"):
-            return data.get("result")
-        error = data.get("error") or {}
-        code = error.get("code") or "error"
-        message = error.get("message") or f"broker returned {status}"
-        reason = error.get("reason") if isinstance(error.get("reason"), str) else None
-        name = error.get("entity_name") if isinstance(error.get("entity_name"), str) else None
-        if status == 403 or code == "forbidden":
-            raise PermissionDenied(message, code, status, reason, name)
-        raise BrokerError(message, code, status, reason, name)
+def _parse(status, raw):
+    """The result of a broker answer, or the :class:`BrokerError` it means.
+
+    Only a readable no (a 4xx with an error object) is ``maybe_sent=False``:
+    anything unreadable may hide a call the hub carried out.
+    """
+    if status in _RETRY_STATUS:
+        raise _Retry(f"broker returned {status}", status)
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+    if status == 200 and isinstance(data, dict) and data.get("ok") is True:
+        return data.get("result")
+    error = data.get("error") if isinstance(data, dict) else None
+    if not 400 <= status < 600 or not isinstance(error, dict):
+        raise BrokerError(f"broker returned {status} with an answer that can't be read", "bad_response",
+                          status, maybe_sent=True)
+    code = error.get("code") if isinstance(error.get("code"), str) and error.get("code") else "error"
+    message = error.get("message") or f"broker returned {status}"
+    reason = error.get("reason") if isinstance(error.get("reason"), str) else None
+    name = error.get("entity_name") if isinstance(error.get("entity_name"), str) else None
+    if status == 403 or code == "forbidden":
+        raise PermissionDenied(message, code, status, reason, name, maybe_sent=status >= 500)
+    raise BrokerError(message, code, status, reason, name, maybe_sent=status >= 500)
 
 
 class _Retry(Exception):
-    def __init__(self, message, status):
+    def __init__(self, message, status, maybe_sent=True):
         super().__init__(message)
         self.status = status
+        self.maybe_sent = maybe_sent
 
 
 def _b64(data):
@@ -542,6 +574,22 @@ class AppliancesBackend:
 
     def signal(self, app_id, payload):
         return self._call("signal", payload)
+
+    def register(self, app_id, payload):
+        return self.client.call("appliances.register", payload) or {}
+
+    def mine(self, app_id, payload):
+        return self.client.call("appliances.mine", payload) or {}
+
+    def describe(self, app_id, payload):
+        return self._call("describe", payload)
+
+    def preflight(self, app_id, payload, timeout):
+        # Never retried (not a read op): a lost answer fails closed in ap.preflight.
+        return self.client.call("appliances.preflight", payload, timeout=timeout) or {}
+
+    def consumer(self, op, payload):
+        return self.client.call(f"appliances.{op}", payload)
 
 
 class HABackend:

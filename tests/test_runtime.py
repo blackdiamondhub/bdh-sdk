@@ -169,6 +169,20 @@ def decode(appliance, snapshot):
     return ap.Decoded({"upper_tank_temp": float(upper.state)},
                       signals=[ap.Signal("S131", ap.MAINTENANCE, ap.MAINTENANCE, True, "Filter due.")],
                       observed_at=upper.observed_at)
+
+
+def translate(appliance, control, value, snapshot):
+    if control == "setpoint":
+        if value == 99:
+            raise ap.CommandError("invalid_value", "Not on the board's grid.")
+        return [ap.ClimateCmd("heater", target_c=value)]
+    if control == "crash":
+        raise RuntimeError("secret detail")
+    if control == "wrong_reason":
+        raise ap.CommandError("not_granted", "not a translate reason")
+    if control == "junk":
+        return ["climate"]
+    return [ap.SelectCmd("vacation", "Permanent" if value else "Off")]
 '''
 CONNECTOR_SCRIPT = '''
 import json, os
@@ -208,6 +222,19 @@ out["crash"] = decode({"appliance": REF, "snapshot": snap("crash")})
 out["bad_values"] = decode({"appliance": REF, "snapshot": snap("bad")})
 out["unsigned_body"] = decode({"appliance": REF, "snapshot": snap("1")}, sign_body=False)[0]
 out["unsigned"] = c.post("/_bdh/appliances/decode", b"{}", content_type="application/json").status_code
+
+
+def translate(control, value):
+    raw = json.dumps({"appliance": REF, "control": control, "value": value, "snapshot": snap("1")}).encode()
+    h = identity.signed_headers(TOKEN, "POST", "/_bdh/appliances/translate", body=raw)
+    r = c.post("/_bdh/appliances/translate", raw, content_type="application/json", headers=h)
+    return [r.status_code, r.json()]
+
+
+out["tr_ok"] = translate("setpoint", 55)
+out["tr_refused"] = translate("setpoint", 99)
+out["tr_crash"] = translate("crash", 1)
+out["tr_unsigned"] = c.post("/_bdh/appliances/translate", b"{}", content_type="application/json").status_code
 h = identity.signed_headers(TOKEN, "GET", "/_bdh/appliances/mapping", body=b"")
 out["mapping"] = c.get("/_bdh/appliances/mapping", headers=h).json()
 out["mapping_unsigned"] = c.get("/_bdh/appliances/mapping").status_code
@@ -313,6 +340,12 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(out["bad_values"], [500, {"error": "decode failed"}])
         self.assertEqual(out["unsigned_body"], 403)
         self.assertEqual(out["unsigned"], 403)
+        self.assertEqual(out["tr_ok"], [200, {"commands": [{"kind": "climate", "role": "heater",
+                                                            "target_c": 55.0}]}])
+        self.assertEqual(out["tr_refused"], [200, {"refused": "invalid_value",
+                                                   "message": "Not on the board's grid."}])
+        self.assertEqual(out["tr_crash"], [500, {"error": "translate failed"}])
+        self.assertEqual(out["tr_unsigned"], 403)
         self.assertEqual(out["mapping"]["roles"]["upper"]["match"], "upper_tank_temperature")
         self.assertEqual(out["mapping"]["freshness"], {"upper": 300})
         self.assertEqual(out["mapping_unsigned"], 403)

@@ -192,7 +192,7 @@ class MemoryBackendTests(unittest.TestCase):
 class BrokerTests(unittest.TestCase):
     def _broker(self, permissions=("appliances.report",)):
         spec = PluginSpec(id="rheem", app="rheem", kind="connector", appliance_types=("water_heater/1",),
-                          connector="rheem.connector", permissions=permissions)
+                          connector="rheem.connector", permissions=permissions, lifecycle="always")
         broker = FakeBroker.for_plugin(spec, install=True).start()
         self.addCleanup(broker.stop)
         self.addCleanup(rpc.uninstall)
@@ -227,6 +227,66 @@ class BrokerTests(unittest.TestCase):
         self.assertTrue(ap.report("hpwh", {"online": True}))
         self.assertEqual([r["op"] for r in ap.sent()], ["report"])
         ap.set_backend(None)
+
+
+def _display_strings(node, key=None):
+    """Every string a UI may show from a contract dict: titles, labels, units, enum values."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            yield from _display_strings(v, k)
+    elif isinstance(node, (list, tuple)):
+        for v in node:
+            yield from _display_strings(v, key)
+    elif isinstance(node, str) and key in ("title", "label", "unit", "values"):
+        yield node
+
+
+class UserWordsTests(unittest.TestCase):
+    """The S1 ``owner`` wire field (the app that owns a contract) never reaches a user-facing string.
+
+    The registry module may spell it as a field name; titles, labels, result
+    words and templates may not.
+    """
+
+    WORD = __import__("re").compile(r"owner", __import__("re").I)
+
+    def test_contract_display_strings(self):
+        from bdh_sdk.appliance_contracts import BASE
+        shown = [s for c in BASE.values() for s in _display_strings(c.to_dict())]
+        self.assertGreater(len(shown), 10)
+        self.assertEqual([s for s in shown if self.WORD.search(s)], [])
+
+    def test_the_walker_catches_it(self):
+        # Negative control: a label that says it is caught.
+        bad = {"title": "Lights", "controls": {"power": {"label": "Owner's power"}}}
+        self.assertEqual([s for s in _display_strings(bad) if self.WORD.search(s)], ["Owner's power"])
+
+    def test_result_text_for_every_state_and_reason(self):
+        seen = 0
+        for state in ap.STATES:
+            for reason in (None, *ap.REASONS):
+                for kw in ({}, {"device": "heater"}, {"unconfirmed": "Check the bowl."}):
+                    try:
+                        text = ap.result_text(state, reason, **kw)
+                    except ValueError:
+                        continue
+                    seen += 1
+                    for part in (text.icon, text.words, text.tone, text.detail):
+                        self.assertNotRegex(part, self.WORD, f"{state}/{reason}")
+        self.assertGreater(seen, len(ap.REASONS))
+        for reason, words in ap.REASON_WORDS.items():
+            self.assertNotRegex(words, self.WORD, reason)
+
+    def test_templates_and_static(self):
+        from pathlib import Path
+        import bdh_sdk
+        root = Path(bdh_sdk.__file__).parent
+        files = [p for p in root.rglob("*") if p.is_file() and (
+            p.suffix in (".html", ".js", ".css") or p.name.endswith((".html.tmpl", ".js.tmpl", ".css.tmpl")))]
+        self.assertTrue(any(p.name == "embed.js" for p in files))
+        bad = [f"{p.relative_to(root)}:{n}" for p in files
+               for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1) if self.WORD.search(line)]
+        self.assertEqual(bad, [])
 
 
 if __name__ == "__main__":

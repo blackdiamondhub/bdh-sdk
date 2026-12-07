@@ -1,0 +1,13 @@
+from django.apps import AppConfig
+
+
+class HubAppConfig(AppConfig):
+    name = "@@APP_ID@@"
+    verbose_name = @@APP_TITLE_PY@@
+    default_auto_field = "django.db.models.BigAutoField"
+
+    def ready(self):
+        # Polls the vendor only inside this app's container (BDH_APP_ID), never in tests.
+        from .connector.worker import start
+
+        start()

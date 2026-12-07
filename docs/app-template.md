@@ -58,6 +58,38 @@ capabilities such as speakers, push, alerts, screensaver providers or
 appliance integration require deliberate choices and minimal grants, not
 blanket enabling.
 
+### Connector + UI apps (`--connector`)
+
+An app that talks to its own vendor devices (lights, a feeder) is a
+connector that may also have pages:
+
+```sh
+python -m bdh_sdk.scaffold lamps ../bdh-app-lamps --title Lamps --connector          # with pages
+python -m bdh_sdk.scaffold relay ../bdh-app-relay --title Relay --connector --no-ui  # headless
+```
+
+The starter serves `lights/1` from an in-memory example vendor and is split
+in two, which `bdh_sdk.lint` enforces:
+
+- `<id>/connector/`: no Django. `client.py` is the only vendor code,
+  `worker.py` proposes devices (`ap.register`) and reports them once an
+  admin connects them, `execute.py` carries out hub commands (read, refuse,
+  `ap.preflight`, one write, report), `reads.py` turns vendor data into the
+  contract's values.
+- `<id>/ui/` (pages and the homepage tile): reads through `ap.client.state`
+  and commands through `ap.client.command` with the page's ticket, the same
+  path every other app uses. It may import only `connector.reads`; only
+  `apps.py` may start the worker.
+
+Its tests run the connector through the real signed execute endpoint against
+`bdh_sdk.testing.FakeAppliances`, including a second attempt that must not
+write again and a negative control that fails if `execute` skips
+`ap.preflight`. Replace `ExampleLamps` with your vendor client and keep those
+tests. Seam rules: [`appliance-seam.md`](appliance-seam.md).
+
+With a pre-release SDK, the generated `ci.yml` pins `sdk_ref` to that
+release; remove the pin once `v0` has it.
+
 ## Reference layout
 
 Each hub app lives in its own repo under `blackdiamondhub` (e.g.
