@@ -231,8 +231,8 @@ Setting("site_description", "About this place", TEXT, default="", max_length=300
         placeholder="e.g. A ski-in, ski-out vacation home. Guests are often visitors who don't know the area.",
         site_facts_note=True,
         help="One or two sentences the assistant keeps in mind when it answers, such as what kind "
-             "of place this is and who is usually here. It is sent to the voice service, and guests "
-             "may hear it, so write only what you'd tell a guest.")
+             "of place this is and who is usually here. It's sent over the internet to the "
+             "assistant's voice provider, and guests may hear it, so write only what you'd tell a guest.")
 
 about = normalize_text(app_setting("voice", "site_description", ""), 300) or ""
 ```
