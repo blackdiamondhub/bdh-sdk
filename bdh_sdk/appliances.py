@@ -1631,6 +1631,19 @@ _TRANSPORT_CODES = frozenset({"unavailable", "bad_response", "timeout"})
 COMMAND_RETRY_DELAY = 0.5
 
 
+def _command_answer(answer, request_id):
+    """The hub's answer to the ``appliances.command`` for ``request_id``, checked; ``ValueError`` if malformed.
+
+    The one check for every reply, first or retry: a valid :class:`CommandResult`
+    (a command state needs a valid id) and, when the hub echoes a ``request_id``,
+    ours. Anything else could belong to another request, so it proves nothing.
+    """
+    result = CommandResult.from_dict(answer)
+    if "request_id" in answer and answer["request_id"] != request_id:
+        raise ValueError("the answer is for another request")
+    return result
+
+
 def _replay_of(answer, request_id):
     """True when the hub's answer is its recorded outcome of ``request_id``, not a fresh decision."""
     return isinstance(answer, dict) and answer.get("replayed") is True and answer.get("request_id") == request_id
@@ -1721,20 +1734,14 @@ class _Client:
                 maybe = maybe or exc.maybe_sent or exc.code == "bad_response"
             else:
                 try:
-                    result = CommandResult.from_dict(answer)
+                    result = _command_answer(answer, payload["request_id"])
                 except (ValueError, TypeError, KeyError, AttributeError):
-                    # The hub said ok with a result that isn't one: it may have taken the command.
+                    # Not a valid answer to this request: the hub may have taken the command.
                     maybe, why = True, "bad_response"
                 else:
-                    echoed = answer.get("request_id", payload["request_id"])
-                    if not maybe:
-                        return result
-                    if echoed != payload["request_id"]:
-                        why = "another_request"  # the hub's answer to some other request: says nothing
-                    elif result.state != "refused" or _replay_of(answer, payload["request_id"]):
+                    if not maybe or result.state != "refused" or _replay_of(answer, payload["request_id"]):
                         return result  # a command (with its id) or the recorded refusal of this request
-                    else:
-                        why = "refusal_not_a_replay"
+                    why = "refusal_not_a_replay"
             if attempt == 0:
                 log.warning("appliances.command %s: no readable answer from the hub (%s); retrying once",
                             payload["request_id"], why)

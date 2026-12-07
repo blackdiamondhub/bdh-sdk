@@ -31,7 +31,9 @@ co-signed). Needs a hub with the matching broker ops before apps use it.
   stays "Not confirmed". The fake hub marks its replays the same way.
   `CommandResult.from_dict` rejects any state but `refused` without a valid
   `command_id` (a refusal may have none, never a bad one); such an answer is
-  malformed, so maybe sent.
+  malformed, so maybe sent. Every reply, first or retry, goes through one
+  check: a valid result and, when the hub echoes a `request_id`, ours; an
+  answer for another request is malformed too.
 - **rpc:** `BrokerError.maybe_sent` (keyword-only). Only a connection that
   was never made, or a readable 4xx error, is "not sent"; a timeout or reset
   once connected, a 5xx, or an answer that can't be read (truncated, not

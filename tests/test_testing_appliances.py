@@ -733,6 +733,13 @@ class _RawBroker:
         elif m == "bad_id_refusal_replayed":
             http(200, b'{"ok": true, "result": {"command_id": 7, "state": "refused", "reason": "rate_limited",'
                       b' "request_id": "r-1", "replayed": true}}')
+        elif m == "other_request_observed":
+            http(200, b'{"ok": true, "result": {"command_id": "c9", "state": "observed", "request_id": "r-2"}}')
+        elif m == "other_request_refused":
+            http(200, b'{"ok": true, "result": {"command_id": null, "state": "refused", "reason": "rate_limited",'
+                      b' "request_id": "r-2"}}')
+        elif m == "request_id_null_observed":
+            http(200, b'{"ok": true, "result": {"command_id": "c9", "state": "observed", "request_id": null}}')
         elif m == "other_request_accepted":
             http(200, b'{"ok": true, "result": {"command_id": "c2", "state": "accepted", "request_id": "r-2"}}')
         elif m == "success_accepted":
@@ -758,11 +765,14 @@ class TransportFailureTests(unittest.TestCase):
                   "wrong_schema_200_bad_result", "http_500_json", "http_500_html", "http_502", "http_503_json",
                   "http_404_html", "no_id_observed", "no_id_accepted", "null_id_dispatched", "empty_id_observed",
                   "wrong_type_id_observed", "malformed_id_failed", "too_long_id_timed_out",
-                  "bad_id_refusal_replayed")
-    #: Readable ok envelopes whose result isn't a valid CommandResult (the rpc layer passes them).
+                  "bad_id_refusal_replayed", "other_request_accepted", "other_request_observed",
+                  "other_request_refused", "replayed_refusal_other_id", "request_id_null_observed")
+    #: Readable ok envelopes that aren't a valid answer to *this* request (the rpc layer passes them):
+    #: a bad result, or one that echoes another request_id.
     BAD_RESULTS = ("wrong_schema_200_bad_result", "no_id_observed", "no_id_accepted", "null_id_dispatched",
                    "empty_id_observed", "wrong_type_id_observed", "malformed_id_failed", "too_long_id_timed_out",
-                   "bad_id_refusal_replayed")
+                   "bad_id_refusal_replayed", "other_request_accepted", "other_request_observed",
+                   "other_request_refused", "replayed_refusal_other_id", "request_id_null_observed")
 
     def setUp(self):
         p = mock.patch.object(ap, "COMMAND_RETRY_DELAY", 0)
@@ -770,8 +780,11 @@ class TransportFailureTests(unittest.TestCase):
         self.addCleanup(p.stop)
         self.addCleanup(rpc.uninstall)
 
-    def _command(self, url):
+    def _command(self, url, retried=True):
         rpc.install(rpc.Client(url, "tok", retries=0, timeout=0.5))
+        if not retried:
+            with self.assertNoLogs("bdh_sdk.appliances", "WARNING"):
+                return ap.client.command("lamp1", "power", True, "bdhpt1.x", request_id="r-1")
         with self.assertLogs("bdh_sdk.appliances", "WARNING"):
             return ap.client.command("lamp1", "power", True, "bdhpt1.x", request_id="r-1")
 
@@ -814,26 +827,58 @@ class TransportFailureTests(unittest.TestCase):
     # Answers a retry can get after the first attempt may have been sent, besides MAYBE_SENT.
     READABLE_NOS = ("readable_no_400", "http_400_reason", "http_401_json", "http_403_json", "http_404_json",
                     "http_409_reused", "http_429_json")
-    UNATTRIBUTED_REFUSALS = ("fresh_refusal_200", "refusal_request_id_only", "replayed_refusal_other_id",
-                             "other_request_accepted")
+    UNATTRIBUTED_REFUSALS = ("fresh_refusal_200", "refusal_request_id_only")
     #: The only retry answers that settle a maybe-sent first attempt, and what they settle it to.
     SETTLES = {"success_accepted": ("accepted", None), "success_replayed": ("dispatched", None),
                "replayed_refusal": ("refused", "rate_limited")}
+    #: What each answer that is valid for this request means as the FIRST reply (no retry).
+    FIRST_ANSWERS = {
+        "readable_no_400": ("refused", "hub_unreachable"), "http_400_reason": ("refused", "bad_ticket"),
+        "http_401_json": ("refused", "hub_unreachable"), "http_403_json": ("refused", "hub_unreachable"),
+        "http_404_json": ("refused", "hub_unreachable"), "http_409_reused": ("refused", "request_id_reused"),
+        "http_429_json": ("refused", "rate_limited"), "fresh_refusal_200": ("refused", "rate_limited"),
+        "refusal_request_id_only": ("refused", "rate_limited"), "success_accepted": ("accepted", None),
+        "success_replayed": ("dispatched", None), "replayed_refusal": ("refused", "rate_limited")}
+
+    @property
+    def ANSWERS(self):
+        return self.MAYBE_SENT + self.READABLE_NOS + self.UNATTRIBUTED_REFUSALS + tuple(self.SETTLES)
 
     def test_every_mode_is_classified(self):
         self.assertFalse(set(self.NOT_SENT) & set(self.MAYBE_SENT))
-        groups = (self.MAYBE_SENT, self.READABLE_NOS, self.UNATTRIBUTED_REFUSALS, tuple(self.SETTLES))
-        everything = [m for g in groups for m in g]
+        everything = self.ANSWERS
         self.assertEqual(len(everything), len(set(everything)))
         modes = {ln.split('"')[1] for ln in Path(__file__).read_text(encoding="utf-8").splitlines()
                  if ln.strip().startswith(("if m == \"", "elif m == \""))}
         self.assertEqual(modes, set(everything))
+        # Every answer is either maybe-sent or has a defined meaning as a first reply, never both.
+        self.assertEqual(set(self.FIRST_ANSWERS), set(everything) - set(self.MAYBE_SENT))
+
+    def test_first_reply_is_checked_like_a_retry(self):
+        # The same answer set as the first reply. One valid for this request is the result, with no
+        # retry; anything else (another request's id included) is maybe sent and goes to the retry.
+        for first in self.ANSWERS:
+            with self.subTest(first=first):
+                server = _RawBroker([first, "success_accepted"])
+                try:
+                    res = self._command(server.url, retried=first not in self.FIRST_ANSWERS)
+                finally:
+                    server.close()
+                if first in self.FIRST_ANSWERS:
+                    self.assertEqual((res.state, res.reason), self.FIRST_ANSWERS[first])
+                    self.assertEqual(len(server.requests), 1)
+                else:
+                    # Retried with the same request id and settled by the retry's command, never
+                    # by the first reply (an "observed" for r-2 must not read "Fed.").
+                    self.assertEqual((res.state, res.command_id), ("accepted", "c1"))
+                    self.assertEqual([r["request_id"] for r in server.requests], ["r-1", "r-1"])
 
     def test_retry_matrix_only_a_command_or_a_replayed_record_settles_it(self):
-        # Every maybe-sent first attempt x every retry answer. Only a command, or a refusal the hub
-        # marks as the replay of this request_id, changes "Not confirmed"; a readable 4xx (a token
-        # disabled before the replay lookup), a fresh refusal or another failure never reads "Not sent".
-        retries = self.MAYBE_SENT + self.READABLE_NOS + self.UNATTRIBUTED_REFUSALS + tuple(self.SETTLES)
+        # Every maybe-sent first attempt (another request's answer included) x every answer. Only a
+        # command, or a refusal the hub marks as the replay of this request_id, changes "Not
+        # confirmed"; a readable 4xx (a token disabled before the replay lookup), a fresh refusal,
+        # another request's answer or another failure never reads "Not sent".
+        retries = self.ANSWERS
         for first in self.MAYBE_SENT:
             for retry in retries:
                 with self.subTest(first=first, retry=retry):
@@ -911,7 +956,8 @@ class TransportFailureTests(unittest.TestCase):
                 self.assertFalse(e.exception.maybe_sent)
 
     def test_bad_results_are_rpc_successes(self):
-        # Control for the skip above: the rpc layer hands these over; only CommandResult rejects them.
+        # Control for the skip above: the rpc layer hands these over; only the SDK's one answer
+        # check (_command_answer, used for every reply) rejects them.
         for mode in self.BAD_RESULTS:
             with self.subTest(mode=mode):
                 server = _RawBroker(mode)
@@ -920,7 +966,7 @@ class TransportFailureTests(unittest.TestCase):
                 finally:
                     server.close()
                 with self.assertRaises(ValueError):
-                    ap.CommandResult.from_dict(answer)
+                    ap._command_answer(answer, "r-1")
 
     def test_maybe_sent_is_keyword_only(self):
         with self.assertRaises(TypeError):
