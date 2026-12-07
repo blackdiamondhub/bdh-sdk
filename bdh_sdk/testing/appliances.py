@@ -439,7 +439,9 @@ class FakeAppliances:
                 if seen is not None:
                     if seen[0] != digest:
                         return self._refused("request_id_reused")
-                    return self._result(self.commands[seen[1]])
+                    # The recorded outcome, marked as a replay of this request_id (client.command
+                    # trusts a refusal after a maybe-sent attempt only with this marker).
+                    return {**self._result(self.commands[seen[1]]), "replayed": True, "request_id": request_id}
             try:
                 rec = self._accept(p, via, confirmation)
             except CommandError as exc:

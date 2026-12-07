@@ -1618,6 +1618,11 @@ _TRANSPORT_CODES = frozenset({"unavailable", "bad_response", "timeout"})
 COMMAND_RETRY_DELAY = 0.5
 
 
+def _replay_of(answer, request_id):
+    """True when the hub's answer is its recorded outcome of ``request_id``, not a fresh decision."""
+    return isinstance(answer, dict) and answer.get("replayed") is True and answer.get("request_id") == request_id
+
+
 class _Client:
     """``ap.client``: read and command appliances through the hub (seam S6).
 
@@ -1662,14 +1667,19 @@ class _Client:
         the same ``request_id`` (made up here when not given; the hub answers a
         replay with the original command). Then:
 
-        - the hub answered a readable no: ``refused`` with its reason
-          (``hub_unreachable`` when the reason isn't a command reason);
+        - the hub answered a readable no before any attempt may have been
+          sent: ``refused`` with its reason (``hub_unreachable`` when the
+          reason isn't a command reason);
         - nothing reached the hub either time (no connection was made):
           ``refused(hub_unreachable)``, "Not sent";
-        - anything else, including an answer that can't be read (truncated,
-          not JSON, a 200 without ``ok``), a timeout or a 5xx: the hub may
-          have taken it, so ``timed_out`` with no ``command_id``, shown as
-          "Not confirmed"; the appliance's next reading settles it.
+        - once an attempt may have been sent (an answer that can't be read,
+          a timeout, a 5xx), the retry settles it only with a command
+          (accepted or later) or with a refusal the hub marks as the replay
+          of this ``request_id`` (``replayed: true`` and the same
+          ``request_id``). Any other answer, a readable 4xx or a fresh
+          refusal included, says nothing about the first attempt, so it's
+          ``timed_out`` with no ``command_id``, shown as "Not confirmed";
+          the appliance's next reading settles it.
         """
         payload = {"key": _name("appliance key", key, _KEY_RE), "control": _name("control", control),
                    "value": value, "ticket": ticket,
@@ -1687,18 +1697,24 @@ class _Client:
                 answer = self._call("command", payload)
             except HubError as exc:
                 if not exc.maybe_sent and exc.code not in _TRANSPORT_CODES:
-                    # The hub answered: with idempotent accept, a replay of a taken command
-                    # would have returned it, so this is a real no.
-                    reason = exc.code if exc.code in REASONS else "hub_unreachable"
-                    return CommandResult(None, "refused", reason, time.time())
-                maybe = maybe or exc.maybe_sent or exc.code == "bad_response"
+                    if not maybe:
+                        # The hub's readable no, and nothing earlier may have been sent.
+                        reason = exc.code if exc.code in REASONS else "hub_unreachable"
+                        return CommandResult(None, "refused", reason, time.time())
+                    # A no to the retry (a disabled token, say) can come before the hub looks up
+                    # the replay: it says nothing about the attempt that may have been sent.
                 why = exc.code
+                maybe = maybe or exc.maybe_sent or exc.code == "bad_response"
             else:
                 try:
-                    return CommandResult.from_dict(answer)
+                    result = CommandResult.from_dict(answer)
                 except (ValueError, TypeError, KeyError, AttributeError):
                     # The hub said ok with a result that isn't one: it may have taken the command.
                     maybe, why = True, "bad_response"
+                else:
+                    if not maybe or result.state != "refused" or _replay_of(answer, payload["request_id"]):
+                        return result
+                    why = "refusal_not_a_replay"
             if attempt == 0:
                 log.warning("appliances.command %s: no readable answer from the hub (%s); retrying once",
                             payload["request_id"], why)

@@ -25,6 +25,10 @@ co-signed). Needs a hub with the matching broker ops before apps use it.
   `appliances.read|history|control:<contract>`; `ap.ticket(request)`;
   `ap.result_text`. `command` retries a lost answer once with the same
   `request_id` and reports "Not confirmed" when the hub may have taken it.
+  After a maybe-sent attempt, only a command or a refusal the hub marks as
+  the replay of that `request_id` (`replayed: true` plus the same
+  `request_id`) settles it; a readable 4xx or a fresh refusal on the retry
+  stays "Not confirmed". The fake hub marks its replays the same way.
 - **rpc:** `BrokerError.maybe_sent` (keyword-only). Only a connection that
   was never made, or a readable 4xx error, is "not sent"; a timeout or reset
   once connected, a 5xx, or an answer that can't be read (truncated, not

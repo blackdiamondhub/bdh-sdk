@@ -1,4 +1,5 @@
 """bdh_sdk.testing.appliances: the fake hub, the seam vectors and the signed execute harness (seam S4-S16)."""
+import http.client
 import json
 import os
 import socket
@@ -558,14 +559,18 @@ class SendByAtEveryWaitTests(unittest.TestCase):
 
 
 class _RawBroker:
-    """A socket server that answers ``/rpc/appliances.command`` in one broken way per run."""
+    """A socket server that answers ``/rpc/appliances.command`` in one way per request.
+
+    ``mode`` is one mode for every request, or a list: request N gets ``mode[N]`` (the last repeats).
+    """
 
     def __init__(self, mode):
-        self.mode, self.requests, self.stop = mode, [], threading.Event()
+        self.modes = [mode] if isinstance(mode, str) else list(mode)
+        self.requests, self.stop, self.lock = [], threading.Event(), threading.Lock()
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(8)
-        self.sock.settimeout(0.1)
+        self.sock.settimeout(0.02)
         self.url = f"http://127.0.0.1:{self.sock.getsockname()[1]}/_broker"
         self.threads = []
         self.thread = threading.Thread(target=self._serve, daemon=True)
@@ -603,16 +608,20 @@ class _RawBroker:
             while len(body) < length:
                 body += conn.recv(65536)
             path = head.split(b" ")[1].decode()
-            if path.endswith("/rpc/appliances.command"):
+            if not path.endswith("/rpc/appliances.command"):
+                # Not ours (a stray background caller): never counts towards the mode order.
+                self._answer(conn, "http_404_json")
+                return
+            with self.lock:
+                n = len(self.requests)
                 self.requests.append(json.loads(body))
-            self._answer(conn)
+            self._answer(conn, self.modes[min(n, len(self.modes) - 1)])
 
-    def _answer(self, conn):
+    def _answer(self, conn, m):
         def http(status, body, length=None, ctype="application/json"):
             conn.sendall(b"HTTP/1.1 %d X\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
                          % (status, ctype.encode(), len(body) if length is None else length) + body)
 
-        m = self.mode
         if m == "timeout_after_send":
             time.sleep(0.8)  # past the client's 0.5 s, after it sent everything
         elif m == "reset_after_send":
@@ -643,6 +652,34 @@ class _RawBroker:
             http(404, b"<html>nope</html>", ctype="text/html")
         elif m == "readable_no_400":
             http(400, b'{"ok": false, "error": {"code": "invalid", "message": "bad value"}}')
+        elif m == "http_400_reason":
+            http(400, b'{"ok": false, "error": {"code": "bad_ticket", "message": "used"}}')
+        elif m == "http_401_json":
+            http(401, b'{"ok": false, "error": {"code": "unauthorized", "message": "no token"}}')
+        elif m == "http_403_json":
+            http(403, b'{"ok": false, "error": {"code": "forbidden", "message": "token disabled"}}')
+        elif m == "http_404_json":
+            http(404, b'{"ok": false, "error": {"code": "not_found", "message": "no such op"}}')
+        elif m == "http_409_reused":
+            http(409, b'{"ok": false, "error": {"code": "request_id_reused", "message": "other value"}}')
+        elif m == "http_429_json":
+            http(429, b'{"ok": false, "error": {"code": "rate_limited", "message": "slow down"}}')
+        elif m == "fresh_refusal_200":
+            http(200, b'{"ok": true, "result": {"command_id": null, "state": "refused", "reason": "rate_limited"}}')
+        elif m == "refusal_request_id_only":
+            http(200, b'{"ok": true, "result": {"command_id": null, "state": "refused", "reason": "rate_limited",'
+                      b' "request_id": "r-1"}}')
+        elif m == "replayed_refusal_other_id":
+            http(200, b'{"ok": true, "result": {"command_id": null, "state": "refused", "reason": "rate_limited",'
+                      b' "request_id": "r-2", "replayed": true}}')
+        elif m == "replayed_refusal":
+            http(200, b'{"ok": true, "result": {"command_id": null, "state": "refused", "reason": "rate_limited",'
+                      b' "request_id": "r-1", "replayed": true}}')
+        elif m == "success_accepted":
+            http(200, b'{"ok": true, "result": {"command_id": "c1", "state": "accepted"}}')
+        elif m == "success_replayed":
+            http(200, b'{"ok": true, "result": {"command_id": "c1", "state": "dispatched", "request_id": "r-1",'
+                      b' "replayed": true}}')
         else:
             raise AssertionError(m)
 
@@ -708,11 +745,66 @@ class TransportFailureTests(unittest.TestCase):
                 # One retry, with the same request id, and only then "Not confirmed".
                 self.assertEqual([r["request_id"] for r in server.requests], ["r-1", "r-1"])
 
+    # Answers a retry can get after the first attempt may have been sent, besides MAYBE_SENT.
+    READABLE_NOS = ("readable_no_400", "http_400_reason", "http_401_json", "http_403_json", "http_404_json",
+                    "http_409_reused", "http_429_json")
+    UNATTRIBUTED_REFUSALS = ("fresh_refusal_200", "refusal_request_id_only", "replayed_refusal_other_id")
+    #: The only retry answers that settle a maybe-sent first attempt, and what they settle it to.
+    SETTLES = {"success_accepted": ("accepted", None), "success_replayed": ("dispatched", None),
+               "replayed_refusal": ("refused", "rate_limited")}
+
     def test_every_mode_is_classified(self):
         self.assertFalse(set(self.NOT_SENT) & set(self.MAYBE_SENT))
+        groups = (self.MAYBE_SENT, self.READABLE_NOS, self.UNATTRIBUTED_REFUSALS, tuple(self.SETTLES))
+        everything = [m for g in groups for m in g]
+        self.assertEqual(len(everything), len(set(everything)))
         modes = {ln.split('"')[1] for ln in Path(__file__).read_text(encoding="utf-8").splitlines()
                  if ln.strip().startswith(("if m == \"", "elif m == \""))}
-        self.assertEqual(modes - {"readable_no_400"}, set(self.MAYBE_SENT))
+        self.assertEqual(modes, set(everything))
+
+    def test_retry_matrix_only_a_command_or_a_replayed_record_settles_it(self):
+        # Every maybe-sent first attempt x every retry answer. Only a command, or a refusal the hub
+        # marks as the replay of this request_id, changes "Not confirmed"; a readable 4xx (a token
+        # disabled before the replay lookup), a fresh refusal or another failure never reads "Not sent".
+        retries = self.MAYBE_SENT + self.READABLE_NOS + self.UNATTRIBUTED_REFUSALS + tuple(self.SETTLES)
+        for first in self.MAYBE_SENT:
+            for retry in retries:
+                with self.subTest(first=first, retry=retry):
+                    server = _RawBroker([first, retry])
+                    try:
+                        res = self._command(server.url)
+                    finally:
+                        server.close()
+                    self.assertEqual([r["request_id"] for r in server.requests], ["r-1", "r-1"])
+                    if retry in self.SETTLES:
+                        self.assertEqual((res.state, res.reason), self.SETTLES[retry])
+                    else:
+                        self.assertEqual((res.state, res.reason, res.command_id), ("timed_out", None, None))
+                        self.assertEqual(self._words(res), "Not confirmed")
+
+    def test_control_a_readable_no_after_a_definite_not_sent_is_refused(self):
+        # Negative control: when the first attempt never connected, nothing may have been sent, so
+        # the retry's readable no (and a fresh refusal) is the answer.
+        for retry, want in (("http_403_json", ("refused", "hub_unreachable")),
+                            ("http_429_json", ("refused", "rate_limited")),
+                            ("fresh_refusal_200", ("refused", "rate_limited"))):
+            with self.subTest(retry=retry):
+                server = _RawBroker(retry)
+                real, calls = http.client.HTTPConnection.connect, []
+
+                def first_fails(conn, real=real, calls=calls):
+                    calls.append(1)
+                    if len(calls) == 1:
+                        raise ConnectionRefusedError("refused")
+                    return real(conn)
+
+                try:
+                    with mock.patch("http.client.HTTPConnection.connect", first_fails):
+                        res = self._command(server.url)
+                finally:
+                    server.close()
+                self.assertEqual((res.state, res.reason), want)
+                self.assertEqual(len(server.requests), 1)
 
     def test_control_a_readable_no_is_refused_without_retry(self):
         # Negative control: the hub's readable no is a real refusal, sent once and never retried.
