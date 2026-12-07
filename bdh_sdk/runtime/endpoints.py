@@ -72,6 +72,23 @@ def _no_url(name):
     return None
 
 
+def _setting_extras(s):
+    """Wire keys added after 0.65.0b2, only where used, so older rows stay byte-identical.
+
+    A hub that predates ``text`` rejects the type and drops the row (it can't
+    be shown or written); it never sees ``max_length`` on a ``str`` row.
+    """
+    from ..plugins import TEXT
+
+    extras = {}
+    if s.type == TEXT:
+        extras["max_length"] = s.max_length
+        extras["placeholder"] = s.placeholder
+    if s.site_facts_note:
+        extras["site_facts_note"] = True
+    return extras
+
+
 def describe(spec, url=_no_url):
     """What the hub needs to show this app without importing it.
 
@@ -93,7 +110,8 @@ def describe(spec, url=_no_url):
         "settings": [
             {**{f: getattr(s, f) for f in setting_fields},
              "choices": [list(c) for c in s.options] if not s.choices_from else None,
-             "dynamic_choices": bool(s.choices_from)}
+             "dynamic_choices": bool(s.choices_from),
+             **_setting_extras(s)}
             for s in spec.settings
         ],
         "settings_pages": [

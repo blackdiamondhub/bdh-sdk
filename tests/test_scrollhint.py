@@ -193,6 +193,10 @@ CONTEXTS = {
                                          "Wind slabs on north and east aspects near ridgecrests."]},
     ]}),
 }
+# The clips page in the wide Settings layout (#100): at 1920 it has no gutter.
+CONTEXTS["clips-wide"] = (CLIPS.replace("{% block section %}",
+                                        "{% block hst_main_class %} hst-wide{% endblock %}\n{% block section %}"),
+                          CONTEXTS["clips"][1])
 
 RENDER = r"""
 import json, sys
@@ -272,6 +276,14 @@ class StaticTests(unittest.TestCase):
                        "if (inControl(n, scope)) { content.push(cb); continue; }",
                        "if (decor(n, scope, page, art)) continue;"):
             self.assertIn(needle, SCROLLHINT_JS)
+
+    def test_a_phone_is_narrow_or_short(self):
+        # UI rule 23: at most 600 px wide or at most 500 px tall, so a phone turned
+        # sideways counts. The hub's hub/static/hub/scrollhint.js has the same line
+        # (the hub's copy is the source; this one is synced byte for byte).
+        self.assertIn("var PHONE = window.matchMedia ? window.matchMedia('(max-width: 600px), (max-height: 500px)')"
+                      " : { matches: false };", SCROLLHINT_JS)
+        self.assertEqual(len(re.findall(r"matchMedia\(", SCROLLHINT_JS)), 1, "one phone test")
 
     def test_base_html_loads_it(self):
         base = (RUNTIME / "templates" / "base.html").read_text(encoding="utf-8")
@@ -1030,6 +1042,33 @@ class HubScrollHintPhoneTests(_Browser):
         self.until(lambda: self.js("const h = document.querySelector('#sh-box ~ .hub-scroll-hint');"
                                    "return !!h && h.classList.contains('on')"), "chevron back on a wide screen")
 
+    def test_no_chevron_on_a_phone_turned_sideways(self):
+        # A phone is at most 600 px wide or at most 500 px tall (UI rule 23, #111).
+        # The box leaves a gutter either side, so without the height check the
+        # chevron would show in it.
+        on = ("const h = document.querySelector('#sh-box ~ .hub-scroll-hint');"
+              "return !!h && h.classList.contains('on')")
+        for size in LANDSCAPE_PHONES:
+            with self.subTest(size=size):
+                self.page.set_viewport_size(size)
+                self.open("blank")
+                self.js(LIST.replace("top:100px", "top:40px"), None)
+                self.frames(3)
+                self.page.wait_for_timeout(1100)  # a periodic rescan too
+                self.assertFalse(self.js(on), size)
+                self.js("document.getElementById('sh-box').scrollTop = 100")
+                self.frames(3)
+                self.assertFalse(self.js(on), f"{size} after scrolling")
+                # The same box on a screen just taller than a phone gets its chevron.
+                self.page.set_viewport_size({"width": size["width"], "height": 501})
+                self.until(lambda: self.js("document.getElementById('sh-box').scrollTop = 0;"
+                                           "window.hubScrollHint.refresh();" + on),
+                           f"chevron at {size['width']}x501")
+
+
+# Phones turned sideways: iPhone 14, iPhone SE/8, iPhone 14 Pro Max.
+LANDSCAPE_PHONES = ({"width": 844, "height": 390}, {"width": 667, "height": 375}, {"width": 932, "height": 430})
+
 
 # --- App pages in the runtime's layout (#105) ---
 
@@ -1157,6 +1196,17 @@ class AppPageTests(_Browser):
                     self.assertEqual(got["over"], [], f"{width} px, {back} px from the end: {got}")
                     self.assertEqual(got["hit"], [], f"{width} px, {back} px from the end: {got}")
 
+    def test_wide_clips_page_chevron_never_covers_a_row_or_button(self):
+        # #100: the wide layout leaves no right gutter at 1920, so the chevron
+        # takes the bottom fade where there is room and otherwise stays away.
+        for width, height in ((1280, 800), (1920, 1080)):
+            with self.subTest(size=(width, height)):
+                self.page.set_viewport_size({"width": width, "height": height})
+                self.open("clips-wide")
+                self.assertIn("hst-main hst-wide", self.pages["clips-wide"])
+                self.sweep()
+                self.at_end_it_goes()
+
     def test_snow_page_keeps_its_chevron_over_the_mountains(self):
         self.page.set_viewport_size({"width": 1920, "height": 1080})
         self.open("snow")
@@ -1208,19 +1258,24 @@ class AppPagePhoneTests(_Browser):
     is_mobile = True
 
     def test_no_chevron_on_app_pages_on_a_phone(self):
-        for name in ("clips", "snow"):
-            with self.subTest(page=name):
-                self.open(name)
-                bottom = self.js(SCROLL_MAX)
-                self.assertGreater(bottom, 300)
-                for top in list(range(0, bottom, 97)) + [bottom]:
-                    self.js(SCROLL_TO, top)
-                    self.frames()
-                    self.assertFalse(self.js(APP_PAINTED_OVER)["on"], f"{name} at scrollY {top}")
-                self.page.wait_for_timeout(1100)  # a periodic rescan
-                self.js(SCROLL_TO, 0)
-                self.frames(3)
-                self.assertFalse(self.js(APP_PAINTED_OVER)["on"], name)
+        for size in ({"width": 390, "height": 844},) + LANDSCAPE_PHONES:
+            for name in ("clips", "snow"):
+                with self.subTest(page=name, size=size):
+                    self.page.set_viewport_size(size)
+                    self.no_chevron(name)
+
+    def no_chevron(self, name):
+        self.open(name)
+        bottom = self.js(SCROLL_MAX)
+        self.assertGreater(bottom, 300)
+        for top in list(range(0, bottom, 97)) + [bottom]:
+            self.js(SCROLL_TO, top)
+            self.frames()
+            self.assertFalse(self.js(APP_PAINTED_OVER)["on"], f"{name} {self.page.viewport_size} at scrollY {top}")
+        self.page.wait_for_timeout(1100)  # a periodic rescan
+        self.js(SCROLL_TO, 0)
+        self.frames(3)
+        self.assertFalse(self.js(APP_PAINTED_OVER)["on"], name)
 
 
 if __name__ == "__main__":

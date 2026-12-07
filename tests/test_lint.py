@@ -144,5 +144,141 @@ class ConnectorSplitTests(unittest.TestCase):
                 self.assertEqual(lint.main([d]), 0)
 
 
+# Rule-45 scanner cases at the selector and declaration boundaries. The hub's
+# scanner (BlackDiamondHub hub/tests/test_settings_width.py) runs the same list.
+# (markup, sets the column's width)
+WIDTH_CASES = [
+    ("<style>.hst-main { max-width: 1200px }</style>", True),
+    ("<style>main.hst-main{max-width:none}</style>", True),
+    ("<style>.hst .hst-main,\n.other { max-width: 1560px; }</style>", True),
+    ("<style>.hst-main.hst-wide { max-width: 100% }</style>", True),
+    ("<style>@media (min-width: 761px) { .x { color: red } .hst-main { max-width: 1400px } }</style>", True),
+    ('<style>.hst-main[data-x="a b"] { max-width: 1200px }</style>', True),
+    ("<style>.hst-main[data-x='{a, b}'] { max-width: 1200px }</style>", True),
+    ("<style>.x > :is(.y, .hst-main) { max-width: 1px }</style>", True),
+    ("<style>:where(.hst-wide) { max-width: 1px }</style>", True),
+    ("<style>.hst-main:not(.x) { max-width: 1px }</style>", True),
+    ("<style>.hst-main { color: red; MAX-WIDTH : 1px !important }</style>", True),
+    ("<style>.hst-main { max-inline-size: 1px }</style>", True),
+    ('<main class="hst-main" style="max-width: 1400px">', True),
+    ("<main style='color: red; max-width:1px' class='x hst-main'>", True),
+    ("<main class=hst-main style=max-width:1px>", True),
+    ('<main data-x="a > b" class="hst-main hst-wide" style="max-width:1px">', True),
+    ("<style>.settings:has(.hst-main) { max-width: 1px }</style>", False),
+    ("<style>.other:not(.hst-main) { max-width: 1px }</style>", False),
+    ("<style>.hst-main .vd-tbl td { max-width: 280px }</style>", False),
+    ("<style>.hst-main > p, .hst-wide .note { max-width: 900px }</style>", False),
+    ("<style>.hst-main-x { max-width: 10px }</style>", False),
+    ("<style>.hst-main { --max-width: 10px; min-width: 0 }</style>", False),
+    ('<style>.hst-main { content: "max-width: 1px; x" }</style>', False),
+    ("<style>.hst-main::before { max-width: 1px }</style>", False),
+    ('<style>[data-x=".hst-main"] { max-width: 1px }</style>', False),
+    ("<style>/* .hst-main { max-width: 1px } */</style>", False),
+    ('<main class="hst-main" data-style="max-width:1px">', False),
+    ('<div data-class="hst-main" style="max-width:1px">', False),
+    ('<main class="hst-main" style="--max-width:1px">', False),
+    ('<main class="hst-mainx" style="max-width:1px">', False),
+    ('<main class="hst-main" title="style=max-width:1px">', False),
+    # A comment is nothing: inside a selector it doesn't make a descendant.
+    ("<style>.hst-main/* c */.page { max-width: 1200px; }</style>", True),
+    ("<style>.hst-main/* a\nb */.page { max-width: 1px }</style>", True),
+    ("<style>.hst-main { max-width/* x */: 1px }</style>", True),
+    ("<style>.hst-main /* c */ .page { max-width: 1px }</style>", False),
+    # CSS nesting: the parent's own declarations, before or after a nested
+    # rule, and nested rules that resolve to the column through &.
+    ("<style>.hst-main { max-width: 1200px; & > p { color: red; } }</style>", True),
+    ("<style>.hst-main { & > p { color: red } max-width: 1px }</style>", True),
+    ("<style>.hst-main { @media (min-width: 761px) { max-width: 1px } }</style>", True),
+    ("<style>.page { & .hst-main { max-width: 1px } }</style>", True),
+    ("<style>.hst-main { &.hst-wide { max-width: 1px } }</style>", True),
+    ("<style>.a, .b { .hst-main { max-width: 1px } }</style>", True),
+    ("<style>.hst-main { & > p { max-width: 900px } }</style>", False),
+    ("<style>.hst-main { p { max-width: 900px } }</style>", False),
+    ("<style>.hst-main { &::before { max-width: 1px } }</style>", False),
+    # CSS 2's one-colon pseudo-elements are pseudo-elements; a pseudo-class
+    # is still the column.
+    ("<style>.hst-main:before { max-width: 1px }</style>", False),
+    ("<style>.hst-main:AFTER { max-width: 1px }</style>", False),
+    ("<style>.hst-main:first-line, .hst-main:first-letter { max-width: 1px }</style>", False),
+    ("<style>.hst-main { &:before { max-width: 1px } }</style>", False),
+    ("<style>.hst-main:hover { max-width: 1px }</style>", True),
+    ("<style>.hst-main:first-child { max-width: 1px }</style>", True),
+]
+
+
+class WidthOverrideTests(unittest.TestCase):
+    """UI rule 45: settings pages take the layout's two widths and never set their own."""
+
+    def check(self, files):
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in files.items():
+                p = Path(d, name)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text)
+            return [(rel, n) for rel, n, _ in lint.width_overrides(d)]
+
+    def test_finds_the_overrides_apps_have_shipped(self):
+        # As cameras (popups 1200), gemstone (none) and the hub's Display page (1560) did.
+        found = self.check({
+            "cameras/templates/cameras/settings_popups.html":
+                "{% extends 'hub_settings/_layout.html' %}\n{% block section %}\n<style>\n"
+                "  .pp-grid { display: grid; }\n  .hst-main { max-width: 1200px; }\n</style>\n{% endblock %}\n",
+            "gemstone/templates/gemstone/settings.html":
+                "{% block extra_head %}<style>main.hst-main{max-width:none}</style>{% endblock %}\n",
+            "display/templates/display/settings.html":
+                "<style>\n  .x { color: red; }\n  .hst .hst-main,\n  .other {\n    max-width: 1560px;\n  }\n</style>\n",
+            "app/static/app/settings.css": "@media (min-width: 761px) {\n  .hst-main.hst-wide { max-width: 100%; }\n}\n",
+            "app/templates/app/inline.html": '<main class="hst-main" style="max-width: 1400px">\n',
+        })
+        self.assertEqual(found, [
+            ("app/static/app/settings.css", 2),
+            ("app/templates/app/inline.html", 1),
+            ("cameras/templates/cameras/settings_popups.html", 5),
+            ("display/templates/display/settings.html", 5),
+            ("gemstone/templates/gemstone/settings.html", 1),
+        ])
+
+    def test_allows_the_wide_block_and_widths_inside_the_column(self):
+        self.assertEqual(self.check({
+            "app/templates/app/clips.html":
+                "{% extends 'hub_settings/_layout.html' %}\n{% block hst_main_class %} hst-wide{% endblock %}\n"
+                "{% block section %}<style>\n  .hst-main .vd-tbl td { max-width: 280px; }\n"
+                "  .hst-wide .note, .hst-main > p { max-width: 900px; }\n  .hst-main-x { max-width: 10px; }\n"
+                "  /* .hst-main { max-width: 1200px; } */\n  .hst-main { padding: 0; }\n</style>\n"
+                "<!-- <style>.hst-main{max-width:1px}</style> -->{% endblock %}\n",
+            "app/static/app/app.js": "document.querySelector('.hst-main').style.color = 'red'; // max-width:\n",
+            "app/tests/fixture.html": "<style>.hst-main { max-width: 1px; }</style>\n",
+            "app/static/vendor/lib.css": ".hst-main { max-width: 1px; }\n",
+        }), [])
+
+    def test_selector_and_declaration_boundaries(self):
+        for text, flagged in WIDTH_CASES:
+            with self.subTest(text=text):
+                self.assertEqual(bool(self.check({"app/templates/app/page.html": text + "\n"})), flagged)
+                if text.startswith("<style>"):
+                    css = text[len("<style>"):-len("</style>")]
+                    self.assertEqual(bool(self.check({"app/static/app/page.css": css + "\n"})), flagged)
+
+    def test_line_numbers_count_lines_inside_comments(self):
+        self.assertEqual(self.check({"app/static/app/page.css":
+                                     "/* one\n   two\n*/\n.hst-main {\n  & p { color: red; }\n  max-width: 1px;\n}\n"}),
+                         [("app/static/app/page.css", 6)])
+
+    def test_exit_code(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "s.html").write_text("<style>.hst-main { max-width: 1200px }</style>\n")
+            self.assertEqual(lint.main([d]), 1)
+            Path(d, "s.html").write_text("{% block hst_main_class %} hst-wide{% endblock %}\n")
+            self.assertEqual(lint.main([d]), 0)
+
+    def test_the_sdk_layout_is_the_only_place_that_sets_it(self):
+        # The SDK's own pages and fixtures, minus the layout that owns the widths.
+        root = Path(__file__).resolve().parents[1] / "bdh_sdk"
+        found = [f for f in lint.width_overrides(root) if not f[0].endswith("hub_settings/_layout.html")]
+        self.assertEqual(found, [])
+        layout = [n for rel, n, _ in lint.width_overrides(root) if rel.endswith("hub_settings/_layout.html")]
+        self.assertEqual(len(layout), 2, "the layout's default and wide widths")
+
+
 if __name__ == "__main__":
     unittest.main()

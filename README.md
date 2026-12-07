@@ -202,7 +202,8 @@ spec = PluginSpec(
 )
 ```
 
-Types are `BOOL`, `INT` (optional `minimum`/`maximum`), `STR`, `CHOICE`
+Types are `BOOL`, `INT` (optional `minimum`/`maximum`), `STR`, `TEXT` (see
+below), `CHOICE`
 (`choices` of values or `(value, label)` pairs), `MULTI` (a list of values
 picked from `choices`, drawn as checkboxes), `TIME` (`"HH:MM"`) and `SECRET`
 (see [Secrets](#secrets)). For
@@ -218,6 +219,69 @@ for the form. Saved values win over the environment, so keep reading them
 with `app_setting`. Passwords, API keys and tokens are `SECRET` settings,
 read with `bdh_sdk.secrets.get`, never `app_setting`.
 
+`TEXT` is one paragraph of plain text (a description, a note for the
+assistant): the hub draws a field that grows to fit, with a character
+counter, and refuses a value that is too long when it saves.
+
+```python
+from bdh_sdk.plugins import TEXT
+from bdh_sdk.settings import app_setting, normalize_text
+
+Setting("site_description", "About this place", TEXT, default="", max_length=300,
+        placeholder="e.g. A ski-in, ski-out vacation home. Guests are often visitors who don't know the area.",
+        site_facts_note=True,
+        help="One or two sentences the assistant keeps in mind when it answers, such as what kind "
+             "of place this is and who is usually here. It's sent over the internet to the "
+             "assistant's voice provider, and guests may hear it, so write only what you'd tell a guest.")
+
+about = normalize_text(app_setting("voice", "site_description", ""), 300) or ""
+```
+
+Wording, for app authors:
+
+- The placeholder is an example, not an instruction. Start it with "e.g."
+  so it can't be mistaken for a saved value. One line, at most 120
+  characters.
+- The help says in plain words what the app does with the text, and who
+  may see or hear it (for example, that it's sent over the internet to an
+  outside provider and may be read out to guests). Call an outside company
+  a "provider", not a "service".
+- Don't put the limit in the help; the counter shows it. Don't repeat the
+  place's name or city either; `site_facts_note` shows those.
+
+- `max_length` is required (a whole number from 1 to 2000); `placeholder`
+  is optional (one line, at most 120 characters). A `TEXT` setting with
+  missing or malformed bounds fails when the spec is built, so the app
+  fails in CI, never falling back to an unbounded `STR`.
+- `bdh_sdk.settings.normalize_text(value, max_length)` is the one rule, used
+  by the hub before it saves and by the app when it reads: a non-`str`, or
+  text with a lone surrogate (U+D800-U+DFFF, not valid Unicode; astral
+  characters such as emoji are fine), is invalid; CR, LF, TAB, VT, FF,
+  U+0085, U+2028 and U+2029 become spaces; other
+  control characters (Cc) and the bidi controls U+202A-U+202E,
+  U+2066-U+2069, U+200E, U+200F and U+061C are removed (other format
+  characters such as ZWJ stay); runs of whitespace become one space and the
+  ends are trimmed; then more than `max_length` code points is invalid
+  (`None`). No NFC and no truncation. Read the value back through it, since
+  stored values, the environment and defaults reach the app unchecked.
+- The Settings page counter (`bdh/textsetting.js`, served by the hub as
+  `sdk/bdh/textsetting.js`) follows the same rules; both are tested against
+  `bdh_sdk/text_vectors.json`. The server stays the authority. Its header
+  has the markup. Enter adds nothing (an IME may still confirm a word with
+  it); an on-screen keyboard must send a cancelable `keydown` Enter first
+  and change nothing when it is cancelled. Line breaks that arrive anyway
+  (a paste) become spaces and show a note. The field grows to fit under
+  either `box-sizing`, and a field hidden at load is sized when it is shown
+  or focused.
+- `site_facts_note=True` asks the hub to show under the field what it
+  already tells apps about the place (its name and General -> City), so the
+  admin doesn't repeat them. Any setting may set it; it needs no permission.
+- A hub older than 0.65.0b3 drops a `TEXT` row from the page (it can't be
+  shown or written), so the app reads its fallback. Require
+  `bdh-sdk>=0.65.0b3` in the app so the catalog keeps it off older hubs.
+- Saved values reach the app through the broker lookup, which caches for
+  5 seconds (`bdh_sdk.rpc.SettingsLookup`), plus whatever the app caches.
+
 For anything a flat list can't hold (say, a list of calendar feeds), the
 app can draw its own pages and list them in `settings_pages`; the hub links
 them from the app's section:
@@ -231,6 +295,27 @@ settings_pages=(SettingsPage("Feeds", "calendar:feeds", subtitle="iCal links"),)
 `url_name` is reversed by the hub. The view must check `is_admin(request)`
 itself. Its template can `{% extends "hub_settings/_layout.html" %}` and fill
 `{% block section %}` to sit inside the hub's Settings navigation.
+
+Settings pages have two widths (UI rule 45). The default, 900 px, is for forms,
+toggles and short lists. A table-heavy page opts in to the wide layout, which
+fills the shell on the 1920x1080 wall display (up to 1864 px), left-aligned,
+with its heading paragraph and notes still at most 900 px:
+
+```django
+{% block hst_main_class %} hst-wide{% endblock %}
+```
+
+Wrap other running text on a wide page in `class="hst-prose"` to keep it at
+900 px. Pages never set their own `max-width` on `.hst-main`;
+`python -m bdh_sdk.lint` fails on one.
+
+A `.hst-btn` label stays on one line. When the label is built from data (an
+appliance or connector name), add `wrap` so it wraps inside its column
+instead of running off a phone screen:
+
+```django
+<a class="hst-btn ghost wrap" href="{{ connect_url }}">Connect {{ appliance.name }} ›</a>
+```
 
 ## App state and media
 
@@ -818,12 +903,48 @@ entities belong to (`id`, `name`, `name_by_user`, `manufacturer`, `model`,
 `area_id`, `disabled_by`), and areas only those an entity or device is in
 (`area_id`, `name`). Older hubs may leave out `areas`. In a container the broker answers it
 (op `ha.registry`, needs any `ha.read` grant) with only the entities the app may
-read, so apps don't need the admin-only `ha.ws` grant that `ws_commands` does.
+read. Raw WebSocket commands (`ws_commands`) aren't available to apps.
+
+### Scoped service calls
+
+Behind the hub broker, `call_service` must fit the app's `ha.call` grants, and
+those name what they reach (`bdh_sdk.ha_scope`):
+
+```python
+PluginSpec(
+    ...,
+    permissions=(
+        "ha.call:switch.turn_on@switch.office_tv_socket_1",  # one entity
+        "ha.call:light.*@pick:light.*",           # lights the admin picks on the hub
+        "ha.call:scene.turn_on@approve:scene",    # scenes the admin approves one by one
+        "ha.call:notify.mobile_app_stefan@none",  # a service that takes no entity
+    ),
+    min_hub=1,                                    # required with scoped grants
+    ha_paths=("scheduled:away", "on_demand:lights"),
+)
+
+ok, err = ha.call_service("light", "turn_on", "light.kitchen", {"brightness": 128},
+                          path="on_demand:lights")
+choices = ha.allowed_targets("light", "turn_on")  # [{"entity_id", "name"}] or None
+```
+
+Only the reviewed services in `ha_scope.SERVICES` (and `notify.mobile_app_*`)
+can be scoped, each with a typed payload; a `<domain>.*` grant means only the
+table's services of that domain. Put targets in `entity_id` (one id or a list of
+up to 20) and nowhere else: `entity_id`, `target`, `area_id`, `device_id`,
+`floor_id` and `label_id` in the service data are refused, as are `all`,
+comma lists and templates. A refused call raises `rpc.PermissionDenied` with
+`reason` and `entity_name`. Scenes, scripts, automations and `input_*` helpers
+can't be picked. The unscoped `ha.call:<domain>.<service>` still loads during
+the transition, but hubs refuse it once every app has moved; a manifest may
+not mix the two. In tests, `FakeBroker.pick("pick:light.*", "light.kitchen")`
+plays the admin's choice.
 
 Read helpers (`get_entity_state`, `get_entity_states`, `get_history`) return
 `None`/`{}` when HA is unreachable, so pages can still render.
 `get_all_states`, `get_registry`, `get_static`, `upload_media` and `ws_commands`
-raise `ha.HAError` instead.
+raise `ha.HAError` instead. `get_static` only fetches paths on Home Assistant
+itself and doesn't follow redirects.
 
 ## Speakers
 

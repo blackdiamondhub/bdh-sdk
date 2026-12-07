@@ -32,6 +32,132 @@ co-signed). Needs a hub with the matching broker ops before apps use it.
   unchanged).
 - **Scaffold:** `--connector [--no-ui]` writes a connector + UI starter.
 - **Lint:** the connector/UI import split.
+## 0.65.0b4 (2026-12-06)
+
+Includes everything in 0.65.0b3 below.
+
+- Scoped Home Assistant calls (`bdh_sdk.ha_scope`). An `ha.call` grant can now
+  name what it may reach: `ha.call:<domain>.<service>@<target>`, where the
+  target is one entity (`@switch.office_tv_socket_1`), entities the admin
+  picks on the hub (`@pick:switch.*`, with `<domain>.*` meaning only the
+  reviewed services of that domain), scenes the admin approves one at a time
+  (`scene.turn_on@approve:scene`) or `@none` for a reviewed service that takes
+  no entity (`notify.mobile_app_<name>`). An optional `<instance>:` prefix
+  scopes it to another Home Assistant. Only services in the reviewed table
+  can be scoped; scenes, scripts, automations and `input_*` helpers can't be
+  picked. The unscoped `ha.call:<domain>.<service>` still parses (legacy) so
+  older manifests load; hubs refuse it once every catalog app has moved.
+- `check_call` validates a call against the table: typed fields, unknown
+  fields refused, targets only in `entity_id` (a string or a list of 1-20;
+  no comma lists, `all`, globs or templates), no `entity_id`/`target`/
+  `area_id`/`device_id`/`floor_id`/`label_id` in the service data, and
+  `media_player.join`'s `group_members` checked as targets too. Notify takes
+  only `title` (<=120) and `message` (<=1000); no `data`, and a `message`
+  that the companion app would run as a command (`clear_notification`,
+  `request_location_update`, `TTS`, `command_*`, or any lone
+  `snake_case` token) is refused. Every wrong JSON type in service data
+  (null, array, object, a number too big for a float) is `malformed`.
+- Where a legacy and a scoped grant name the same service, the scoped
+  grants decide (`ha_scope.governing`); a legacy grant overlapping scoped
+  ones that can't apply (another instance, or invalid) is refused as
+  `ambiguous_grant`.
+- `ha.get_tts` fetches only a file directly under `/api/tts_proxy/` on Home
+  Assistant's own origin, and follows no redirects.
+- A refused call raises `PermissionDenied` with `reason` (`out_of_scope`,
+  `indirect_target`, `unknown_field`, ...) and `entity_name`.
+  `ha.call_service(..., path="on_demand:<name>")` tags the app feature
+  making the call; `ha.allowed_targets(domain, service)` lists what the
+  admin chose (None from an older hub).
+- `PluginSpec` takes `min_hub` (required, >= 1, with scoped grants; a hub
+  older than that won't install the version) and `ha_paths` (the features
+  that call HA). Both appear in the manifest only when set. A manifest may
+  not mix scoped and unscoped `ha.call` grants.
+- `ha.ws_commands` is no longer available to apps (it reached all of Home
+  Assistant): the broker backend raises `HAError`. The hub still uses it
+  in-process. No app called it.
+- `ha.get_static` stays on Home Assistant's own scheme, host and port (no
+  absolute URLs, `//host`, user info, `..` or empty segments, also when
+  percent-encoded) and doesn't follow redirects.
+- `FakeBroker` enforces scoped grants like the hub: `pick()` plays the
+  admin's picks, `ha_legacy_ok = False` plays a hub that refuses legacy
+  grants, and refusals carry `reason`/`entity_name`.
+- The runtime announces its container to the hub at startup (one read of
+  its own state keys, `state.keys`, which needs no grant; not `hub.brand`,
+  which hubs answered with a 500), so after an update the hub settles the app's Home
+  Assistant access without waiting for its first real call.
+
+## 0.65.0b3 (2026-12-06)
+
+- Settings: a `text` setting type (`bdh_sdk.plugins.TEXT`) for one paragraph
+  of plain text, with a required `max_length` (1-2000) and an optional
+  `placeholder` (blackdiamondhub/bdh-app-voice#41). A `text` row with missing
+  or malformed bounds raises when the spec is built; `max_length` and
+  `placeholder` on any other type raise too.
+- `bdh_sdk.settings.normalize_text(value, max_length)` (and `clean_text`):
+  the one normalisation rule, used by `Setting.parse` for `text` rows ("Too
+  long: 328 characters, 300 at most.", "Must be text.") and by apps when
+  they read the value back. Text with a lone surrogate is invalid.
+- `Setting(site_facts_note=True)`: asks the hub to show what it already
+  tells apps about the place under the field. Default off.
+- Manifest (`/_bdh/manifest`): `text` rows carry `max_length` and
+  `placeholder`; a row with the note carries `site_facts_note: true`. Rows
+  of the other types are byte-identical to 0.65.0b2. A hub without `text`
+  support drops the row.
+- `bdh/textsetting.js`: the Settings page counter (ES5). Enter is cancelled
+  at keydown and beforeinput (not while an IME composes); an on-screen
+  keyboard must ask with a cancelable keydown first. Any other line break
+  becomes a space with a note. It sizes the field under either box-sizing,
+  and sizes a field hidden at load when it is shown or focused. Comes with
+  `bdh_sdk/text_vectors.json` shared by the Python and browser parity tests.
+- App image builds (`builder/app_artifacts.sh`, used by `app-ci.yml` and
+  `app-release.yml`) pick the runtime base the catalog will build on: a
+  pre-release app version locks and smoke-tests on
+  `bdh-app-runtime:hub-api-<N>-beta` (falling back to `hub-api-<N>` only
+  when the beta tag is missing; any other pull error fails the job), a final
+  one on `hub-api-<N>`. Before, both always used
+  the stable base, so a beta app needing a beta SDK couldn't be released.
+  New `runtime_channel` input (`auto`, `stable`, `beta`); the base used is
+  written to `base.txt` and shown in the job summary.
+
+## 0.65.0b2 (2026-12-06)
+
+- Settings: an opt-in wide layout for table-heavy pages (#100, UI rule 45).
+  Fill `{% block hst_main_class %} hst-wide{% endblock %}` and the content
+  fills the shell at 1920 (up to 1864 px), left-aligned; the heading
+  paragraph, `.hst-note` and `.hst-prose` stay at most 900 px. Form pages keep
+  900 px, and below 761 px both are the same.
+- `python -m bdh_sdk.lint` also fails on a page that sets its own `max-width`
+  on `.hst-main` (cameras popups, gemstone settings: move them to `hst-wide`
+  before this reaches `v0`). It reads selectors and declarations: a rule
+  whose last compound is the column (`.hst-main[data-x]`, `:is(.hst-main)`)
+  counts, and one that styles another element (`:has(.hst-main)`,
+  `:not(.hst-main)`, `.hst-main p`) or sets `--max-width` doesn't. A comment
+  inside a selector is nothing (`.hst-main/**/.page` is one compound), nested
+  CSS counts (the parent's own declarations and `&` rules), and one-colon
+  pseudo-elements (`:before`, `:after`, `:first-line`, `:first-letter`) are
+  not the column.
+- Settings buttons: a disabled `.hst-btn` has no fill, grey text and a grey
+  outline instead of 40 % opacity; an enabled ghost button uses the full text
+  colour; a link styled `.hst-btn` centres its label (#95).
+- Settings header: fixed button labels never wrap (`.hst-btn` is `nowrap`
+  and at most its column wide). A label built from data, such as
+  `Connect {{ appliance.name }}`, takes `.hst-btn.wrap`: it wraps inside its
+  column and the button grows from 48 px to fit. A
+  `.hst-head` that starts with its title block wraps: the actions sit
+  top-right beside the title, or on their own row below it, left-aligned,
+  when they don't fit (phones), so the paragraph keeps the full width.
+- Settings rows wrap at every width: controls wider than the row drop below
+  the label and wrap among themselves (the label still gives way first, as
+  before). `.hst-card` hides overflow, so a long row of buttons used to be
+  cut off on a phone.
+- Touch targets are at least 48x48 like the hub's (UI rule 1): `.hst-btn`,
+  `.hst-in`, the `.hst-tog` tap box, `.hst-reset`, `.hst-app` links, the
+  toolbar's `.navbar-toggle-btn`, `bdh.confirm` buttons and the copied
+  navbar styles were 34-44 px.
+- The scroll-down chevron treats a viewport at most 600 px wide **or at most
+  500 px tall** as a phone, so a phone turned sideways gets no chevron (#111,
+  UI rule 23). `bdh/scrollhint.js` is byte-identical to the hub's again
+  (BlackDiamondHub `fix/scrollhint-landscape-phone`).
 
 ## 0.64.0 (2026-12-06)
 

@@ -205,6 +205,7 @@ def setup(spec):
 
     if rpc.configured() and not rpc.installed():
         rpc.install()
+        rpc.announce()
     import_module(spec.app)
     if spec.startup:
         module, _, name = spec.startup.rpartition(".")

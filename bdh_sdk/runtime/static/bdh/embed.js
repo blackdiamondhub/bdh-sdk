@@ -101,7 +101,7 @@
                 var b = document.createElement('button');
                 b.type = 'button';
                 b.textContent = label;
-                b.setAttribute('style', 'min-height:44px;padding:0 18px;border-radius:12px;font:inherit;font-weight:600;cursor:pointer;' +
+                b.setAttribute('style', 'min-height:48px;min-width:48px;padding:0 18px;border-radius:12px;font:inherit;font-weight:600;cursor:pointer;' +
                     (primary ? 'border:0;color:#fff;background:' + (opts.danger ? '#c0392b' : '#2f7fd0') + ';'
                              : 'border:1px solid #33465f;color:#eef3fa;background:transparent;'));
                 return b;

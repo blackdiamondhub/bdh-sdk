@@ -1,3 +1,4 @@
+import os
 import threading
 import time
 import unittest
@@ -574,9 +575,10 @@ class ManifestPermissionTests(unittest.TestCase):
         self.broker.instances = [{"id": "ha", "name": "MI", "site": "mi", "default": True},
                                  {"id": "ha_bdl", "name": "SP", "site": "bdl", "default": False}]
 
-    def test_ws_commands_need_the_admin_grant(self):
-        with self.assertRaises(rpc.PermissionDenied):
+    def test_ws_commands_are_not_available_to_apps(self):
+        with self.assertRaisesRegex(ha.HAError, "not available"):
             ha.ws_commands({"type": "config/entity_registry/list"})
+        self.assertEqual(self.broker.ops("ha.ws_commands"), [])
 
     def test_registry_is_cut_to_readable_entities_with_their_devices_and_areas(self):
         self.broker.registries["ha_bdl"] = self.REG
@@ -632,3 +634,76 @@ class InstallFromEnvTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AnnounceTests(unittest.TestCase):
+    """A container presents its own token to the hub as it starts, so the
+    hub can start an update's new Home Assistant access without waiting for
+    the app's first real call."""
+
+    def setUp(self):
+        self.broker = FakeBroker().start()
+        self.addCleanup(self.broker.stop)
+        self.addCleanup(rpc.uninstall)
+        env = mock.patch.dict(os.environ, {rpc.APP_ENV: self.broker.app_id})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_announce_sends_one_cheap_read_with_the_token(self):
+        rpc.install(rpc.Client(self.broker.url, self.broker.token, retries=0))
+        rpc.announce()
+        self.assertTrue(rpc.flush())
+        self.assertEqual(self.broker.ops(rpc.ANNOUNCE_OP), [{"app": self.broker.app_id}])
+
+    def test_announce_uses_a_grant_free_read_every_hub_serves(self):
+        # The startup announce goes to every hub an app may meet, so it must be
+        # a read (safe to repeat), need no grant, and be an op hubs have always
+        # answered cleanly. hub.brand isn't: older hubs answer it with a 500.
+        from bdh_sdk import testing
+
+        self.assertIn(rpc.ANNOUNCE_OP, rpc._READ_OPS)
+        self.assertNotEqual(rpc.ANNOUNCE_OP, "hub.brand")
+        self.assertIn(testing.PERMISSION_RULES[rpc.ANNOUNCE_OP], (testing._own_app, testing._anyone))
+        # An app with no grants at all: the hub's own rules accept it, so nothing is logged.
+        broker = FakeBroker(grants=(), permissions=[]).start()
+        self.addCleanup(broker.stop)
+        rpc.install(rpc.Client(broker.url, broker.token, retries=0))
+        with self.assertNoLogs("bdh_sdk.rpc", "WARNING"):
+            rpc.announce()
+            self.assertTrue(rpc.flush())
+        self.assertEqual(len(broker.ops(rpc.ANNOUNCE_OP)), 1)
+
+    def test_announce_without_a_broker_does_nothing(self):
+        rpc.uninstall()
+        rpc.announce()  # no error
+
+    def test_an_old_hub_refusing_it_is_only_logged(self):
+        rpc.install(rpc.Client(self.broker.url, self.broker.token, retries=0))
+
+        def refuse(payload):
+            raise FakeBroker.Error("not_found", status=404)
+        self.broker.on(rpc.ANNOUNCE_OP, refuse)
+        with self.assertLogs("bdh_sdk.rpc", "WARNING"):
+            rpc.announce()
+            self.assertTrue(rpc.flush())
+
+    def test_both_runtimes_announce_at_start(self):
+        import types
+        from importlib.util import find_spec
+        from unittest import mock
+
+        if find_spec("uvicorn") is None:
+            self.skipTest("runtime extra not installed")
+        from bdh_sdk import runtime
+        from bdh_sdk.runtime import headless
+
+        env = {rpc.BROKER_ENV: self.broker.url, rpc.TOKEN_ENV: self.broker.token}
+        with mock.patch.dict(os.environ, env):
+            headless.setup(types.SimpleNamespace(app="json", startup=""))
+            self.assertTrue(rpc.flush())
+            self.assertEqual(len(self.broker.ops(rpc.ANNOUNCE_OP)), 1)
+            rpc.uninstall()
+            with mock.patch("django.setup"):
+                runtime.setup()
+            self.assertTrue(rpc.flush())
+            self.assertEqual(len(self.broker.ops(rpc.ANNOUNCE_OP)), 2)

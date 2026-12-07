@@ -16,6 +16,7 @@ install ``bdh-sdk[ha]``. The hub already ships both.
 import json
 import logging
 import os
+import re
 from urllib.parse import urljoin
 
 from .settings import _django_settings
@@ -24,6 +25,7 @@ __all__ = [
     "DEFAULT_INSTANCE",
     "HAError",
     "TIMEOUT",
+    "allowed_targets",
     "call_service",
     "get_all_states",
     "get_entity_state",
@@ -33,8 +35,10 @@ __all__ = [
     "get_static",
     "get_tts",
     "instances",
+    "post_service",
     "set_backend",
     "set_provider",
+    "static_url",
     "upload_media",
     "ws_commands",
 ]
@@ -214,12 +218,22 @@ def get_history(entity_ids, start, end=None, instance=None):
     return {}
 
 
-def call_service(domain, service, entity_id, extra_data=None, instance=None):
+def call_service(domain, service, entity_id, extra_data=None, instance=None, path=None):
     """Call ``domain.service`` on ``entity_id``. Returns (success, error or None).
 
     Pass ``entity_id=None`` for services that take no entity (e.g. ``notify``).
+    ``entity_id`` is one entity id or a list of them; put targets only there,
+    never in ``extra_data``. Behind the hub broker the call must fit the app's
+    scoped ``ha.call:<domain>.<service>@<target>`` grants
+    (:mod:`bdh_sdk.ha_scope`); a call outside them raises
+    :class:`bdh_sdk.rpc.PermissionDenied` with ``reason`` and ``entity_name``.
+    ``path`` names the app feature making the call (one of its manifest
+    ``ha_paths``) so the admin can see each was exercised.
     """
     if _backend is not None:
+        if path is not None:
+            return _backend.call_service(domain, service, entity_id, extra_data, path=path,
+                                         **_kw(instance))
         return _backend.call_service(domain, service, entity_id, extra_data, **_kw(instance))
     import requests
 
@@ -244,6 +258,45 @@ def call_service(domain, service, entity_id, extra_data=None, instance=None):
         return False, msg
 
 
+def post_service(domain, service, body, instance=None):
+    """POST exactly ``body`` to ``domain.service`` (the hub broker sends only
+    the payload :func:`bdh_sdk.ha_scope.check_call` returned). Returns
+    (success, error or None). Not for apps: they use :func:`call_service`."""
+    if _backend is not None:
+        raise HAError("post_service is only for the hub")
+    import requests
+
+    try:
+        base, token = _conn(instance)
+    except HAError as exc:
+        return False, str(exc)
+    url = urljoin(base, f"/api/services/{domain}/{service}")
+    try:
+        resp = requests.post(url, headers=_headers(token), json=body, timeout=TIMEOUT,
+                             allow_redirects=False)
+        if resp.status_code == 200:
+            return True, None
+        msg = f"HA returned {resp.status_code}: {resp.text[:200]}"
+        logger.warning(msg)
+        return False, msg
+    except requests.RequestException as exc:
+        msg = f"Request failed: {exc}"
+        logger.error(msg)
+        return False, msg
+
+
+def allowed_targets(domain, service, instance=None):
+    """The entities (for notify, ``"notify.<service>"`` names) this app may
+    aim ``domain.service`` at, with friendly names: a list of
+    ``{"entity_id", "name"}``. Behind the broker this is what the admin
+    picked or approved; ``None`` when the hub can't say (an older hub, or no
+    broker), so the app should fall back to its own list.
+    """
+    if _backend is not None and hasattr(_backend, "allowed_targets"):
+        return _backend.allowed_targets(domain, service, **_kw(instance))
+    return None
+
+
 def upload_media(folder, filename, data, content_type, instance=None):
     """Upload ``data`` to HA's local media under ``folder`` (created if missing).
 
@@ -264,6 +317,7 @@ def upload_media(folder, filename, data, content_type, instance=None):
             data={"media_content_id": target},
             files={"file": (filename, data, content_type)},
             timeout=TIMEOUT,
+            allow_redirects=False,  # the token goes to HA's own upload endpoint only
         )
     except requests.RequestException as exc:
         raise HAError(f"upload {filename} failed: {exc}") from exc
@@ -287,16 +341,39 @@ def get_tts(engine_id, message, options=None, instance=None):
     if options:
         payload["options"] = options
     try:
-        resp = requests.post(url, headers=_headers(token), json=payload, timeout=TIMEOUT)
+        resp = requests.post(url, headers=_headers(token), json=payload, timeout=TIMEOUT,
+                             allow_redirects=False)
         if resp.status_code != 200:
             raise HAError(f"HA returned {resp.status_code} for TTS: {resp.text[:200]}")
         # "url" uses HA's external URL; "path" works from the hub's LAN address.
-        audio = requests.get(urljoin(base, resp.json()["path"]), headers=_headers(token), timeout=30)
-    except (requests.RequestException, ValueError, KeyError) as exc:
+        # Only a TTS file on the configured origin is fetched, without
+        # following redirects: the token never goes anywhere else.
+        audio_url = tts_audio_url(base, resp.json()["path"])
+        audio = requests.get(audio_url, headers=_headers(token), timeout=30, allow_redirects=False)
+    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
         raise HAError(f"TTS failed: {exc}") from exc
     if audio.status_code != 200 or not audio.content:
         raise HAError(f"HA returned {audio.status_code} fetching TTS audio")
     return audio.content, audio.headers.get("Content-Type", "audio/mpeg")
+
+
+TTS_PREFIX = "/api/tts_proxy/"
+_TTS_FILE_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,199}")
+
+
+def tts_audio_url(base, path):
+    """The URL :func:`get_tts` fetches for the ``path`` HA returned: on
+    ``base``'s origin (see :func:`static_url`), one file directly under
+    ``/api/tts_proxy/``, no query. Raises ValueError otherwise."""
+    from urllib.parse import unquote
+
+    url = static_url(base, path)
+    if "?" in path or not path.startswith(TTS_PREFIX):
+        raise ValueError("TTS audio must be a file under " + TTS_PREFIX)
+    name = unquote(path[len(TTS_PREFIX):])
+    if not _TTS_FILE_RE.fullmatch(name) or ".." in name:
+        raise ValueError("TTS audio must be a file under " + TTS_PREFIX)
+    return url
 
 
 def get_all_states(instance=None):
@@ -322,14 +399,40 @@ def get_static(path, instance=None):
         return _backend.get_static(path, **_kw(instance))
     import requests
 
-    url = urljoin(_base_url(instance), path)
     try:
-        resp = requests.get(url, timeout=TIMEOUT)
+        url = static_url(_base_url(instance), path)
+    except ValueError as exc:
+        raise HAError(str(exc)) from None
+    try:
+        resp = requests.get(url, timeout=TIMEOUT, allow_redirects=False)
     except requests.RequestException as exc:
         raise HAError(f"fetch {path} failed: {exc}") from exc
     if resp.status_code != 200:
         raise HAError(f"HA returned {resp.status_code} for {path}")
     return resp.content
+
+
+def static_url(base, path):
+    """The URL :func:`get_static` fetches for ``path``: on ``base``'s own
+    scheme, host and port, with no user info, query-only tricks or ``..``.
+
+    Raises ValueError for anything that would leave Home Assistant.
+    """
+    from urllib.parse import unquote, urlsplit
+
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//") \
+            or "\\" in path or "#" in path or any(ord(c) < 0x20 or ord(c) == 0x7f for c in path):
+        raise ValueError("path must be an absolute path on Home Assistant")
+    decoded = unquote(path.split("?", 1)[0])
+    segments = decoded.split("/")[1:]
+    if any(s in ("", ".", "..") for s in segments[:-1]) or segments[-1] in (".", "..") \
+            or "\\" in decoded or "//" in decoded:
+        raise ValueError("path may not contain '.', '..' or empty segments")
+    want, got = urlsplit(base), urlsplit(urljoin(base, path))
+    if (got.scheme, got.hostname, got.port) != (want.scheme, want.hostname, want.port) \
+            or got.username or got.password:
+        raise ValueError("path must stay on Home Assistant")
+    return got.geturl()
 
 
 def ws_commands(*messages, instance=None):
