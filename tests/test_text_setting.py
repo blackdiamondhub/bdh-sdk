@@ -18,7 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 from bdh_sdk import plugins
-from bdh_sdk.plugins import (BOOL, CHOICE, INT, PLACEHOLDER_MAX, STR, TEXT, TEXT_MAX_LENGTH, PluginSpec,
+from bdh_sdk.plugins import (BOOL, CHOICE, INT, MULTI, PLACEHOLDER_MAX, STR, TEXT, TEXT_MAX_LENGTH, PluginSpec,
                              Setting)
 from bdh_sdk.runtime.endpoints import describe
 from bdh_sdk.settings import clean_text, normalize_text
@@ -39,6 +39,8 @@ except ImportError:  # pragma: no cover - optional
 
 
 def build(v):
+    if v is None:
+        return None
     return v if isinstance(v, str) else "".join(piece * n for piece, n in v)
 
 
@@ -53,10 +55,11 @@ def spec(*settings):
 # --- The hub's remote decoder, as the hub has it (broker/remote.py _settings) --------------------
 
 def decode_0_64(row):
-    """The hub before text settings: unknown keys ignored, an unknown type raises."""
+    """The hub before text settings (broker/remote.py _settings): unknown keys ignored, an unknown type raises."""
     return Setting(key=row["key"], label=row["label"], type=row.get("type") or "str",
                    default=row.get("default"), help=row.get("help") or "",
                    choices=tuple(tuple(c) if isinstance(c, list) else c for c in row.get("choices") or ()),
+                   choices_from="remote:demo" if row.get("dynamic_choices") else "",
                    minimum=row.get("minimum"), maximum=row.get("maximum"), unit=row.get("unit") or "")
 
 
@@ -65,6 +68,7 @@ def decode_new(row):
     return Setting(key=row["key"], label=row["label"], type=row.get("type") or "str",
                    default=row.get("default"), help=row.get("help") or "",
                    choices=tuple(tuple(c) if isinstance(c, list) else c for c in row.get("choices") or ()),
+                   choices_from="remote:demo" if row.get("dynamic_choices") else "",
                    minimum=row.get("minimum"), maximum=row.get("maximum"), unit=row.get("unit") or "",
                    max_length=row.get("max_length"), placeholder=row.get("placeholder", ""),
                    site_facts_note=row.get("site_facts_note", False))
@@ -83,6 +87,17 @@ def decode_all(manifest, decoder):
 
 OLD_TYPES = frozenset(plugins.SETTING_TYPES - {TEXT})
 
+# The spec tests/fixtures/settings_wire_0.65.0b2.json was captured from
+# (bdh-sdk 0.65.0b2's describe(); regenerate with that version, not this one).
+B2_SETTINGS = (Setting("on", "On", BOOL, True, help="Turn it on"),
+               Setting("n", "N", INT, 5, minimum=1, maximum=9, unit="s"),
+               Setting("name", "Name", STR, "x"),
+               Setting("c", "C", CHOICE, "a", choices=(("a", "A"), "b")),
+               Setting("t", "At", plugins.TIME, "03:00"),
+               Setting("key", "Key", plugins.SECRET),
+               Setting("m", "Pick", MULTI, ["a"], choices=(("a", "A"), ("b", "B"))),
+               Setting("md", "Pick live", MULTI, [], choices_from="demo.options.rooms"))
+
 
 class NormalizeTextTests(unittest.TestCase):
     def test_vectors(self):
@@ -90,9 +105,33 @@ class NormalizeTextTests(unittest.TestCase):
             with self.subTest(v["name"]):
                 raw, want = build(v["input"]), build(v["normalized"])
                 self.assertEqual(clean_text(raw), want)
-                self.assertEqual(len(want), v["length"])
+                self.assertEqual(None if want is None else len(want), v["length"])
                 got = normalize_text(raw, v["max_length"])
                 self.assertEqual(got, want if v["valid"] else None)
+
+    def test_malformed_unicode_is_invalid_and_astral_is_kept(self):
+        # A lone surrogate can't be stored (PostgreSQL JSONB refuses it) or sent as UTF-8.
+        for raw in ("\ud800", "a\udfffb", "x" * 10 + "\ud83d", "\ude00\ud83d", "\U0001F600\udc00"):
+            with self.subTest(raw=ascii(raw)):
+                self.assertIsNone(clean_text(raw))
+                self.assertIsNone(normalize_text(raw, 300))
+                with self.assertRaises(ValueError) as cm:
+                    ABOUT.parse(raw)
+                self.assertEqual(str(cm.exception), "Must be text.")
+        self.assertEqual(normalize_text("\U0001F600 \U0001F468\u200d\U0001F469", 300),
+                         "\U0001F600 \U0001F468\u200d\U0001F469")
+
+    def test_runtime_value_with_a_lone_surrogate_is_refused(self):
+        # What an app reads back (a saved value or an env fallback) goes
+        # through normalize_text again. A non-UTF-8 byte in the environment
+        # arrives as a lone surrogate (surrogateescape); it is never used.
+        from bdh_sdk.settings import app_setting
+        with mock.patch.dict(os.environ, {"BDH_DEMO_ABOUT": "Lodge \udcff"}):
+            raw = app_setting("demo", "about")
+        self.assertEqual(raw, "Lodge \udcff")
+        self.assertIsNone(normalize_text(raw, 300))
+        with mock.patch.dict(os.environ, {"BDH_DEMO_ABOUT": "  Lodge\n"}):
+            self.assertEqual(normalize_text(app_setting("demo", "about"), 300), "Lodge")
 
     def test_not_a_string_is_invalid(self):
         for value in (None, 1, 1.5, True, b"bytes", ["a"], {"a": 1}):
@@ -112,7 +151,9 @@ class NormalizeTextTests(unittest.TestCase):
         for cp in range(sys.maxunicode + 1):
             ch = chr(cp)
             got = clean_text(f"a{ch}b")
-            if ch in breaks or (ch.isspace() and unicodedata.category(ch) != "Cc"):
+            if 0xD800 <= cp <= 0xDFFF:
+                want = None
+            elif ch in breaks or (ch.isspace() and unicodedata.category(ch) != "Cc"):
                 want = "a b"
             elif ch in bidi or unicodedata.category(ch) == "Cc":
                 want = "ab"
@@ -159,6 +200,7 @@ class TextSettingTests(unittest.TestCase):
                     with self.assertRaises(ValueError) as cm:
                         s.parse(build(v["input"]))
                     self.assertEqual(str(cm.exception),
+                                     "Must be text." if v["normalized"] is None else
                                      f"Too long: {v['length']} characters, {v['max_length']} at most.")
 
     def test_parse_refuses_over_the_limit(self):
@@ -183,13 +225,14 @@ class TextSettingTests(unittest.TestCase):
             self.assertEqual(Setting("k", "K", TEXT, max_length=ok).max_length, ok)
 
     def test_placeholder_is_one_clean_line(self):
-        for bad in (None, 5, "x" * (PLACEHOLDER_MAX + 1), "two\nlines", " padded", "a  b", "\u202eflip"):
+        for bad in (None, 5, "x" * (PLACEHOLDER_MAX + 1), "two\nlines", " padded", "a  b", "\u202eflip",
+                    "e.g. \ud800", "e.g. \udc00 lodge"):
             with self.subTest(placeholder=bad), self.assertRaises(ValueError):
                 Setting("k", "K", TEXT, max_length=300, placeholder=bad)
         Setting("k", "K", TEXT, max_length=300, placeholder="x" * PLACEHOLDER_MAX)
 
     def test_default_must_be_valid_normalised_text(self):
-        for bad in (5, "x" * 11, " x", "a\nb", ["a"]):
+        for bad in (5, "x" * 11, " x", "a\nb", ["a"], "a\ud800", "\udfff"):
             with self.subTest(default=bad), self.assertRaises(ValueError):
                 Setting("k", "K", TEXT, default=bad, max_length=10)
         Setting("k", "K", TEXT, default="x" * 10, max_length=10)
@@ -235,13 +278,29 @@ class ManifestTests(unittest.TestCase):
     def test_rows_without_text_are_unchanged_on_the_wire(self):
         # Captured from bdh-sdk 0.65.0b2's describe() for the same spec.
         fixture = json.loads((FIXTURES / "settings_wire_0.65.0b2.json").read_text(encoding="utf-8"))
-        settings = (Setting("on", "On", BOOL, True, help="Turn it on"),
-                    Setting("n", "N", INT, 5, minimum=1, maximum=9, unit="s"),
-                    Setting("name", "Name", STR, "x"),
-                    Setting("c", "C", CHOICE, "a", choices=(("a", "A"), "b")),
-                    Setting("t", "At", plugins.TIME, "03:00"),
-                    Setting("key", "Key", plugins.SECRET))
+        settings = B2_SETTINGS
         self.assertEqual(describe(spec(*settings))["settings"], fixture)
+
+    def test_opted_in_non_text_row(self):
+        # The note flag on a str row: only the flag is added on the wire; an
+        # old hub ignores it and keeps the row, a new hub reads it back.
+        row = Setting("addr", "Address", STR, "", site_facts_note=True)
+        wire = json.loads(json.dumps(describe(spec(row))))
+        self.assertTrue(wire["settings"][0]["site_facts_note"])
+        self.assertNotIn("max_length", wire["settings"][0])
+        self.assertNotIn("placeholder", wire["settings"][0])
+        with mock.patch.object(plugins, "SETTING_TYPES", OLD_TYPES):
+            old = decode_all(wire, decode_0_64)
+        self.assertEqual([(s.key, s.type, s.site_facts_note) for s in old], [("addr", STR, False)])
+        self.assertEqual(decode_all(wire, decode_new), [row])
+
+    def test_multi_rows_round_trip(self):
+        settings = tuple(s for s in B2_SETTINGS if s.type == MULTI)
+        self.assertEqual(len(settings), 2)
+        wire = json.loads(json.dumps(describe(spec(*settings))))
+        self.assertEqual(wire["settings"][1]["choices"], None)
+        self.assertTrue(wire["settings"][1]["dynamic_choices"])
+        self.assertEqual([s.key for s in decode_all(wire, decode_new)], ["m", "md"])
 
     def test_old_hub_drops_the_text_row_and_keeps_the_rest(self):
         # The accepted degraded state: a hub without text support never shows
@@ -299,13 +358,24 @@ def _browser_available():
 
 PAGE = """<!doctype html><html><head><meta charset="utf-8">
 <style>body{margin:0;font:16px Arial,sans-serif} textarea{box-sizing:border-box;width:400px;min-height:104px;
-font:16px/24px Arial,sans-serif;padding:12px;border:1px solid #888;overflow:hidden;resize:none}</style></head>
-<body><form id="form" onsubmit="window.submits++;return false">
-<textarea id="about" name="about" data-bdh-text data-max-length="300" rows="3">%s</textarea>
+font:16px/24px Arial,sans-serif;padding:12px;border:1px solid #888;overflow:hidden;resize:none} %(css)s</style>
+</head><body><form id="form" onsubmit="window.submits++;return false"><div id="wrap"%(wrap)s>
+<textarea id="about" name="about" data-bdh-text data-max-length="300" rows="3">%(value)s</textarea>
 <div id="count" data-bdh-text-count="about" aria-hidden="true"></div>
 <div id="live" data-bdh-text-live="about" aria-live="polite"></div>
 <div id="breaks" data-bdh-text-breaks="about" hidden>Line breaks became spaces.</div>
-</form><script>window.submits = 0;</script></body></html>"""
+</div></form><script>window.submits = 0;</script></body></html>"""
+
+# The hub's on-screen keyboard (hub/static/hub/keyboard.js) at Enter on a
+# textarea: ask first with a cancelable keydown, and only when nobody
+# cancels it replace the selection with "\\n" and fire input.
+KEYBOARD_ENTER = """() => { const el = document.getElementById('about');
+    const ok = el.dispatchEvent(new KeyboardEvent('keydown',
+        {key: 'Enter', code: 'Enter', bubbles: true, cancelable: true}));
+    if (ok) { const s = el.selectionStart, e = el.selectionEnd;
+        el.value = el.value.slice(0, s) + '\\n' + el.value.slice(e); el.setSelectionRange(s + 1, s + 1);
+        el.dispatchEvent(new Event('input', {bubbles: true})); }
+    return ok; }"""
 
 
 @unittest.skipUnless(_browser_available(), "Playwright/Chromium not installed")
@@ -320,11 +390,14 @@ class TextSettingBrowserTests(unittest.TestCase):
         cls.browser.close()
         cls._pw.stop()
 
-    def load(self, value=""):
+    def load(self, value="", css="", hidden=False, before=""):
         self.ctx = self.browser.new_context(viewport={"width": 600, "height": 800})
         self.addCleanup(self.ctx.close)
         self.page = self.ctx.new_page()
-        self.page.set_content(PAGE % value)
+        self.page.set_content(PAGE % {"value": value, "css": css,
+                                      "wrap": ' style="display:none"' if hidden else ""})
+        if before:
+            self.page.add_script_tag(content=before)
         self.page.add_script_tag(content=JS)
 
     def js(self, expr, arg=None):
@@ -341,10 +414,11 @@ class TextSettingBrowserTests(unittest.TestCase):
         self.load()
         # Parsed in the page, so lone surrogates survive the trip.
         got = self.js("""raw => {
-            const build = v => typeof v === 'string' ? v : v.map(p => p[0].repeat(p[1])).join('');
+            const build = v => v === null ? null : typeof v === 'string' ? v : v.map(p => p[0].repeat(p[1])).join('');
             return JSON.parse(raw).vectors.map(v => {
                 const c = window.bdh.textSetting.clean(build(v.input));
-                return [v.name, c === build(v.normalized), window.bdh.textSetting.length(c), v.length];
+                return [v.name, c === build(v.normalized), c === null ? null : window.bdh.textSetting.length(c),
+                        v.length];
             });
         }""", VECTORS_PATH.read_text(encoding="utf-8"))
         self.assertEqual(len(got), len(VECTORS))
@@ -396,15 +470,60 @@ class TextSettingBrowserTests(unittest.TestCase):
         self.assertEqual(self.js("window.submits"), 0)
         self.assertTrue(self.js("document.getElementById('breaks').hidden"))
 
-    def test_on_screen_keyboard_enter_is_undone(self):
-        # bdh/keyboard.js inserts "\n" at the caret and fires input.
-        self.load()
-        self.js("""() => { const el = document.getElementById('about');
-            el.focus(); el.value = 'ab'; el.dispatchEvent(new Event('input', {bubbles: true}));
-            el.setSelectionRange(1, 1); el.value = 'a\\nb';
-            el.dispatchEvent(new Event('input', {bubbles: true})); }""")
-        self.assertEqual(self.page.locator("#about").input_value(), "ab")
+    def test_on_screen_keyboard_enter_keeps_the_selection(self):
+        # Selecting "cd" in "abcdef" and tapping the keyboard's return key
+        # leaves the text and the selection as they were.
+        self.load("abcdef")
+        self.js("() => { const el = document.getElementById('about'); el.focus(); el.setSelectionRange(2, 4); }")
+        self.assertFalse(self.js(KEYBOARD_ENTER))
+        self.assertEqual(self.page.locator("#about").input_value(), "abcdef")
+        self.assertEqual(self.js("(() => { const el = document.getElementById('about');"
+                                 " return [el.selectionStart, el.selectionEnd]; })()"), [2, 4])
         self.assertTrue(self.js("document.getElementById('breaks').hidden"))
+
+    def test_hardware_enter_keeps_the_selection(self):
+        self.load("abcdef")
+        self.js("() => { const el = document.getElementById('about'); el.focus(); el.setSelectionRange(2, 4); }")
+        self.page.keyboard.press("Enter")
+        self.assertEqual(self.page.locator("#about").input_value(), "abcdef")
+
+    def test_line_break_input_types_are_cancelled_and_paste_is_not(self):
+        self.load("ab")
+        got = self.js("""() => { const el = document.getElementById('about');
+            const fire = (t, c) => el.dispatchEvent(new InputEvent('beforeinput',
+                {inputType: t, isComposing: !!c, bubbles: true, cancelable: true}));
+            return [fire('insertLineBreak'), fire('insertParagraph'), fire('insertFromPaste'),
+                    fire('insertText'), fire('insertParagraph', true)]; }""")
+        self.assertEqual(got, [False, False, True, True, True])
+
+    def test_newline_only_paste_becomes_a_space_with_the_note(self):
+        # A pasted lone "\\n" looks like Enter by its text alone; it is kept, as a space.
+        self.load("ab")
+        box = self.page.locator("#about")
+        self.js("() => { const el = document.getElementById('about'); el.focus(); el.setSelectionRange(1, 1); }")
+        self.page.keyboard.insert_text("\n")
+        self.assertEqual(box.input_value(), "a b")
+        self.assertFalse(self.js("document.getElementById('breaks').hidden"))
+        self.assertEqual(self.count(), ["3 / 300", "ok"])
+
+    def test_ime_enter_is_let_through(self):
+        self.load()
+        got = self.js("""() => { const el = document.getElementById('about');
+            const fire = (init, legacy) => { const e = new KeyboardEvent('keydown',
+                Object.assign({key: 'Enter', bubbles: true, cancelable: true}, init));
+                if (legacy) Object.defineProperty(e, 'keyCode', {get: () => legacy});
+                return el.dispatchEvent(e); };
+            return [fire({isComposing: true}), fire({}, 229), fire({}), fire({shiftKey: true})]; }""")
+        self.assertEqual(got, [True, True, False, False])
+
+    def test_lone_surrogate_becomes_a_replacement_character(self):
+        # Checked in the page: Playwright would turn a lone surrogate into U+FFFD on the way out.
+        self.load()
+        got = self.js("""() => { const el = document.getElementById('about');
+            el.value = 'a\\ud800b'; el.dispatchEvent(new Event('input', {bubbles: true}));
+            return [el.value.length, el.value.charCodeAt(1)]; }""")
+        self.assertEqual(got, [3, 0xFFFD])
+        self.assertEqual(self.count(), ["3 / 300", "ok"])
 
     def test_pasted_breaks_become_spaces_with_a_note(self):
         self.load()
@@ -427,6 +546,33 @@ class TextSettingBrowserTests(unittest.TestCase):
                                 " return el.scrollHeight <= el.clientHeight; })()"))
         self.page.locator("#about").fill("short")
         self.assertEqual(self.js("document.getElementById('about').offsetHeight"), h0)
+
+    HEIGHT = "document.getElementById('about').offsetHeight"
+    TEN_LINES = "word " * 90  # about ten lines at 400 px; three rows are about 100 px
+
+    def test_field_hidden_at_load_is_sized_when_shown(self):
+        self.load(self.TEN_LINES, css="textarea{min-height:0}", hidden=True)
+        self.js("document.getElementById('wrap').style.display = ''")
+        self.page.wait_for_function(f"{self.HEIGHT} > 200", timeout=3000)
+
+    def test_field_hidden_at_load_is_sized_on_focus(self):
+        # Without IntersectionObserver (old WebView) the first touch sizes it.
+        self.load(self.TEN_LINES, css="textarea{min-height:0}", hidden=True,
+                  before="delete window.IntersectionObserver;")
+        self.js("document.getElementById('wrap').style.display = ''")
+        self.assertGreater(self.js(self.HEIGHT), 60)  # its rows, never collapsed
+        self.assertLess(self.js(self.HEIGHT), 150)
+        self.js("document.getElementById('about').focus()")
+        self.assertGreater(self.js(self.HEIGHT), 200)
+        self.assertTrue(self.js("(() => { const el = document.getElementById('about');"
+                                " return el.scrollHeight <= el.clientHeight; })()"))
+
+    def test_content_box_fits_like_border_box(self):
+        self.load(self.TEN_LINES, css="textarea{min-height:0}")
+        border_box = self.js(self.HEIGHT)
+        self.assertGreater(border_box, 200)
+        self.load(self.TEN_LINES, css="textarea{min-height:0;box-sizing:content-box;width:374px}")
+        self.assertEqual(self.js(self.HEIGHT), border_box)
 
     def test_init_twice_binds_once(self):
         self.load()

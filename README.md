@@ -228,19 +228,35 @@ from bdh_sdk.plugins import TEXT
 from bdh_sdk.settings import app_setting, normalize_text
 
 Setting("site_description", "About this place", TEXT, default="", max_length=300,
-        placeholder="e.g. A ski-in, ski-out vacation home.", site_facts_note=True,
-        help="...")
+        placeholder="e.g. A ski-in, ski-out vacation home. Guests are often visitors who don't know the area.",
+        site_facts_note=True,
+        help="One or two sentences the assistant keeps in mind when it answers, such as what kind "
+             "of place this is and who is usually here. It is sent to the voice service, and guests "
+             "may hear it, so write only what you'd tell a guest.")
 
 about = normalize_text(app_setting("voice", "site_description", ""), 300) or ""
 ```
+
+Wording, for app authors:
+
+- The placeholder is an example, not an instruction. Start it with "e.g."
+  so it can't be mistaken for a saved value. One line, at most 120
+  characters.
+- The help says in plain words what the app does with the text, and who
+  may see or hear it (for example, that it goes to an outside service and
+  may be read out to guests).
+- Don't put the limit in the help; the counter shows it. Don't repeat the
+  place's name or city either; `site_facts_note` shows those.
 
 - `max_length` is required (a whole number from 1 to 2000); `placeholder`
   is optional (one line, at most 120 characters). A `TEXT` setting with
   missing or malformed bounds fails when the spec is built, so the app
   fails in CI, never falling back to an unbounded `STR`.
 - `bdh_sdk.settings.normalize_text(value, max_length)` is the one rule, used
-  by the hub before it saves and by the app when it reads: a non-`str` is
-  invalid; CR, LF, TAB, VT, FF, U+0085, U+2028 and U+2029 become spaces; other
+  by the hub before it saves and by the app when it reads: a non-`str`, or
+  text with a lone surrogate (U+D800-U+DFFF, not valid Unicode; astral
+  characters such as emoji are fine), is invalid; CR, LF, TAB, VT, FF,
+  U+0085, U+2028 and U+2029 become spaces; other
   control characters (Cc) and the bidi controls U+202A-U+202E,
   U+2066-U+2069, U+200E, U+200F and U+061C are removed (other format
   characters such as ZWJ stay); runs of whitespace become one space and the
@@ -249,7 +265,13 @@ about = normalize_text(app_setting("voice", "site_description", ""), 300) or ""
   stored values, the environment and defaults reach the app unchecked.
 - The Settings page counter (`bdh/textsetting.js`, served by the hub as
   `sdk/bdh/textsetting.js`) follows the same rules; both are tested against
-  `bdh_sdk/text_vectors.json`. The server stays the authority.
+  `bdh_sdk/text_vectors.json`. The server stays the authority. Its header
+  has the markup. Enter adds nothing (an IME may still confirm a word with
+  it); an on-screen keyboard must send a cancelable `keydown` Enter first
+  and change nothing when it is cancelled. Line breaks that arrive anyway
+  (a paste) become spaces and show a note. The field grows to fit under
+  either `box-sizing`, and a field hidden at load is sized when it is shown
+  or focused.
 - `site_facts_note=True` asks the hub to show under the field what it
   already tells apps about the place (its name and General -> City), so the
   admin doesn't repeat them. Any setting may set it; it needs no permission.

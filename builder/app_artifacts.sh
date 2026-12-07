@@ -11,7 +11,8 @@
 # runtime of the app version's channel, as the catalog builder picks it: a
 # final version builds on ghcr.io/blackdiamondhub/bdh-app-runtime:hub-api-${HUB_API:-2}
 # (always a final bdh-sdk), a PEP 440 pre-release (a beta) on hub-api-<N>-beta
-# (falling back to hub-api-<N> while that tag doesn't exist). Set
+# (falling back to hub-api-<N> only while that tag doesn't exist; any other
+# pull error fails). Set
 # BDH_RUNTIME_CHANNEL=stable|beta to choose. The base is pulled and pinned by
 # digest, and written to <out dir>/base.txt. SMOKE_ENV_FILE / SMOKE_SETTLE are
 # passed to smoke.sh.
@@ -44,9 +45,26 @@ PY
         stable) base=$stable ;;
         beta)
             base=$stable-beta
-            if [ "${BDH_ALLOW_UNPINNED_BASE:-}" != 1 ] && ! docker pull -q "$base" >/dev/null 2>&1; then
-                echo "warning: $base not found; using $stable" >&2
-                base=$stable
+            # Like the catalog builder: fall back to stable only when the
+            # beta tag doesn't exist (a registry 404: "manifest unknown"
+            # from the classic image store, "<ref>: not found" from the
+            # containerd one). Any other failure (denied, unauthorized,
+            # network, rate limit) fails the job, so a beta app is never
+            # locked and smoke-tested on the wrong base. The tag is pulled
+            # once and pinned here.
+            if [ "${BDH_ALLOW_UNPINNED_BASE:-}" != 1 ]; then
+                if err=$(docker pull -q "$base" 2>&1 >/dev/null); then
+                    base=$(docker image inspect -f '{{index .RepoDigests 0}}' "$base")
+                elif { printf '%s' "$err" | grep -qi 'manifest unknown' \
+                        || printf '%s' "$err" | grep -qF "$base: not found"; } \
+                        && ! printf '%s' "$err" | grep -qiE 'denied|unauthorized|toomanyrequests'; then
+                    echo "warning: $base not found; using $stable" >&2
+                    base=$stable
+                else
+                    echo "error: could not pull $base:" >&2
+                    printf '%s\n' "$err" >&2
+                    exit 1
+                fi
             fi
             ;;
         *) echo "BDH_RUNTIME_CHANNEL must be stable or beta, not $channel" >&2; exit 2 ;;

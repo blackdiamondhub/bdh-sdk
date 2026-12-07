@@ -56,14 +56,18 @@ _BREAKS = frozenset("\r\n\t\v\f\x85\u2028\u2029")
 # Bidi embeddings, overrides, isolates and marks: removed (step 3). Other
 # format characters (ZWJ, ZWNJ, emoji tags, ...) are kept.
 _BIDI = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f\u061c")
+# A Python str holding a surrogate code point is malformed text (step 1).
+_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 def clean_text(value):
     """Steps 1-4 of :func:`normalize_text` without the length check.
 
-    Returns the cleaned text, or ``None`` when ``value`` isn't a ``str``.
+    Returns the cleaned text, or ``None`` when ``value`` isn't a ``str`` or
+    isn't well-formed Unicode (a lone surrogate, which can't be encoded as
+    UTF-8 and which PostgreSQL's JSONB refuses).
     """
-    if not isinstance(value, str):
+    if not isinstance(value, str) or _SURROGATE.search(value):
         return None
     out = []
     space = False
@@ -87,7 +91,8 @@ def normalize_text(value, max_length):
 
     In order:
 
-    1. a value that isn't a ``str`` is invalid;
+    1. a value that isn't a ``str``, or that holds a lone surrogate
+       (U+D800-U+DFFF), is invalid; astral characters are fine;
     2. CR, LF, TAB, VT, FF, U+0085, U+2028 and U+2029 become spaces;
     3. every other control character (Unicode category Cc, C0 and C1) and
        the bidi controls U+202A-U+202E, U+2066-U+2069, U+200E, U+200F and

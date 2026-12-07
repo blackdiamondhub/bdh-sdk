@@ -1,6 +1,6 @@
 /* "text" settings: one paragraph of plain text with a character counter.
  * The hub's Settings page loads this for Setting(type=TEXT) rows. The
- * cleaning rules are bdh_sdk.settings.normalize_text's (steps 2-4); both are
+ * cleaning rules are bdh_sdk.settings.normalize_text's (steps 1-4); both are
  * checked against bdh_sdk/text_vectors.json. The server is the authority:
  * this only shows the admin, before saving, what will be stored.
  *
@@ -12,10 +12,22 @@
  * The counter reads "N / MAX" and "N / MAX · K too many" over the limit, and
  * carries data-band="ok|near|over" (near from 90 % of MAX) for styling. The
  * live region speaks only when the band changes, never on each keystroke.
- * Enter adds nothing; pasted line breaks become spaces at once and show the
- * breaks note until the page reloads. The field grows to fit its text.
  *
- * window.bdh.textSetting.clean(s)   the cleaned text (no length check)
+ * Enter adds nothing: the keydown is cancelled (unless an IME is composing,
+ * when Enter confirms the word), and so is a beforeinput insertLineBreak or
+ * insertParagraph. An on-screen keyboard must therefore dispatch a cancelable
+ * keydown Enter on the textarea first and change nothing when it is
+ * cancelled (the hub's keyboard.js does). Any line break that still arrives
+ * (a paste, a drop, a keyboard that doesn't ask) becomes a space at once and
+ * shows the breaks note until the page reloads. A lone surrogate becomes
+ * U+FFFD, as the form would send it.
+ *
+ * The field grows to fit its text, under either box-sizing. A field that
+ * isn't rendered (display:none, a closed <details>, a hidden tab) is left
+ * alone and sized when it is shown or focused.
+ *
+ * window.bdh.textSetting.clean(s)   the cleaned text (no length check), or
+ *                                   null for malformed text (a lone surrogate)
  * window.bdh.textSetting.length(s)  its length in code points
  * window.bdh.textSetting.init(root) wires every [data-bdh-text] under root
  *                                   (document on load); safe to call twice.
@@ -36,9 +48,31 @@
     return n <= 0x1f || (n >= 0x7f && n <= 0x9f);
   }
 
+  // s with each lone surrogate replaced by the string by, or null when by
+  // is null and there is one (step 1).
+  function surrogates(s, by) {
+    var out = '', i, a, b;
+    for (i = 0; i < s.length; i++) {
+      a = s.charCodeAt(i);
+      if (a >= 0xd800 && a <= 0xdbff) {
+        b = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+        if (b >= 0xdc00 && b <= 0xdfff) { out += s.charAt(i) + s.charAt(i + 1); i++; continue; }
+        if (by === null) return null;
+        out += by;
+      } else if (a >= 0xdc00 && a <= 0xdfff) {
+        if (by === null) return null;
+        out += by;
+      } else {
+        out += s.charAt(i);
+      }
+    }
+    return out;
+  }
+
   function clean(s) {
     var out = '', space = false, i, c;
     s = String(s);
+    if (surrogates(s, null) === null) return null;
     for (i = 0; i < s.length; i++) {
       c = s.charAt(i);
       if (BREAKS.indexOf(c) >= 0) c = ' ';
@@ -51,7 +85,7 @@
     return out;
   }
 
-  // Code points, as Python's len(): a surrogate pair is one, a lone surrogate one.
+  // Code points, as Python's len(): a surrogate pair is one.
   function length(s) {
     var n = 0, i, a, b;
     for (i = 0; i < s.length; i++) {
@@ -92,16 +126,29 @@
     return id ? document.querySelector('[' + attr + '="' + id + '"]') : null;
   }
 
+  function rendered(el) {
+    return el.getClientRects().length > 0;
+  }
+
+  // Height to fit the text. scrollHeight is content + padding; the height
+  // property is that plus the border under border-box, minus the padding
+  // under content-box.
   function grow(el) {
+    if (!rendered(el)) return;
     el.style.height = 'auto';
     var cs = window.getComputedStyle(el);
-    var border = parseFloat(cs.borderTopWidth) + parseFloat(cs.borderBottomWidth);
-    el.style.height = (el.scrollHeight + border) + 'px';
+    var h = el.scrollHeight;
+    if (cs.boxSizing === 'border-box') {
+      h += parseFloat(cs.borderTopWidth) + parseFloat(cs.borderBottomWidth);
+    } else {
+      h -= parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+    }
+    el.style.height = h + 'px';
   }
 
   function update(el, announce) {
     var max = parseInt(el.getAttribute('data-max-length'), 10);
-    var n = length(clean(el.value));
+    var n = length(clean(surrogates(el.value, '\ufffd')));
     var b = band(n, max);
     var count = find('data-bdh-text-count', el.id);
     if (count) {
@@ -118,37 +165,44 @@
     grow(el);
   }
 
-  // The value with one "\n" (or "\r\n") inserted somewhere, i.e. Enter on the
-  // hub's on-screen keyboard: undo it.
-  function isEnter(prev, now) {
-    var d = now.length - prev.length, i = 0;
-    if (d !== 1 && d !== 2) return false;
-    while (i < prev.length && prev.charAt(i) === now.charAt(i)) i++;
-    var ins = now.substr(i, d);
-    return (ins === '\n' || ins === '\r\n') && now.slice(i + d) === prev.slice(i);
+  function setValue(el, v) {
+    var pos = el.selectionStart;
+    el.value = v;
+    try { el.setSelectionRange(pos, pos); } catch (err) { /* not focusable */ }
   }
 
   function onInput(e) {
-    var el = e.target, v = el.value;
-    if (hasBreak(v)) {
-      var pos = el.selectionStart;
-      if (isEnter(el._bdhPrev || '', v)) {
-        el.value = el._bdhPrev || '';
-        try { el.setSelectionRange(pos - 1, pos - 1); } catch (err) { /* not focusable */ }
-      } else {
-        el.value = toSpaces(v);
-        try { el.setSelectionRange(pos, pos); } catch (err) { /* not focusable */ }
-        var note = find('data-bdh-text-breaks', el.id);
-        if (note) note.hidden = false;
-      }
+    var el = e.target, v = el.value, fixed = surrogates(v, '\ufffd');
+    if (hasBreak(fixed)) {
+      fixed = toSpaces(fixed);
+      var note = find('data-bdh-text-breaks', el.id);
+      if (note) note.hidden = false;
     }
-    el._bdhPrev = el.value;
+    if (fixed !== v) setValue(el, fixed);
     update(el, true);
   }
 
+  function composing(e) {
+    return e.isComposing || e.keyCode === 229;
+  }
+
   function onKey(e) {
+    if (composing(e)) return;
     if (e.key === 'Enter' || e.keyCode === 13) e.preventDefault();
   }
+
+  function onBeforeInput(e) {
+    if (composing(e)) return;
+    if (e.inputType === 'insertLineBreak' || e.inputType === 'insertParagraph') e.preventDefault();
+  }
+
+  function onFocus(e) {
+    grow(e.target);
+  }
+
+  var seen = window.IntersectionObserver ? new window.IntersectionObserver(function (entries) {
+    for (var i = 0; i < entries.length; i++) if (entries[i].isIntersecting) grow(entries[i].target);
+  }) : null;
 
   function init(root) {
     var els = (root || document).querySelectorAll('textarea[data-bdh-text]');
@@ -156,9 +210,11 @@
       var el = els[i];
       if (el._bdhText) { update(el, false); continue; }
       el._bdhText = true;
-      el._bdhPrev = el.value;
       el.addEventListener('input', onInput);
       el.addEventListener('keydown', onKey);
+      el.addEventListener('beforeinput', onBeforeInput);
+      el.addEventListener('focus', onFocus);
+      if (seen) seen.observe(el);
       update(el, false);
     }
   }

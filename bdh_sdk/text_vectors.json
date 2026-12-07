@@ -1,5 +1,5 @@
 {
-  "about": "Test vectors for text settings: bdh_sdk.settings.normalize_text and bdh/textsetting.js must both give `normalized` and `length` (code points) for `input`; `valid` is normalize_text(input, max_length) is not None. `input`/`normalized` are a string or a list of [piece, repeat] pairs.",
+  "about": "Test vectors for text settings: bdh_sdk.settings.normalize_text and bdh/textsetting.js must both give `normalized` and `length` (code points) for `input`; `valid` is normalize_text(input, max_length) is not None. `normalized` and `length` are null for malformed text (a lone surrogate): normalize_text and clean_text return None, clean() returns null. `input`/`normalized` are a string or a list of [piece, repeat] pairs.",
   "vectors": [
     {"name": "empty", "input": "", "max_length": 300, "normalized": "", "length": 0, "valid": true},
     {"name": "only whitespace", "input": "   \t\n \r\n ", "max_length": 300, "normalized": "", "length": 0, "valid": true},
@@ -17,7 +17,11 @@
     {"name": "ZWNJ, ZWSP, BOM, MVS kept", "input": "a\u200cb\u200bc\ufeffd\u180ee", "max_length": 300, "normalized": "a\u200cb\u200bc\ufeffd\u180ee", "length": 9, "valid": true},
     {"name": "Unicode spaces collapse", "input": "a\u00a0\u00a0b\u3000c\u2003 d\u1680e\u202ff\u205fg\u2000\u200ah", "max_length": 300, "normalized": "a b c d e f g h", "length": 15, "valid": true},
     {"name": "no NFC", "input": "cafe\u0301", "max_length": 300, "normalized": "cafe\u0301", "length": 5, "valid": true},
-    {"name": "lone surrogate counts one", "input": "a\ud800b", "max_length": 300, "normalized": "a\ud800b", "length": 3, "valid": true},
+    {"name": "lone high surrogate is invalid", "input": "a\ud800b", "max_length": 300, "normalized": null, "length": null, "valid": false},
+    {"name": "lone low surrogate is invalid", "input": "a\udc00b", "max_length": 300, "normalized": null, "length": null, "valid": false},
+    {"name": "high surrogate at the end is invalid", "input": "ab\ud83d", "max_length": 300, "normalized": null, "length": null, "valid": false},
+    {"name": "reversed pair is invalid", "input": "a\ude00\ud83db", "max_length": 300, "normalized": null, "length": null, "valid": false},
+    {"name": "lone surrogate among spaces and controls is invalid", "input": "  \u0000\ud800\n ", "max_length": 300, "normalized": null, "length": null, "valid": false},
     {"name": "quotes and delimiters kept", "input": "He said \"hi\" </script> {\"a\": '}' ``` --- ]]>", "max_length": 300, "normalized": "He said \"hi\" </script> {\"a\": '}' ``` --- ]]>", "length": 44, "valid": true},
     {"name": "astral counts one", "input": "\ud83d\ude00\ud83d\ude00\ud83d\ude00", "max_length": 3, "normalized": "\ud83d\ude00\ud83d\ude00\ud83d\ude00", "length": 3, "valid": true},
     {"name": "astral one over", "input": "\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00", "max_length": 3, "normalized": "\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00", "length": 4, "valid": false},

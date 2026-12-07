@@ -79,5 +79,40 @@
     "unit": "",
     "choices": [],
     "dynamic_choices": false
+  },
+  {
+    "key": "m",
+    "label": "Pick",
+    "type": "multi",
+    "default": [
+      "a"
+    ],
+    "help": "",
+    "minimum": null,
+    "maximum": null,
+    "unit": "",
+    "choices": [
+      [
+        "a",
+        "A"
+      ],
+      [
+        "b",
+        "B"
+      ]
+    ],
+    "dynamic_choices": false
+  },
+  {
+    "key": "md",
+    "label": "Pick live",
+    "type": "multi",
+    "default": [],
+    "help": "",
+    "minimum": null,
+    "maximum": null,
+    "unit": "",
+    "choices": null,
+    "dynamic_choices": true
   }
 ]

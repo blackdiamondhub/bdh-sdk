@@ -168,18 +168,39 @@ if __name__ == "__main__":
 class RuntimeBaseTests(unittest.TestCase):
     """app_artifacts.sh locks and smoke-tests on the base the catalog will build on."""
 
-    def run_script(self, version, beta_exists=True, channel=None):
+    # What `docker pull` says for a beta tag, by case (stderr, exit 1).
+    BETA_PULL = {
+        "ok": None,
+        "missing": "Error response from daemon: manifest unknown",
+        "missing-long": ("Error response from daemon: manifest for ghcr.io/blackdiamondhub/bdh-app-runtime:"
+                         "hub-api-2-beta not found: manifest unknown: manifest unknown"),
+        # Docker with the containerd image store (builder.mi, verified).
+        "missing-containerd": ("Error response from daemon: failed to resolve reference "
+                               "\"ghcr.io/blackdiamondhub/bdh-app-runtime:hub-api-2-beta\": "
+                               "ghcr.io/blackdiamondhub/bdh-app-runtime:hub-api-2-beta: not found"),
+        "denied": "Error response from daemon: error from registry: denied",
+        "other-not-found": ("Error response from daemon: Get \"https://ghcr.io/v2/\": "
+                            "proxyconnect tcp: proxy.example: not found"),
+        "unauthorized": "Error response from daemon: manifest unknown: unauthorized: authentication required",
+        "network": ("Error response from daemon: Get \"https://ghcr.io/v2/\": dial tcp: lookup ghcr.io: "
+                    "i/o timeout"),
+        "ratelimit": "Error response from daemon: toomanyrequests: retry later",
+    }
+
+    def run_script(self, version, beta="ok", channel=None):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         bindir = Path(tmp) / "bin"
         bindir.mkdir()
         log = Path(tmp) / "docker.log"
         fake = bindir / "docker"
+        msg = self.BETA_PULL[beta]
+        beta_pull = "exit 0" if msg is None else f"echo '{msg}' >&2; exit 1"
         fake.write_text(
             "#!/bin/sh\n"
             f'echo "$*" >> "{log}"\n'
             'case "$*" in\n'
-            f'  "pull -q "*-beta) {"exit 0" if beta_exists else "exit 1"} ;;\n'
+            f'  "pull -q "*-beta) {beta_pull} ;;\n'
             '  "pull -q "*) exit 0 ;;\n'
             '  "image inspect "*) for a; do last=$a; done; echo "$last@sha256:abc" ;;\n'
             "esac\n")
@@ -187,6 +208,7 @@ class RuntimeBaseTests(unittest.TestCase):
         (Path(tmp) / "pyproject.toml").write_text(f'[project]\nname = "x"\nversion = "{version}"\n')
         env = {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}", "BDH_BASE_ONLY": "1"}
         env.pop("BDH_RUNTIME_CHANNEL", None)
+        env.pop("BDH_ALLOW_UNPINNED_BASE", None)
         if channel:
             env["BDH_RUNTIME_CHANNEL"] = channel
         proc = subprocess.run(["bash", str(ROOT / "builder" / "app_artifacts.sh"), "x.whl",
@@ -198,26 +220,42 @@ class RuntimeBaseTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return [line for line in proc.stdout.splitlines() if line.startswith("base: ")][0][6:]
 
-    def test_final_version_uses_the_stable_base(self):
-        proc, log = self.run_script("1.2.0")
-        self.assertIn("hub-api-2@sha256", self.base(proc))
-        self.assertNotIn("-beta", self.base(proc))
+    def test_final_version_uses_the_stable_base_and_never_probes_beta(self):
+        proc, log = self.run_script("1.2.0", beta="network")
+        self.assertEqual(self.base(proc), "ghcr.io/blackdiamondhub/bdh-app-runtime:hub-api-2@sha256:abc")
         self.assertNotIn("-beta", log)
 
-    def test_beta_version_uses_the_beta_base(self):
+    def test_beta_version_uses_the_beta_base_pulled_once(self):
         for version in ("0.3.0b18", "1.0.0rc1", "2.0.0a1"):
             with self.subTest(version):
-                proc, _log = self.run_script(version)
-                self.assertIn("hub-api-2-beta@sha256", self.base(proc))
+                proc, log = self.run_script(version)
+                self.assertEqual(self.base(proc), "ghcr.io/blackdiamondhub/bdh-app-runtime:hub-api-2-beta@sha256:abc")
+                self.assertEqual(log.count("pull -q"), 1, log)
+                self.assertNotIn("hub-api-2 ", log.replace("\n", " ") + " ")
 
-    def test_beta_falls_back_while_the_beta_tag_is_missing(self):
-        proc, _log = self.run_script("0.3.0b18", beta_exists=False)
-        self.assertNotIn("-beta", self.base(proc))
-        self.assertIn("not found", proc.stderr)
+    def test_beta_falls_back_only_while_the_beta_tag_is_missing(self):
+        for beta in ("missing", "missing-long", "missing-containerd"):
+            with self.subTest(beta):
+                proc, log = self.run_script("0.3.0b18", beta=beta)
+                self.assertEqual(self.base(proc), "ghcr.io/blackdiamondhub/bdh-app-runtime:hub-api-2@sha256:abc")
+                self.assertIn("hub-api-2-beta not found; using", proc.stderr)
+                self.assertEqual(log.count("pull -q"), 2, log)  # beta, then stable
+
+    def test_other_beta_pull_failures_fail_the_job(self):
+        for beta in ("denied", "other-not-found", "unauthorized", "network", "ratelimit"):
+            with self.subTest(beta):
+                proc, log = self.run_script("0.3.0b18", beta=beta)
+                self.assertEqual(proc.returncode, 1, proc.stdout)
+                self.assertNotIn("base: ", proc.stdout)
+                self.assertIn("error: could not pull ghcr.io/blackdiamondhub/bdh-app-runtime:hub-api-2-beta",
+                              proc.stderr)
+                self.assertIn(self.BETA_PULL[beta], proc.stderr)
+                self.assertNotIn("hub-api-2 ", log.replace("\n", " ") + " ")  # never fell back to stable
 
     def test_channel_can_be_chosen(self):
-        proc, _log = self.run_script("0.3.0b18", channel="stable")
+        proc, log = self.run_script("0.3.0b18", channel="stable", beta="network")
         self.assertNotIn("-beta", self.base(proc))
+        self.assertNotIn("-beta", log)
         proc, _log = self.run_script("1.2.0", channel="beta")
         self.assertIn("hub-api-2-beta", self.base(proc))
         proc, _log = self.run_script("1.2.0", channel="nightly")
