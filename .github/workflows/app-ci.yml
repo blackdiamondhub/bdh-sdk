@@ -62,6 +62,14 @@ on:
         required: false
         type: number
         default: 2
+      runtime_channel:
+        description: >-
+          Runtime base the image builds on: auto (a pre-release app version builds on
+          hub-api-<N>-beta, like the catalog; a final one on hub-api-<N>), stable or beta.
+          Only bdh-sdk builders from 0.65.0b3 (sdk_ref) read it; older ones always use stable.
+        required: false
+        type: string
+        default: auto
       smoke_env:
         description: Extra environment for the image smoke test, one KEY=VALUE per line.
         required: false
@@ -417,6 +425,7 @@ jobs:
       - name: Lock, build and smoke-test the image
         env:
           HUB_API: ${{ inputs.hub_api }}
+          BDH_RUNTIME_CHANNEL: ${{ inputs.runtime_channel }}
           SMOKE_ENV: ${{ inputs.smoke_env }}
           SMOKE_SETTLE: ${{ inputs.smoke_settle }}
         run: |
@@ -426,6 +435,9 @@ jobs:
             dist/*.whl pyproject.toml "$RUNNER_TEMP/image"
           {
             echo "### Image smoke test"
+            if [ -f "$RUNNER_TEMP/image/base.txt" ]; then
+              echo "Base: \`$(cat "$RUNNER_TEMP/image/base.txt")\`"
+            fi
             echo '```json'
             cat "$RUNNER_TEMP/image/smoke.json"
             echo '```'
@@ -446,7 +458,12 @@ jobs:
           cp "$RUNNER_TEMP"/image/bdh-app.json "$RUNNER_TEMP"/image/*.whl "$out/"
           app=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$out/bdh-app.json")
           docker save -o "$out/image.tar" "bdh-app-$app:candidate"
-          docker image inspect -f '{{index .RepoDigests 0}}' "ghcr.io/blackdiamondhub/bdh-app-runtime:hub-api-$HUB_API" > "$out/base.txt"
+          # The base the image was built on (older builders don't write base.txt).
+          if [ -f "$RUNNER_TEMP/image/base.txt" ]; then
+            cp "$RUNNER_TEMP/image/base.txt" "$out/base.txt"
+          else
+            docker image inspect -f '{{index .RepoDigests 0}}' "ghcr.io/blackdiamondhub/bdh-app-runtime:hub-api-$HUB_API" > "$out/base.txt"
+          fi
 
       - uses: actions/upload-artifact@v4
         if: ${{ inputs.stack_e2e }}

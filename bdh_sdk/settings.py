@@ -10,8 +10,10 @@ This module does not import Django at import time.
 import os
 import re
 import sys
+import unicodedata
 
-__all__ = ["MissingSetting", "app_setting", "as_bool", "set_store", "setting_name"]
+__all__ = ["MissingSetting", "app_setting", "as_bool", "clean_text", "normalize_text", "set_store",
+           "setting_name"]
 
 _MISSING = object()
 _store = None
@@ -43,6 +45,72 @@ def as_bool(value):
     if text in _FALSE:
         return False
     raise ValueError(f"not a boolean: {value!r}")
+
+
+# ``text`` settings: one paragraph of plain text. The same rules are in
+# runtime/static/bdh/textsetting.js (the Settings page counter); both are
+# checked against text_vectors.json.
+#
+# Line and paragraph breaks become spaces (step 2 of normalize_text).
+_BREAKS = frozenset("\r\n\t\v\f\x85\u2028\u2029")
+# Bidi embeddings, overrides, isolates and marks: removed (step 3). Other
+# format characters (ZWJ, ZWNJ, emoji tags, ...) are kept.
+_BIDI = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200e\u200f\u061c")
+# A Python str holding a surrogate code point is malformed text (step 1).
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def clean_text(value):
+    """Steps 1-4 of :func:`normalize_text` without the length check.
+
+    Returns the cleaned text, or ``None`` when ``value`` isn't a ``str`` or
+    isn't well-formed Unicode (a lone surrogate, which can't be encoded as
+    UTF-8 and which PostgreSQL's JSONB refuses).
+    """
+    if not isinstance(value, str) or _SURROGATE.search(value):
+        return None
+    out = []
+    space = False
+    for ch in value:
+        if ch in _BREAKS:
+            ch = " "
+        elif ch in _BIDI or unicodedata.category(ch) == "Cc":
+            continue
+        if ch.isspace():
+            space = True
+            continue
+        if space and out:
+            out.append(" ")
+        space = False
+        out.append(ch)
+    return "".join(out)
+
+
+def normalize_text(value, max_length):
+    """The stored form of a ``text`` setting, or ``None`` when it's invalid.
+
+    In order:
+
+    1. a value that isn't a ``str``, or that holds a lone surrogate
+       (U+D800-U+DFFF), is invalid; astral characters are fine;
+    2. CR, LF, TAB, VT, FF, U+0085, U+2028 and U+2029 become spaces;
+    3. every other control character (Unicode category Cc, C0 and C1) and
+       the bidi controls U+202A-U+202E, U+2066-U+2069, U+200E, U+200F and
+       U+061C are removed; other format characters (ZWJ, ZWNJ, emoji
+       sequences) are kept;
+    4. runs of ``str.isspace()`` characters become one space, and the ends
+       are stripped;
+    5. the result is invalid when it has more than ``max_length`` code
+       points.
+
+    No Unicode normalisation (NFC) and never truncation. The hub calls this
+    (through ``Setting.parse``) before saving; apps call it again on what
+    they read, since stored values and fallbacks reach them unchecked.
+    """
+    text = clean_text(value)
+    if text is None or len(text) > max_length:
+        return None
+    return text
 
 
 def set_store(lookup):

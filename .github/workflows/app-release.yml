@@ -42,6 +42,14 @@ on:
         required: false
         type: number
         default: 2
+      runtime_channel:
+        description: >-
+          Runtime base the lock and smoke image use: auto (a pre-release version builds on
+          hub-api-<N>-beta, where the catalog builds it; a final one on hub-api-<N>), stable or
+          beta. Only bdh-sdk builders from 0.65.0b3 (sdk_ref) read it; older ones always use stable.
+        required: false
+        type: string
+        default: auto
       smoke_env:
         description: Extra environment for the smoke test, one KEY=VALUE per line.
         required: false
@@ -117,6 +125,7 @@ jobs:
         if: steps.version.outputs.exists == 'false'
         env:
           HUB_API: ${{ inputs.hub_api }}
+          BDH_RUNTIME_CHANNEL: ${{ inputs.runtime_channel }}
           SMOKE_ENV: ${{ inputs.smoke_env }}
           SMOKE_SETTLE: ${{ inputs.smoke_settle }}
         run: |
@@ -127,6 +136,9 @@ jobs:
           cp dist/*.tar.gz release/
           {
             echo "### Image smoke test"
+            if [ -f release/base.txt ]; then
+              echo "Base: \`$(cat release/base.txt)\`"
+            fi
             echo '```json'
             cat release/smoke.json
             echo '```'

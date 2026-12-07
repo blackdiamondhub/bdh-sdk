@@ -1,0 +1,118 @@
+[
+  {
+    "key": "on",
+    "label": "On",
+    "type": "bool",
+    "default": true,
+    "help": "Turn it on",
+    "minimum": null,
+    "maximum": null,
+    "unit": "",
+    "choices": [],
+    "dynamic_choices": false
+  },
+  {
+    "key": "n",
+    "label": "N",
+    "type": "int",
+    "default": 5,
+    "help": "",
+    "minimum": 1,
+    "maximum": 9,
+    "unit": "s",
+    "choices": [],
+    "dynamic_choices": false
+  },
+  {
+    "key": "name",
+    "label": "Name",
+    "type": "str",
+    "default": "x",
+    "help": "",
+    "minimum": null,
+    "maximum": null,
+    "unit": "",
+    "choices": [],
+    "dynamic_choices": false
+  },
+  {
+    "key": "c",
+    "label": "C",
+    "type": "choice",
+    "default": "a",
+    "help": "",
+    "minimum": null,
+    "maximum": null,
+    "unit": "",
+    "choices": [
+      [
+        "a",
+        "A"
+      ],
+      [
+        "b",
+        "b"
+      ]
+    ],
+    "dynamic_choices": false
+  },
+  {
+    "key": "t",
+    "label": "At",
+    "type": "time",
+    "default": "03:00",
+    "help": "",
+    "minimum": null,
+    "maximum": null,
+    "unit": "",
+    "choices": [],
+    "dynamic_choices": false
+  },
+  {
+    "key": "key",
+    "label": "Key",
+    "type": "secret",
+    "default": null,
+    "help": "",
+    "minimum": null,
+    "maximum": null,
+    "unit": "",
+    "choices": [],
+    "dynamic_choices": false
+  },
+  {
+    "key": "m",
+    "label": "Pick",
+    "type": "multi",
+    "default": [
+      "a"
+    ],
+    "help": "",
+    "minimum": null,
+    "maximum": null,
+    "unit": "",
+    "choices": [
+      [
+        "a",
+        "A"
+      ],
+      [
+        "b",
+        "B"
+      ]
+    ],
+    "dynamic_choices": false
+  },
+  {
+    "key": "md",
+    "label": "Pick live",
+    "type": "multi",
+    "default": [],
+    "help": "",
+    "minimum": null,
+    "maximum": null,
+    "unit": "",
+    "choices": null,
+    "dynamic_choices": true
+  }
+]
