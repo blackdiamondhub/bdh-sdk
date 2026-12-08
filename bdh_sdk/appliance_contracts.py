@@ -11,7 +11,7 @@ entry and the hub's ``ApplianceContract`` row (``docs/appliance-seam.md``)::
                                            "confirm": "screen", "observe": None, "guest": False}}}
 
 Base types (``lights/1``, ``pet_feeder/1``, ``water_heater/1``,
-``heat_pump/1``) live in :data:`BASE` and are owned by the hub. An app adds
+``heat_pump/1``, ``generator/1``) live in :data:`BASE` and are owned by the hub. An app adds
 an :class:`Extension` of one base type, namespaced by its own app id
 (``gemstone.lights/1``); its sensors and controls start with ``<owner>_``.
 
@@ -31,6 +31,8 @@ __all__ = [
     "BASE",
     "CONTROL_TYPES",
     "CONTROL_KINDS",
+    "EXERCISE_RESULTS",
+    "GENERATOR_STATES",
     "PRINCIPAL_CLASSES",
     "SENSITIVE_BASES",
     "SENSITIVITIES",
@@ -652,7 +654,31 @@ BASE = {c.id: c for c in (
         "defrost_on": SensorDef(BOOL),
         "fault_codes": SensorDef(LIST),
     }),
+    # A standby generator, monitor-only (no controls). ``state`` is one of GENERATOR_STATES;
+    # ``utility_lost`` is set only from vendor evidence, otherwise None; the exercise fields
+    # describe the latest judged occurrence, ``exercise_result`` one of EXERCISE_RESULTS.
+    Contract("generator/1", "Generator", sensors={
+        "online": SensorDef(BOOL, required=True),
+        "state": SensorDef(STR, required=True),
+        "running": SensorDef(BOOL),
+        "utility_lost": SensorDef(BOOL),
+        "battery_v": SensorDef(NUM, "V"),
+        "run_hours": SensorDef(NUM, "h"),
+        "last_seen_at": SensorDef(NUM),
+        "exercise_due_at": SensorDef(NUM),
+        "exercise_result": SensorDef(STR),
+        "exercise_started_at": SensorDef(NUM),
+        "exercise_minutes": SensorDef(NUM, "min"),
+        "next_exercise_at": SensorDef(NUM),
+        "maintenance_due": SensorDef(BOOL),
+        "fault_codes": SensorDef(LIST),
+    }),
 )}
+
+#: ``generator/1`` ``state`` values: the engine/readiness state, never the hub's verdict.
+GENERATOR_STATES = ("ready", "running", "exercising", "warning", "fault", "off", "offline", "unknown")
+#: ``generator/1`` ``exercise_result`` values for the latest judged exercise occurrence.
+EXERCISE_RESULTS = ("ok", "failed", "missed", "skipped", "unconfirmed", "pending")
 
 
 # -- extensions ------------------------------------------------------------------------------------

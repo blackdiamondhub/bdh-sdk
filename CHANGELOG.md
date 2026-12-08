@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.66.0b4
+
+- **Appliances, `generator/1`:** a new base type for standby generators,
+  sensors only (no controls). `online` and `state` are required; `state` is one
+  of `GENERATOR_STATES`, `exercise_result` one of `EXERCISE_RESULTS`, and
+  `utility_lost` is set only from vendor evidence (otherwise null). Connectors
+  extend it (`generac.generator/1`) for vendor-only fields.
+
 ## Unreleased (workflow only)
 
 - **App release base:** `app-release.yml` now picks the runtime base itself

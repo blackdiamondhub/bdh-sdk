@@ -254,6 +254,101 @@ class SeamTableTests(unittest.TestCase):
         named = set(re.findall(r"`([a-z_]+)`", s2)) - {"refused", "failed", "timed_out"}
         self.assertEqual(named, set(ap.REASONS))
 
+    def test_every_base_type_has_a_row(self):
+        text = (ROOT / "docs" / "appliance-seam.md").read_text(encoding="utf-8")
+        table = text[text.index("**Base types**"):text.index("## S2.")]
+        rows = set(re.findall(r"^\| `([a-z_]+/[0-9]+)` \|", table, re.M))
+        self.assertEqual(rows, set(ac.BASE))
+
+    def test_generator_row_names_every_sensor_and_enum_value(self):
+        text = (ROOT / "docs" / "appliance-seam.md").read_text(encoding="utf-8")
+        row = next(line for line in text.splitlines() if line.startswith("| `generator/1` |"))
+        named = set(re.findall(r"`([a-z_]+)`", row))
+        g = ac.BASE["generator/1"]
+        for word in (*g.sensors, *ac.GENERATOR_STATES, *ac.EXERCISE_RESULTS):
+            with self.subTest(word):
+                self.assertIn(word, named)
+
+
+class GeneratorContractTests(unittest.TestCase):
+    """``generator/1``: a monitor-only base type, and a vendor extension of it (generac)."""
+
+    G = ac.BASE["generator/1"]
+
+    def ext(self, **over):
+        d = {"id": "generac.generator/1", "title": "Generac generator", "extends": "generator/1",
+             "owner": "generac", "sensors": {
+                 "generac_protection_hours": {"kind": "num", "unit": "h"},
+                 "generac_status_text": {"kind": "str"},
+                 "generac_alarm_label": {"kind": "str"},
+                 "generac_exercise_set_minutes": {"kind": "num", "unit": "min"},
+                 "generac_link": {"kind": "str"},
+                 "generac_subscription": {"kind": "str"},
+             }}
+        d.update(over)
+        return d
+
+    def test_shape(self):
+        self.assertEqual(self.G.owner, "hub")
+        self.assertIsNone(self.G.extends)
+        self.assertEqual(self.G.sensitivity, "normal")
+        self.assertEqual(self.G.controls, {})
+        self.assertEqual(self.G.required, ("online", "state"))
+        units = {k: d.unit for k, d in self.G.sensors.items() if d.unit}
+        self.assertEqual(units, {"battery_v": "V", "run_hours": "h", "exercise_minutes": "min"})
+        kinds = {k: d.kind for k, d in self.G.sensors.items()}
+        self.assertEqual(kinds["fault_codes"], ac.LIST)
+        self.assertEqual({k for k, v in kinds.items() if v == ac.STR}, {"state", "exercise_result"})
+        for k in ("last_seen_at", "exercise_due_at", "exercise_started_at", "next_exercise_at"):
+            self.assertEqual(kinds[k], ac.NUM, k)
+
+    def test_enums_are_distinct_lower_case_words(self):
+        for values in (ac.GENERATOR_STATES, ac.EXERCISE_RESULTS):
+            self.assertEqual(len(values), len(set(values)))
+            for v in values:
+                self.assertRegex(v, r"^[a-z_]+$")
+        self.assertIn("unknown", ac.GENERATOR_STATES)
+        self.assertIn("unconfirmed", ac.EXERCISE_RESULTS)
+
+    def test_round_trip_and_stable_digest(self):
+        again = ac.Contract.from_dict(json.loads(json.dumps(self.G.to_dict())))
+        self.assertEqual(again.to_dict(), self.G.to_dict())
+        self.assertEqual(ac.schema_digest(again), ac.schema_digest(self.G))
+
+    def test_sensor_view_and_decoded_values(self):
+        t = ap.get_type("generator/1")
+        self.assertEqual(t.required, ("online", "state"))
+        full = {"online": True, "state": "ready", "running": False, "utility_lost": None,
+                "battery_v": 14.7, "run_hours": 77.0, "last_seen_at": 1765000000.0,
+                "exercise_due_at": None, "exercise_result": None, "exercise_started_at": None,
+                "exercise_minutes": None, "next_exercise_at": 1765652640.0, "maintenance_due": False,
+                "fault_codes": []}
+        ap.Decoded(full).check("generator/1")
+        for bad in ({"running": "yes"}, {"battery_v": "14.7"}, {"fault_codes": "E1"}, {"volts": 1.0}):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                ap.Decoded({**full, **bad}).check("generator/1")
+
+    def test_a_sensors_only_extension_is_valid_and_needs_no_review(self):
+        ext = ac.validate_extension(self.ext(), "generac")
+        eff = ac.effective(ext)
+        self.assertEqual(eff.id, "generac.generator/1")
+        self.assertIn("battery_v", eff.sensors)
+        self.assertIn("generac_link", eff.sensors)
+        self.assertEqual(eff.controls, {})
+        self.assertEqual(ac.authority_changes(None, ext), [])
+        more = self.ext()
+        more["sensors"] = {**more["sensors"], "generac_fuel": {"kind": "str"}}
+        self.assertTrue(ac.is_additive(ext, ac.Contract.from_dict(more)))
+        self.assertEqual(ac.authority_changes(ext, ac.Contract.from_dict(more)), [])
+
+    def test_extension_rules_still_apply(self):
+        with self.assertRaises(ValueError):  # another app's namespace
+            ac.validate_extension(self.ext(), "kohler")
+        with self.assertRaises(ValueError):  # sensor without the owner prefix
+            ac.validate_extension(self.ext(sensors={"protection_hours": {"kind": "num"}}), "generac")
+        with self.assertRaises(ValueError):  # a base type can't be declared by an app
+            ac.validate_extension({**self.ext(), "id": "generator/2", "extends": None}, "generac")
+
 
 if __name__ == "__main__":
     unittest.main()
