@@ -23,9 +23,21 @@ the only code that talks to the vendor, and it runs without Django.
 from it (a read-only facade), never the client or ``execute``. The one
 exceptions: ``<app>/apps.py`` may import ``<app>.connector.worker`` to start
 the connector's background work, and ``<app>/plugin.py`` may import
-``<app>.connector.contract`` to declare the app's contract extensions. The
-hub imports ``plugin.py``, so ``connector/contract.py`` imports only the
-standard library and ``bdh_sdk``. Tests are not checked.
+``<app>.connector.contract`` (and nothing else of the connector, not even
+``reads``) to declare the app's contract extensions. The hub imports
+``plugin.py``, which runs ``connector/contract.py`` and, when plugin.py
+imports anything of the connector, ``connector/__init__.py``; what those run on import (module and class
+bodies, decorators, defaults, and any function they call then) imports only
+the standard library and ``bdh_sdk``. An import inside a function they don't
+call on import, such as ``execute``, runs only in the app. The contract is one
+module (``contract.py``), not a package.
+In those three files ``importlib.import_module("x")`` and ``__import__("x")``
+count as imports of ``x``; a target that isn't a string literal is reported
+as unverifiable. Tests are not checked.
+
+This is a lint over the source, not a sandbox: it catches mistakes and keeps
+the split visible in review, and code that sets out to hide an import (exec,
+getattr chains, sys.modules) can get past it.
 """
 
 import ast
@@ -78,14 +90,54 @@ def native_dialogs(root):
     return found
 
 
-def _imports(tree, module, is_package):
+FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
+
+def _run_on_import(tree):
+    """The nodes that run when the module is imported.
+
+    Module and class bodies, decorators, defaults and annotations run; a function body runs only
+    if something that runs calls the function by name (followed to a fixpoint).
+    """
+    defs = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defs.setdefault(node.name, []).append(node)
+
+    def shallow(root):
+        """root and everything under it except the bodies of nested functions."""
+        out, stack = [], [root]
+        while stack:
+            node = stack.pop()
+            out.append(node)
+            if isinstance(node, FUNCS):
+                outer = [*getattr(node, "decorator_list", []), node.args, getattr(node, "returns", None)]
+                stack.extend(n for n in outer if n is not None)
+                continue
+            stack.extend(ast.iter_child_nodes(node))
+        return out
+
+    eager = shallow(tree)
+    done = set()
+    while True:
+        called = {n.func.id for n in eager if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+        todo = [f for name in called - done for f in defs.get(name, ())]
+        if not todo:
+            return eager
+        done |= called
+        for f in todo:
+            for stmt in f.body:
+                eager.extend(shallow(stmt))
+
+
+def _imports(tree, module, is_package, nodes=None):
     """(line, absolute name, from_base) for each import in ``tree``.
 
     ``from m import a`` yields ``m`` with ``from_base`` True (only the names are taken) and then
     ``m.a``, which may be a submodule or an attribute.
     """
     package = module.split(".") if is_package else module.split(".")[:-1]
-    for node in ast.walk(tree):
+    for node in ast.walk(tree) if nodes is None else nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 yield node.lineno, alias.name, False
@@ -102,16 +154,71 @@ def _imports(tree, module, is_package):
                 yield node.lineno, f"{target}.{alias.name}" if alias.name != "*" else target, False
 
 
+def _dynamic_imports(tree, module, is_package, nodes=None):
+    """(line, absolute name or None) for importlib.import_module(...) / __import__(...) calls.
+
+    None means the target isn't a string literal, so the lint can't tell what it loads.
+    """
+    package = module.split(".") if is_package else module.split(".")[:-1]
+    for node in ast.walk(tree) if nodes is None else nodes:
+        if not isinstance(node, ast.Call):
+            continue
+        f = node.func
+        name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else None
+        if name not in ("import_module", "__import__"):
+            continue
+        arg = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "name"), None)
+        if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+            yield node.lineno, None
+            continue
+        target = arg.value
+        if name == "import_module" and target.startswith("."):
+            anchor = node.args[1] if len(node.args) > 1 else next(
+                (k.value for k in node.keywords if k.arg == "package"), None)
+            if not (isinstance(anchor, ast.Constant) and isinstance(anchor.value, str)):
+                yield node.lineno, None
+                continue
+            level = len(target) - len(target.lstrip("."))
+            base = anchor.value.split(".")
+            if level - 1 > len(base):
+                yield node.lineno, None
+                continue
+            rest = target.lstrip(".")
+            target = ".".join(base[:len(base) - (level - 1)] + ([rest] if rest else []))
+        elif name == "__import__":
+            level = next((a.value for a in node.args[4:5] if isinstance(a, ast.Constant)), None)
+            if level is None:
+                level = next((k.value.value for k in node.keywords
+                              if k.arg == "level" and isinstance(k.value, ast.Constant)), 0)
+            if level:
+                if not isinstance(level, int) or level - 1 > len(package):
+                    yield node.lineno, None
+                    continue
+                target = ".".join(package[:len(package) - (level - 1)] + ([target] if target else []))
+        yield node.lineno, target
+
+
 def _within(name, prefix):
     return name == prefix or name.startswith(prefix + ".")
 
 
-def _connector_problem(module, name, from_base, pkg):
+def _hub_loaded(module, pkg, plugin_loads_connector=True):
+    """The connector modules the hub runs when it imports plugin.py.
+
+    The contract always (it exists for plugin.py); ``connector/__init__.py`` when
+    plugin.py imports anything of the connector (Python runs the package first).
+    """
     conn = pkg + ".connector"
-    if module == conn + ".contract":
+    return module == conn + ".contract" or (module == conn and plugin_loads_connector)
+
+
+def _connector_problem(module, name, from_base, pkg, hub_loaded=None):
+    conn = pkg + ".connector"
+    if _hub_loaded(module, pkg) if hub_loaded is None else hub_loaded:
         top = name.split(".")[0]
         if top != "bdh_sdk" and top not in sys.stdlib_module_names:
-            return (f"connector/contract.py imports {name}; plugin.py imports it on the hub, "
+            where = "connector/__init__.py" if module == conn else "connector/contract.py"
+            return (f"{where} imports {name}; plugin.py imports it on the hub, "
                     "so it may use only the standard library and bdh_sdk")
         return None
     if _within(module, conn):
@@ -122,8 +229,12 @@ def _connector_problem(module, name, from_base, pkg):
         return None
     if module == pkg + ".apps" and _within(name, conn + ".worker"):
         return None  # the AppConfig starts the connector's background work, and nothing else
-    if module == pkg + ".plugin" and _within(name, conn + ".contract"):
-        return None  # the PluginSpec declares the connector's contract extensions
+    if module == pkg + ".plugin":
+        # The PluginSpec declares the connector's contract extensions; nothing else of the connector.
+        # contract.py is a module, so contract.X is one of its names.
+        if not _within(name, conn) or (from_base and name == conn) or _within(name, conn + ".contract"):
+            return None
+        return f"plugin.py imports {name}; of the connector it may use only {conn}.contract"
     if _within(name, conn) and not _within(name, conn + ".reads") and not (from_base and name == conn):
         return f"imports {name}; outside connector/ use only {conn}.reads"
     return None
@@ -135,6 +246,21 @@ def connector_imports(root):
     apps = sorted({rel.parts[:-2] for _, rel in py
                    if len(rel.parts) > 2 and rel.parts[-2:] == ("connector", "__init__.py")})
     found = {}
+    loads = {}  # app -> whether its plugin.py imports the connector (so the hub runs connector/__init__.py)
+    for path, rel in py:
+        parts = rel.with_suffix("").parts
+        app = next((a for a in apps if parts[:len(a)] == a), None)
+        if app is not None and parts == (*app, "plugin"):
+            conn = ".".join(app) + ".connector"
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8"), str(rel))
+            except (OSError, UnicodeDecodeError, SyntaxError):
+                continue
+            module = ".".join(parts)
+            names = [n for _, n, _ in _imports(tree, module, False)]
+            names += [n for _, n in _dynamic_imports(tree, module, False)]
+            # a computed dynamic target might be the connector: assume it is
+            loads[app] = any(n is None or _within(n, conn) for n in names)
     for path, rel in py:
         parts = rel.with_suffix("").parts
         app = next((a for a in apps if parts[:len(a)] == a), None)
@@ -142,15 +268,33 @@ def connector_imports(root):
             continue
         is_package = parts[-1] == "__init__"
         module = ".".join(parts[:-1] if is_package else parts)
+        pkg = ".".join(app)
+        key = str(rel).replace("\\", "/")
+        if _within(module, pkg + ".connector.contract") and (is_package or module != pkg + ".connector.contract"):
+            found.setdefault((key, 1), "the contract must be the single module connector/contract.py, "
+                                       "not a package (plugin.py imports it on the hub)")
+            continue
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"), str(rel))
         except (OSError, UnicodeDecodeError, SyntaxError):
             continue
-        for line, name, from_base in _imports(tree, module, is_package):
-            problem = _connector_problem(module, name, from_base, ".".join(app))
+        # connector/__init__.py and contract.py: only what runs when the hub imports them. A lazy
+        # import inside a function the module doesn't call at import (connector.execute) runs in the app.
+        hub = _hub_loaded(module, pkg, loads.get(app, False))
+        nodes = _run_on_import(tree) if hub else None
+        imports = list(_imports(tree, module, is_package, nodes))
+        if module == pkg + ".plugin" or hub:
+            for line, name in _dynamic_imports(tree, module, is_package, nodes):
+                if name is None:
+                    found.setdefault((key, line), "dynamic import with a computed target; the lint can't "
+                                                  "check it (use a plain import)")
+                else:
+                    imports.append((line, name, False))
+        for line, name, from_base in imports:
+            problem = _connector_problem(module, name, from_base, pkg, hub)
             if problem:
                 # One problem per line: `from .connector.client import x` is one bad import.
-                found.setdefault((str(rel).replace("\\", "/"), line), problem)
+                found.setdefault((key, line), problem)
     return sorted((rel, line, problem) for (rel, line), problem in found.items())
 
 

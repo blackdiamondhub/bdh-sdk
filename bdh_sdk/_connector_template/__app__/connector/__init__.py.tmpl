@@ -5,6 +5,11 @@ calls :func:`execute` for each command attempt (``POST
 /_bdh/appliances/execute``). It runs without Django; ``bdh_sdk.lint`` checks
 that nothing here imports Django or the rest of the app, and that the rest of
 the app reaches it only through ``connector/reads.py``.
+
+If ``plugin.py`` ever imports ``connector/contract.py`` (contract extensions),
+the hub runs this file too, and the lint then allows only the standard
+library and ``bdh_sdk`` here: move the import below into a function and
+rename ``execute.py`` (a submodule named like the function replaces it).
 """
 
 from .execute import execute

@@ -136,6 +136,97 @@ class ConnectorSplitTests(unittest.TestCase):
             "lamp/views.py": "",
         }), [("lamp/connector/contract.py", n) for n in range(4, 8)])
 
+    def test_the_plugin_may_not_import_reads(self):
+        """reads is the UI's facade; on the hub only the contract is loaded."""
+        self.assertEqual(self.check({
+            "lamp/connector/contract.py": "",
+            "lamp/plugin.py": "from .connector import contract\n"
+                              "from .connector.contract import LAMP\n"
+                              "from .connector import reads\n"              # 3
+                              "import lamp.connector.reads\n"               # 4
+                              "from lamp.connector.reads import state\n",   # 5
+        }), [("lamp/plugin.py", n) for n in (3, 4, 5)])
+
+    def test_dynamic_imports_are_checked_where_the_hub_loads_code(self):
+        self.assertEqual(self.check({
+            "lamp/connector/contract.py": "import importlib\n"
+                                          "importlib.import_module('json')\n"
+                                          "importlib.import_module('aiohttp')\n"            # 3
+                                          "__import__('lamp.connector.client')\n"           # 4
+                                          "importlib.import_module('.client', 'lamp.connector')\n"  # 5
+                                          "__import__('client', globals(), None, (), 1)\n"  # 6
+                                          "importlib.import_module(NAME)\n"                 # 7 unverifiable
+                                          "__import__(f'lamp.{x}')\n",                      # 8 unverifiable
+            "lamp/plugin.py": "from importlib import import_module\n"
+                              "import_module('lamp.connector.contract')\n"
+                              "import_module('lamp.connector.reads')\n"   # 3
+                              "import_module(name)\n",                    # 4 unverifiable
+            "lamp/connector/__init__.py": "import importlib\nimportlib.import_module('requests')\n",  # 2
+            # elsewhere in the connector dynamic imports aren't this check's business
+            "lamp/connector/cloud.py": "import importlib\nimportlib.import_module(name)\n",
+        }), [("lamp/connector/__init__.py", 2)]
+            + [("lamp/connector/contract.py", n) for n in range(3, 9)]
+            + [("lamp/plugin.py", n) for n in (3, 4)])
+
+    def test_connector_init_is_free_while_plugin_imports_none_of_the_connector(self):
+        """The template's connector/__init__.py imports execute; the hub never runs it."""
+        self.assertEqual(self.check({
+            "lamp/connector/__init__.py": "from .execute import execute\n",
+            "lamp/plugin.py": "from bdh_sdk import PluginSpec\nspec = PluginSpec(connector='lamp.connector')\n",
+        }), [])
+        # a computed dynamic import in plugin.py might load the connector: __init__ is held to the rule
+        self.assertIn(("lamp/connector/__init__.py", 1), self.check({
+            "lamp/connector/__init__.py": "from .execute import execute\n",
+            "lamp/plugin.py": "import importlib\nmod = importlib.import_module(NAME)\n",
+        }))
+
+    def test_connector_init_follows_the_contract_rule(self):
+        """plugin.py importing the contract runs connector/__init__.py on the hub too."""
+        self.assertEqual(self.check({
+            "lamp/plugin.py": "from .connector.contract import X\n",
+            "lamp/connector/contract.py": "X = 1\n",
+            "lamp/connector/__init__.py": "import logging\nfrom bdh_sdk import appliances\n"
+                                          "from .client import Client\n"   # 3
+                                          "import aiohttp\n"               # 4
+                                          "from django.conf import settings\n",  # 5
+            "lamp/connector/client.py": "import aiohttp\n",
+        }), [("lamp/connector/__init__.py", n) for n in (3, 4, 5)])
+
+    def test_only_what_runs_on_import_counts_in_hub_loaded_files(self):
+        """connector.execute may load the client lazily; anything that runs on import may not."""
+        self.assertEqual(self.check({
+            "lamp/connector/contract.py": "",
+            "lamp/plugin.py": "from .connector import contract\n",
+            "lamp/connector/__init__.py":
+                "def execute(appliance, cmd):\n"
+                "    from .execute import run\n"                 # 2 lazy: fine
+                "    return run(appliance, cmd)\n"
+                "def boot():\n"
+                "    import aiohttp\n"                           # 5 called below: runs on import
+                "    return helper()\n"
+                "def helper():\n"
+                "    from . import client\n"                     # 8 reached from boot(): runs on import
+                "boot()\n"
+                "class C:\n"
+                "    import requests\n"                          # 11 class bodies run
+                "def deco(f):\n    return f\n"
+                "@deco\n"
+                "def later(x=__import__('lamp.connector.client')):\n"   # 15 defaults run
+                "    import urllib3\n"                           # 16 lazy
+                "try:\n    import lamp.connector.execute\n"     # 18
+                "except ImportError:\n    pass\n"
+                "lazy = lambda: __import__('aiohttp')\n",       # 21 lazy
+        }), [("lamp/connector/__init__.py", n) for n in (5, 8, 11, 15, 18)])
+
+    def test_the_contract_is_a_module_not_a_package(self):
+        found = self.check({
+            "lamp/connector/contract/__init__.py": "from .vendor import X\n",
+            "lamp/connector/contract/vendor.py": "import aiohttp\n",
+            "lamp/plugin.py": "from .connector.contract import X\n",
+        })
+        self.assertIn(("lamp/connector/contract/__init__.py", 1), found)
+        self.assertIn(("lamp/connector/contract/vendor.py", 1), found)
+
     def test_connector_importing_django_or_the_ui_half_fails(self):
         self.assertEqual(self.check({
             "lamp/views.py": "",
