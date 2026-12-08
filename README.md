@@ -648,7 +648,7 @@ PluginSpec(id="petkit", app="petkit", connector="petkit.connector.write", source
 ```
 
 - **Contracts.** A base type (`lights/1`, `pet_feeder/1`, `water_heater/1`,
-  `heat_pump/1`) lists sensors and controls; `bdh_sdk.appliance_contracts`
+  `heat_pump/1`, `generator/1`) lists sensors and controls; `bdh_sdk.appliance_contracts`
   holds them and `check_command`, which the hub and the test fake share. An
   app adds an `Extension` of one base type in its own namespace
   (`petkit.feeder/1`), with sensors and controls named `petkit_*`, listed in

@@ -6,6 +6,7 @@ status: final
 owners: M5 (S1, S4, S12, S14, S15, S16), M3 (S2, S3, S5–S11, S13)
 co-signed: M3 engineer (1501388e) and M5 engineer, 2026-12-06, on sha256 bbe748a94009efbe2ea7cab1ec754e29a8bfd1135d2497159ed10ee05317b5f8 (commit db02cee); only this header changed since
 erratum 1: S1 water_heater/1 setpoint has no step and a 0.5 °C tolerance (was half_step), approved by the lead 2026-12-06; co-signed by M3 and M5 (sha256 f8471b11a8b440315071f65d7aef4a2fb3b82944f21e041a46772bdc0046fe83)
+addition 1: S1 base type generator/1 (sensors only, no controls), approved by the lead 2026-12-08; co-signed by bdh-reviewer 05614897 in the bdh-connector-generac plan review
 ```
 
 This is the contract between the hub's appliance command pipeline, connector apps and consumer apps.
@@ -91,6 +92,7 @@ A contract is JSON, the same in the SDK, the app manifest, the catalog entry and
 | `pet_feeder/1` | `online` (required), `feeding`, `food_low` (bool), `last_fed_at` (num, epoch), `last_fed_portions` (num) | `feed` int 1..descriptor `max`, action, `confirm: "screen"`, observe `last_fed_at` changes, within 180, `min_interval_s` 120, cap 6/h, `guest: false` |
 | `water_heater/1` | as today, plus `mode_setting` (str), `vacation_on` (bool) | M3: `mode` enum, `setpoint` num 40–70 °C with no step and tolerance 0.5 (°C; the connector enforces the device's own grid), `vacation` bool, all within 60, `guest: false`; contract `rate.appliance_cap` 20/h |
 | `heat_pump/1` | as today | none |
+| `generator/1` | `online` (bool, required), `state` (str, required: `ready`, `running`, `exercising`, `warning`, `fault`, `off`, `offline`, `unknown`), `running`, `utility_lost` (bool; set only from vendor evidence, else null), `battery_v` (num V), `run_hours` (num h), `last_seen_at`, `exercise_due_at`, `exercise_started_at`, `next_exercise_at` (num, epoch), `exercise_result` (str: `ok`, `failed`, `missed`, `skipped`, `unconfirmed`, `pending`), `exercise_minutes` (num min), `maintenance_due` (bool), `fault_codes` (list) | none (monitor-only) |
 
 A field belongs in a base type only if two unrelated vendors would both report it the same way and the
 generic Appliances UI or the assistant needs it. Everything else goes in an extension.
