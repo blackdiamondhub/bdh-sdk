@@ -1,17 +1,20 @@
 # Appliance seam
 
 ```
-seam: 1
+seam: 1.1
 status: final
 owners: M5 (S1, S4, S12, S14, S15, S16), M3 (S2, S3, S5–S11, S13)
 co-signed: M3 engineer (1501388e) and M5 engineer, 2026-12-06, on sha256 bbe748a94009efbe2ea7cab1ec754e29a8bfd1135d2497159ed10ee05317b5f8 (commit db02cee); only this header changed since
 erratum 1: S1 water_heater/1 setpoint has no step and a 0.5 °C tolerance (was half_step), approved by the lead 2026-12-06; co-signed by M3 and M5 (sha256 f8471b11a8b440315071f65d7aef4a2fb3b82944f21e041a46772bdc0046fe83)
-addition 1: S1 base type generator/1 (sensors only, no controls), approved by the lead 2026-12-08; co-signed by bdh-reviewer 05614897 in the bdh-connector-generac plan review
+seam 1.1 (minor, additive): S1 base type generator/1 (sensors only, no controls), approved by the lead 2026-12-08; co-signed by bdh-reviewer 05614897 in the bdh-connector-generac plan review
 ```
 
 This is the contract between the hub's appliance command pipeline, connector apps and consumer apps.
 The hub, the SDK (`bdh_sdk.appliances`, `bdh_sdk.appliance_contracts`, `bdh_sdk.testing`) and every
 connector follow it. A change to anything here bumps `seam` and needs both owners to sign it again.
+An additive change (a new base type, a new optional field) bumps the minor (`1.1`); the wire field
+`seam` in the S2 envelope and S4 body carries only the major (`1`), so a minor bump never changes
+what the hub sends or what a connector accepts.
 Sections S15 and S16 are frozen text, adopted word for word by both milestones.
 
 Words used throughout:
@@ -678,4 +681,5 @@ with a headless SDK connector and the vendor double.
 
 ## Change log
 
+- seam 1.1: S1 adds the base type `generator/1` (sensors only, no controls; standby generators). Additive: no wire, envelope or existing-contract change.
 - seam 1: first version (M3 + M5). Before co-sign: S4 write permit (lead ruling); M3 edits 1–5 (already_permitted in S2, permit for both transports, permit columns in M3's Command, the one retry case, guest intents).
