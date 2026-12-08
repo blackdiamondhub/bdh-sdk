@@ -151,7 +151,7 @@ class ClaimStore:
         for _attempt, _digest, _target, boot, state, result in rows:
             if state == DONE:
                 stored = json.loads(result)
-                if stored.get("result") in ("accepted", "uncertain"):
+                if stored.get("result") in ("accepted", "confirmed", "uncertain"):
                     return stored
             elif state == PERMITTED:
                 return UNCERTAIN
@@ -306,10 +306,11 @@ def _answer(scope, command, out):
             log.error("execute %s refused after its preflight passed; answering uncertain", command.attempt_id)
             return dict(UNCERTAIN)
         return out.to_dict()
-    if isinstance(out, ap.Accepted):
+    if isinstance(out, (ap.Accepted, ap.Confirmed)):
         if not scope.passed:
             # It may have written without the hub's permit: never claim it didn't.
-            log.error("execute %s answered Accepted without a passed ap.preflight", command.attempt_id)
+            log.error("execute %s answered %s without a passed ap.preflight", command.attempt_id,
+                      type(out).__name__)
             return dict(UNCERTAIN)
         return out.to_dict()
     if scope.passed:
