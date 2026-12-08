@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.66.0b4
 
 - **Appliances, `generator/1`:** a new base type for standby generators,
   sensors only (no controls). `online` and `state` are required; `state` is one
