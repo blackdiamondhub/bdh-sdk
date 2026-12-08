@@ -28,8 +28,12 @@ builder lists it in the `beta` channel. See *Beta releases* in the main
 README.
 
 Each asset's build provenance is attested. Before publishing, the workflow
-builds the image and smoke-tests it (`app_artifacts.sh`). `app-ci.yml` does
-the same on every PR (job `image`).
+builds the image and smoke-tests it (`app_artifacts.sh`) on the base the
+catalog will use: `hub-api-<N>-beta` for a pre-release, `hub-api-<N>` for a
+final version. `app-release.yml` picks that base itself and passes it as
+`app_artifacts.sh`'s fourth argument, because the builder comes from `sdk_ref`
+(default `v0`) and builders before 0.65.0b3 ignore `BDH_RUNTIME_CHANNEL`.
+`app-ci.yml` does the same build on every PR (job `image`).
 
 The platform does the actual build in one builder workflow,
 `blackdiamondhub/bdh-app-catalog/.github/workflows/build.yml`. For each

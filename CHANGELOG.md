@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased (workflow only)
+
+- **App release base:** `app-release.yml` now picks the runtime base itself
+  (`hub-api-<N>-beta` for a pre-release, `hub-api-<N>` for a final version, or
+  `runtime_channel`) and passes it to `app_artifacts.sh` as its base argument.
+  The builder comes from `sdk_ref` (default `v0`), and builders before 0.65.0b3
+  ignore `BDH_RUNTIME_CHANNEL`, so a beta app needing a beta SDK still failed to
+  lock on the stable base (bdh-app-appliances 0.1.0b2).
+
 ## 0.66.0b2 (unreleased)
 
 - **Hold button:** losing pointer capture no longer cancels a hold. Chrome can drop a
