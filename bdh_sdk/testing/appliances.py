@@ -847,7 +847,9 @@ def run_seam_vector(section, case):
             cmd = attempts.get(step["report"]) if step["report"] else None
             _, att = hub._attempt(cmd.attempt_id) if cmd else (None, None)
             at = (att["claimed_at"] if att else hub.now()) + step.get("at", 0.1)
-            payload = {"key": step.get("key", "dev"), "values": step["values"], "observed_at": at}
+            # A 0.67 envelope: the vector's time is when the vendor sampled the values (§13.3).
+            payload = {"key": step.get("key", "dev"), "values": step["values"], "observed_at": at,
+                       "report_sample_time": True, "sampled_at": at}
             if cmd is not None:
                 payload.update(command_id=cmd.command_id, attempt_id=cmd.attempt_id)
             hub.caller = step.get("caller")
@@ -916,10 +918,12 @@ def _final(rec):
 
 def _sample_time(payload, received):
     """When a report's values were sampled, as the hub counts it: a 0.67 report (``report_sample_time``)
-    says so in ``sampled_at`` or not at all (None: never evidence); an older one gets the receipt time."""
+    says so in ``sampled_at`` or not at all (None: never evidence); an older one counts from the receipt
+    time, or its own ``observed_at`` when that is earlier (never later than it arrived)."""
     if payload.get("report_sample_time"):
         return payload.get("sampled_at")
-    return received
+    claimed = payload.get("observed_at")
+    return received if claimed is None else min(received, claimed)
 
 
 def _reasons(payload):

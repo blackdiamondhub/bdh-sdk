@@ -1,6 +1,7 @@
 """M5 H2 §12 / P1: the preflight authority fence, the ``paused`` reason, the reasons:2 handshake and a
 tolerant ``open_commands``."""
 import sys
+import time
 import types
 import unittest
 
@@ -19,7 +20,7 @@ def _execute(appliance, cmd):
     if refused:
         return refused
     VENDOR.write(cmd.control, cmd.value)
-    ap.report(appliance.key, {"online": True, "on": cmd.value}, command=cmd)
+    ap.report(appliance.key, {"online": True, "on": cmd.value}, command=cmd, sampled_at=time.time())
     return ap.Accepted()
 
 

@@ -285,7 +285,7 @@ def _execute(appliance, cmd):
     if MODE.get("crash_after_write"):
         raise RuntimeError("vendor 500 after the write")
     if MODE.get("report", True):
-        ap.report(appliance.key, {"online": True, "on": cmd.value}, command=cmd)
+        ap.report(appliance.key, {"online": True, "on": cmd.value}, command=cmd, sampled_at=time.time())
     if MODE.get("refuse_after_write"):
         return ap.Refused("offline")
     return ap.Accepted()
@@ -332,7 +332,9 @@ class ExecuteHarnessTests(unittest.TestCase):
         with self.assertLogs("bdh_sdk.runtime.commands", "ERROR"):
             cid = self.command()
         self.assertEqual(self.harness.sent[0][2], {"result": "uncertain"})
-        self.assertEqual(self.hub.status(cid).state, "observed")  # its evidence still counts (S16.5)
+        # No permit, so its report is no evidence (§13.3): it never settles from it and times out.
+        self.assertNotEqual(self.hub.status(cid).state, "observed")
+        self.assertEqual(self.hub.status(cid).state, "timed_out")
 
     def test_refused_after_the_permit_is_uncertain(self):
         MODE.update(refuse_after_write=True, report=False)
@@ -596,7 +598,8 @@ class CommandResultParseTests(unittest.TestCase):
                         ap.CommandResult.from_dict(self._d("refused", cid))
 
     def test_every_state_is_covered(self):
-        self.assertEqual(set(ap.STATES), {"accepted", "dispatched", "observed", "timed_out", "refused", "failed"})
+        self.assertEqual(set(ap.STATES), {"accepted", "dispatched", "observed", "confirmed", "timed_out",
+                                          "refused", "failed"})
 
 
 class _RawBroker:

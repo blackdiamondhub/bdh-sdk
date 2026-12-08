@@ -101,6 +101,7 @@ class ConfirmedTests(_Base):
         cmd = ap.Command("c1", "a1", "lamp1", "lamp.lights/1", "lamp_scene", True, "admin", "page",
                          time.time(), time.time() + 10, 1, 0)
         with ap.execute_scope(cmd) as scope:
+            scope.blocked = None  # as commands.run sets it; no preflight was called, so passed is False
             with self.assertLogs("bdh_sdk", "ERROR"):
                 out = commands._answer(scope, cmd, ap.Confirmed())
         self.assertEqual(out["result"], "uncertain")
