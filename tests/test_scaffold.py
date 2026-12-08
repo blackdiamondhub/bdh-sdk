@@ -91,7 +91,7 @@ class ConnectorScaffoldTests(unittest.TestCase):
                                  {"lamp_conn": "lamp_conn.plugin:spec"})
                 plugin = (pkg / "plugin.py").read_text()
                 compile(plugin, "plugin.py", "exec")
-                self.assertIn('connector="lamp_conn.connector"', plugin)
+                self.assertIn('connector="lamp_conn.connector.execute"', plugin)
                 self.assertEqual("headless=True" in plugin, not ui)
                 for name in ("connector/__init__.py", "connector/client.py", "connector/execute.py",
                              "connector/reads.py", "connector/worker.py", "connector/knowledge/README.md",

@@ -147,26 +147,59 @@ class ConnectorSplitTests(unittest.TestCase):
                               "from lamp.connector.reads import state\n",   # 5
         }), [("lamp/plugin.py", n) for n in (3, 4, 5)])
 
-    def test_dynamic_imports_are_checked_where_the_hub_loads_code(self):
+    def test_any_importlib_or_dunder_import_is_an_error_where_the_hub_loads_code(self):
+        """Whatever the target, even the standard library: plain imports only in those three files."""
         self.assertEqual(self.check({
-            "lamp/connector/contract.py": "import importlib\n"
-                                          "importlib.import_module('json')\n"
-                                          "importlib.import_module('aiohttp')\n"            # 3
-                                          "__import__('lamp.connector.client')\n"           # 4
-                                          "importlib.import_module('.client', 'lamp.connector')\n"  # 5
-                                          "__import__('client', globals(), None, (), 1)\n"  # 6
-                                          "importlib.import_module(NAME)\n"                 # 7 unverifiable
-                                          "__import__(f'lamp.{x}')\n",                      # 8 unverifiable
-            "lamp/plugin.py": "from importlib import import_module\n"
-                              "import_module('lamp.connector.contract')\n"
-                              "import_module('lamp.connector.reads')\n"   # 3
-                              "import_module(name)\n",                    # 4 unverifiable
-            "lamp/connector/__init__.py": "import importlib\nimportlib.import_module('requests')\n",  # 2
+            "lamp/connector/contract.py": "import importlib\n"                                # 1
+                                          "importlib.import_module('json')\n"                 # 2
+                                          "__import__('json')\n"                              # 3
+                                          "import importlib.util as u\n"                      # 4
+                                          "x = getattr(__builtins__, '__import__')\n"         # 5
+                                          "import builtins\nbuiltins.__import__('re')\n",    # 7
+            "lamp/plugin.py": "from importlib import import_module\n"                         # 1
+                              "import_module('lamp.connector.contract')\n",                   # 2
+            "lamp/connector/__init__.py": "def f():\n    import importlib\n",                  # 2 lazy too
             # elsewhere in the connector dynamic imports aren't this check's business
             "lamp/connector/cloud.py": "import importlib\nimportlib.import_module(name)\n",
         }), [("lamp/connector/__init__.py", 2)]
-            + [("lamp/connector/contract.py", n) for n in range(3, 9)]
-            + [("lamp/plugin.py", n) for n in (3, 4)])
+            + [("lamp/connector/contract.py", n) for n in (1, 2, 3, 4, 5, 7)]
+            + [("lamp/plugin.py", n) for n in (1, 2)])
+
+    def test_an_aliased_import_module_is_caught(self):
+        self.assertEqual(self.check({
+            "lamp/plugin.py": "from importlib import import_module as load\n"   # 1
+                              "load('lamp.connector.reads')\n"                 # 2
+                              "import importlib as il\n"                       # 3
+                              "il.import_module('json')\n",                    # 4
+        }), [("lamp/plugin.py", n) for n in (1, 2, 3, 4)])
+
+    def test_dunder_import_with_a_fromlist_is_caught(self):
+        self.assertEqual(self.check({
+            "lamp/connector/contract.py": "m = __import__('lamp.connector', globals(), None, ['client'])\n",
+            "lamp/plugin.py": "c = __import__('lamp.connector', fromlist=('client',)).client\n",
+        }), [("lamp/connector/contract.py", 1), ("lamp/plugin.py", 1)])
+
+    def test_a_decorator_in_connector_init_cant_reach_vendor_code(self):
+        self.assertEqual(self.check({
+            "lamp/plugin.py": "from .connector.contract import X\n",
+            "lamp/connector/contract.py": "X = 1\n",
+            "lamp/connector/__init__.py": "def deco(f):\n"
+                                          "    import aiohttp\n"     # 2
+                                          "    return f\n"
+                                          "@deco\n"
+                                          "def g():\n    pass\n",
+        }), [("lamp/connector/__init__.py", 2)])
+
+    def test_a_lazy_django_import_in_connector_init_is_caught(self):
+        self.assertEqual(self.check({
+            "lamp/plugin.py": "from .connector.contract import X\n",
+            "lamp/connector/contract.py": "def later():\n    import django\n",       # 2
+            "lamp/connector/__init__.py": "def execute(a, c):\n"
+                                          "    import django\n"                    # 2
+                                          "    from .execute import run\n"         # 3
+                                          "    return run(a, c)\n",
+        }), [("lamp/connector/__init__.py", 2), ("lamp/connector/__init__.py", 3),
+             ("lamp/connector/contract.py", 2)])
 
     def test_connector_init_is_free_while_plugin_imports_none_of_the_connector(self):
         """The template's connector/__init__.py imports execute; the hub never runs it."""
@@ -175,10 +208,10 @@ class ConnectorSplitTests(unittest.TestCase):
             "lamp/plugin.py": "from bdh_sdk import PluginSpec\nspec = PluginSpec(connector='lamp.connector')\n",
         }), [])
         # a computed dynamic import in plugin.py might load the connector: __init__ is held to the rule
-        self.assertIn(("lamp/connector/__init__.py", 1), self.check({
+        self.assertLessEqual({("lamp/connector/__init__.py", 1), ("lamp/plugin.py", 1)}, set(self.check({
             "lamp/connector/__init__.py": "from .execute import execute\n",
             "lamp/plugin.py": "import importlib\nmod = importlib.import_module(NAME)\n",
-        }))
+        })))
 
     def test_connector_init_follows_the_contract_rule(self):
         """plugin.py importing the contract runs connector/__init__.py on the hub too."""
@@ -192,31 +225,28 @@ class ConnectorSplitTests(unittest.TestCase):
             "lamp/connector/client.py": "import aiohttp\n",
         }), [("lamp/connector/__init__.py", n) for n in (3, 4, 5)])
 
-    def test_only_what_runs_on_import_counts_in_hub_loaded_files(self):
-        """connector.execute may load the client lazily; anything that runs on import may not."""
+    def test_every_import_counts_in_hub_loaded_files(self):
+        """Lazy or eager, every import in connector/__init__.py is the standard library or bdh_sdk."""
         self.assertEqual(self.check({
             "lamp/connector/contract.py": "",
             "lamp/plugin.py": "from .connector import contract\n",
             "lamp/connector/__init__.py":
+                "import logging\n"
                 "def execute(appliance, cmd):\n"
-                "    from .execute import run\n"                 # 2 lazy: fine
+                "    from .execute import run\n"                 # 3 lazy: still an error
+                "    import json\n"
                 "    return run(appliance, cmd)\n"
-                "def boot():\n"
-                "    import aiohttp\n"                           # 5 called below: runs on import
-                "    return helper()\n"
-                "def helper():\n"
-                "    from . import client\n"                     # 8 reached from boot(): runs on import
-                "boot()\n"
                 "class C:\n"
-                "    import requests\n"                          # 11 class bodies run
-                "def deco(f):\n    return f\n"
-                "@deco\n"
-                "def later(x=__import__('lamp.connector.client')):\n"   # 15 defaults run
-                "    import urllib3\n"                           # 16 lazy
-                "try:\n    import lamp.connector.execute\n"     # 18
-                "except ImportError:\n    pass\n"
-                "lazy = lambda: __import__('aiohttp')\n",       # 21 lazy
-        }), [("lamp/connector/__init__.py", n) for n in (5, 8, 11, 15, 18)])
+                "    import requests\n"                          # 7
+                "lazy = lambda: __import__('json')\n",          # 8
+        }), [("lamp/connector/__init__.py", n) for n in (3, 7, 8)])
+        # the supported shape: __init__ free of imports, PluginSpec.connector names the execute module
+        self.assertEqual(self.check({
+            "lamp/connector/contract.py": "from bdh_sdk import appliances\n",
+            "lamp/plugin.py": "from .connector.contract import X\n"
+                              "SPEC = dict(connector='lamp.connector.execute')\n",
+            "lamp/connector/__init__.py": '"""Docs only."""\n',
+        }), [])
 
     def test_the_contract_is_a_module_not_a_package(self):
         found = self.check({

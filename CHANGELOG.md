@@ -14,12 +14,16 @@
 - **Lint, connector split on the hub side:** `plugin.py` may import
   `<app>.connector.contract` so the PluginSpec can declare its contract
   extensions, and nothing else of the connector (not `reads`). Importing it runs
-  `connector/__init__.py` and `connector/contract.py` on the hub, so both may
-  import only the standard library and `bdh_sdk`, and the contract must be the
-  single module `contract.py`, not a package. In those three files
-  `importlib.import_module("x")` and `__import__("x")` are checked like imports,
-  and a computed target is reported as unverifiable. The lint reads source; it
-  isn't a sandbox.
+  `connector/__init__.py` and `connector/contract.py` on the hub, so every
+  import anywhere in those two files (top level or in a function, lazy or not)
+  must be the standard library or `bdh_sdk`, and the contract must be the single
+  module `contract.py`, not a package. In those three files any use of
+  `importlib` (an import, an alias or an attribute) or `__import__` is an error,
+  whatever it loads. The lint reads source; it isn't a sandbox.
+- **Connector template:** `connector/__init__.py` imports nothing and
+  `PluginSpec.connector` names the module with `execute`
+  (`"<app>.connector.execute"`). Existing connectors whose `__init__.py` loads
+  `execute` lazily point `connector` at that module instead.
 
 ## 0.66.0b2
 

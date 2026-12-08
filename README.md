@@ -642,7 +642,7 @@ python -m bdh_sdk.scaffold relay ../bdh-app-relay --title Relay --connector --no
 ```
 
 ```python
-PluginSpec(id="petkit", app="petkit", connector="petkit.connector", sources=("self",),
+PluginSpec(id="petkit", app="petkit", connector="petkit.connector.write", sources=("self",),
            appliance_types=("pet_feeder/1", "petkit.feeder/1"), extensions=(FEEDER,),
            permissions=("appliances.register", "appliances.report"), lifecycle="always", ...)
 ```

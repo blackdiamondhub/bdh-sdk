@@ -6,7 +6,7 @@ spec = PluginSpec(
     # No pages: the runtime serves only the hub's /_bdh/ endpoints, without Django.
     headless=True,
     startup="@@APP_ID@@.connector.worker.start",
-    connector="@@APP_ID@@.connector",
+    connector="@@APP_ID@@.connector.execute",
     appliance_types=("lights/1",),
     sources=("self",),
     api_version=2,
