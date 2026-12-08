@@ -46,7 +46,8 @@ on:
         description: >-
           Runtime base the lock and smoke image use: auto (a pre-release version builds on
           hub-api-<N>-beta, where the catalog builds it; a final one on hub-api-<N>), stable or
-          beta. Only bdh-sdk builders from 0.65.0b3 (sdk_ref) read it; older ones always use stable.
+          beta. The workflow picks the base and passes it to the builder, so this holds for
+          any sdk_ref.
         required: false
         type: string
         default: auto
@@ -121,18 +122,51 @@ jobs:
           python -m pip install --upgrade pip build
           python -m build --outdir dist
 
-      - name: Lock, build and smoke-test the image
+      # The workflow picks the base and passes it to app_artifacts.sh as its
+      # fourth argument, which every builder version honours. The builder comes
+      # from sdk_ref (default v0, the last stable SDK), and builders before
+      # 0.65.0b3 ignore BDH_RUNTIME_CHANNEL and always use the stable base, so
+      # a beta app needing a beta SDK failed to lock. Betas build on
+      # hub-api-<N>-beta, as the catalog builds them.
+      - name: Pick the runtime base
+        id: base
         if: steps.version.outputs.exists == 'false'
         env:
           HUB_API: ${{ inputs.hub_api }}
-          BDH_RUNTIME_CHANNEL: ${{ inputs.runtime_channel }}
+          RUNTIME_CHANNEL: ${{ inputs.runtime_channel }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        run: |
+          # BEGIN pick_base
+          set -euo pipefail
+          channel=$RUNTIME_CHANNEL
+          if [ "$channel" = auto ]; then
+            case "$PRERELEASE" in
+              true) channel=beta ;;
+              false) channel=stable ;;
+              *) echo "::error title=runtime base::prerelease is '$PRERELEASE', not true or false"; exit 2 ;;
+            esac
+          fi
+          base=ghcr.io/blackdiamondhub/bdh-app-runtime:hub-api-${HUB_API}
+          case "$channel" in
+            stable) ;;
+            beta) base=$base-beta ;;
+            *) echo "::error title=runtime base::runtime_channel must be auto, stable or beta, not '$channel'"; exit 2 ;;
+          esac
+          echo "runtime channel: $channel, base: $base"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          # END pick_base
+
+      - name: Lock, build and smoke-test the image
+        if: steps.version.outputs.exists == 'false'
+        env:
+          BDH_BASE: ${{ steps.base.outputs.base }}
           SMOKE_ENV: ${{ inputs.smoke_env }}
           SMOKE_SETTLE: ${{ inputs.smoke_settle }}
         run: |
           set -euo pipefail
           printf '%s\n' "$SMOKE_ENV" | sed '/^[[:space:]]*$/d' > "$RUNNER_TEMP/smoke.env"
           SMOKE_ENV_FILE="$RUNNER_TEMP/smoke.env" bash .bdh-sdk/builder/app_artifacts.sh \
-            dist/*.whl pyproject.toml release
+            dist/*.whl pyproject.toml release "$BDH_BASE"
           cp dist/*.tar.gz release/
           {
             echo "### Image smoke test"

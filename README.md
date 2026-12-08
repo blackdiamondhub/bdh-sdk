@@ -1695,8 +1695,11 @@ The first time a `pyproject.toml` version lands on main, the workflow tags
 `v<version>` and does the following:
 
 1. builds the wheel;
-2. locks the app's third-party dependencies against the current
-   `bdh-app-runtime` base (`bdh-lock.txt`);
+2. locks the app's third-party dependencies against the `bdh-app-runtime`
+   base the catalog will build it on (`bdh-lock.txt`): `hub-api-<N>-beta` for a
+   pre-release version, `hub-api-<N>` for a final one (input `runtime_channel`:
+   `auto`, `stable` or `beta`). The workflow picks the base and passes it to the
+   builder, so this holds whatever `sdk_ref` the builder comes from;
 3. builds and smoke-tests the image;
 4. attests the assets;
 5. publishes a GitHub release with the wheel, sdist, `bdh-lock.txt` and
@@ -1743,7 +1746,10 @@ A PEP 440 pre-release (`0.61.0b1`) is published as a GitHub pre-release and
 does not move the major tag, so apps on `@v0` keep the last stable SDK. To try
 it, an app passes `sdk_ref: v0.61.0b1` to `app-ci.yml` / `app-release.yml`
 and the runtime base image (bdh-supervisor `runtime/requirements.in`) must
-pin the beta wheel.
+pin the beta wheel. A beta app needing a beta SDK releases from
+`app-release.yml` at a commit with the workflow-picked base (this change or
+later; `@v0` once a stable SDK carries it): its lock and smoke test then run on
+`bdh-app-runtime:hub-api-<N>-beta`, which carries the beta SDK.
 
 ## License
 
