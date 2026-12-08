@@ -21,8 +21,25 @@ the only code that talks to the vendor, and it runs without Django.
 ``connector/`` imports no ``django`` and nothing of the app outside
 ``connector/``; the rest of the app imports only ``<app>.connector.reads``
 from it (a read-only facade), never the client or ``execute``. The one
-exception is ``<app>/apps.py``, which may import ``<app>.connector.worker``
-to start the connector's background work. Tests are not checked.
+exceptions: ``<app>/apps.py`` may import ``<app>.connector.worker`` to start
+the connector's background work, and ``<app>/plugin.py`` may import
+``<app>.connector.contract`` (and nothing else of the connector, not even
+``reads``) to declare the app's contract extensions. The hub imports
+``plugin.py``, which runs ``connector/contract.py`` and, when plugin.py
+imports anything of the connector, ``connector/__init__.py``. Every import in
+those two files, anywhere (top level, in a function, lazy or eager), is the
+standard library or ``bdh_sdk``, so nothing the hub runs can reach vendor
+code. A connector whose ``execute`` lives in a submodule names that module in
+``PluginSpec.connector`` (``connector="<app>.connector.write"``) and keeps
+``connector/__init__.py`` free of imports. The contract is one module
+(``contract.py``), not a package.
+In plugin.py, connector/contract.py and connector/__init__.py any use of
+``importlib`` (an import, an alias or an attribute) or ``__import__`` is an
+error, whatever it loads. Tests are not checked.
+
+This is a lint over the source, not a sandbox: it catches mistakes and keeps
+the split visible in review, and code that sets out to hide an import (exec,
+getattr chains, sys.modules) can get past it.
 """
 
 import ast
@@ -75,14 +92,14 @@ def native_dialogs(root):
     return found
 
 
-def _imports(tree, module, is_package):
+def _imports(tree, module, is_package, nodes=None):
     """(line, absolute name, from_base) for each import in ``tree``.
 
     ``from m import a`` yields ``m`` with ``from_base`` True (only the names are taken) and then
     ``m.a``, which may be a submodule or an attribute.
     """
     package = module.split(".") if is_package else module.split(".")[:-1]
-    for node in ast.walk(tree):
+    for node in ast.walk(tree) if nodes is None else nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 yield node.lineno, alias.name, False
@@ -99,12 +116,57 @@ def _imports(tree, module, is_package):
                 yield node.lineno, f"{target}.{alias.name}" if alias.name != "*" else target, False
 
 
+DYNAMIC = ("importlib", "__import__")
+
+
+def _dynamic_uses(tree):
+    """Line numbers of every use of importlib or __import__: an import (aliased or not), any later use
+    of a name it bound, an attribute (``il.import_module``, ``builtins.__import__``) or the plain
+    string (``getattr(builtins, "__import__")``)."""
+    lines, bound = set(), set(DYNAMIC)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name.split(".")[0] == "importlib":
+                    lines.add(node.lineno)
+                    bound.add((a.asname or a.name).split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module or "").split(".")[0] == "importlib" or any(a.name in DYNAMIC for a in node.names):
+                lines.add(node.lineno)
+                bound.update(a.asname or a.name for a in node.names)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in bound:
+            lines.add(node.lineno)
+        elif isinstance(node, ast.Attribute) and node.attr in (*DYNAMIC, "import_module"):
+            lines.add(node.lineno)
+        elif isinstance(node, ast.Constant) and node.value in (*DYNAMIC, "import_module"):
+            lines.add(node.lineno)
+    return sorted(lines)
+
+
 def _within(name, prefix):
     return name == prefix or name.startswith(prefix + ".")
 
 
-def _connector_problem(module, name, from_base, pkg):
+def _hub_loaded(module, pkg, plugin_loads_connector=True):
+    """The connector modules the hub runs when it imports plugin.py.
+
+    The contract always (it exists for plugin.py); ``connector/__init__.py`` when
+    plugin.py imports anything of the connector (Python runs the package first).
+    """
     conn = pkg + ".connector"
+    return module == conn + ".contract" or (module == conn and plugin_loads_connector)
+
+
+def _connector_problem(module, name, from_base, pkg, hub_loaded=None):
+    conn = pkg + ".connector"
+    if _hub_loaded(module, pkg) if hub_loaded is None else hub_loaded:
+        top = name.split(".")[0]
+        if top != "bdh_sdk" and top not in sys.stdlib_module_names:
+            where = "connector/__init__.py" if module == conn else "connector/contract.py"
+            return (f"{where} imports {name}; plugin.py imports it on the hub, "
+                    "so it may use only the standard library and bdh_sdk")
+        return None
     if _within(module, conn):
         if _within(name, "django"):
             return f"connector/ imports {name}; the connector runs without Django"
@@ -113,6 +175,12 @@ def _connector_problem(module, name, from_base, pkg):
         return None
     if module == pkg + ".apps" and _within(name, conn + ".worker"):
         return None  # the AppConfig starts the connector's background work, and nothing else
+    if module == pkg + ".plugin":
+        # The PluginSpec declares the connector's contract extensions; nothing else of the connector.
+        # contract.py is a module, so contract.X is one of its names.
+        if not _within(name, conn) or (from_base and name == conn) or _within(name, conn + ".contract"):
+            return None
+        return f"plugin.py imports {name}; of the connector it may use only {conn}.contract"
     if _within(name, conn) and not _within(name, conn + ".reads") and not (from_base and name == conn):
         return f"imports {name}; outside connector/ use only {conn}.reads"
     return None
@@ -124,6 +192,20 @@ def connector_imports(root):
     apps = sorted({rel.parts[:-2] for _, rel in py
                    if len(rel.parts) > 2 and rel.parts[-2:] == ("connector", "__init__.py")})
     found = {}
+    loads = {}  # app -> whether its plugin.py imports the connector (so the hub runs connector/__init__.py)
+    for path, rel in py:
+        parts = rel.with_suffix("").parts
+        app = next((a for a in apps if parts[:len(a)] == a), None)
+        if app is not None and parts == (*app, "plugin"):
+            conn = ".".join(app) + ".connector"
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8"), str(rel))
+            except (OSError, UnicodeDecodeError, SyntaxError):
+                continue
+            module = ".".join(parts)
+            names = [n for _, n, _ in _imports(tree, module, False)]
+            # a dynamic import might load the connector: assume it does (it is an error anyway)
+            loads[app] = bool(_dynamic_uses(tree)) or any(_within(n, conn) for n in names)
     for path, rel in py:
         parts = rel.with_suffix("").parts
         app = next((a for a in apps if parts[:len(a)] == a), None)
@@ -131,15 +213,28 @@ def connector_imports(root):
             continue
         is_package = parts[-1] == "__init__"
         module = ".".join(parts[:-1] if is_package else parts)
+        pkg = ".".join(app)
+        key = str(rel).replace("\\", "/")
+        if _within(module, pkg + ".connector.contract") and (is_package or module != pkg + ".connector.contract"):
+            found.setdefault((key, 1), "the contract must be the single module connector/contract.py, "
+                                       "not a package (plugin.py imports it on the hub)")
+            continue
         try:
             tree = ast.parse(path.read_text(encoding="utf-8"), str(rel))
         except (OSError, UnicodeDecodeError, SyntaxError):
             continue
-        for line, name, from_base in _imports(tree, module, is_package):
-            problem = _connector_problem(module, name, from_base, ".".join(app))
+        # connector/__init__.py and contract.py: every import in the file, lazy or not.
+        hub = _hub_loaded(module, pkg, loads.get(app, False))
+        imports = list(_imports(tree, module, is_package))
+        if module == pkg + ".plugin" or hub:
+            for line in _dynamic_uses(tree):
+                found.setdefault((key, line), "uses importlib or __import__; plugin.py, connector/contract.py "
+                                              "and connector/__init__.py use plain imports only")
+        for line, name, from_base in imports:
+            problem = _connector_problem(module, name, from_base, pkg, hub)
             if problem:
                 # One problem per line: `from .connector.client import x` is one bad import.
-                found.setdefault((str(rel).replace("\\", "/"), line), problem)
+                found.setdefault((key, line), problem)
     return sorted((rel, line, problem) for (rel, line), problem in found.items())
 
 

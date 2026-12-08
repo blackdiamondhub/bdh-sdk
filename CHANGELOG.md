@@ -9,7 +9,23 @@
   ignore `BDH_RUNTIME_CHANNEL`, so a beta app needing a beta SDK still failed to
   lock on the stable base (bdh-app-appliances 0.1.0b2).
 
-## 0.66.0b2 (unreleased)
+## 0.66.0b3
+
+- **Lint, connector split on the hub side:** `plugin.py` may import
+  `<app>.connector.contract` so the PluginSpec can declare its contract
+  extensions, and nothing else of the connector (not `reads`). Importing it runs
+  `connector/__init__.py` and `connector/contract.py` on the hub, so every
+  import anywhere in those two files (top level or in a function, lazy or not)
+  must be the standard library or `bdh_sdk`, and the contract must be the single
+  module `contract.py`, not a package. In those three files any use of
+  `importlib` (an import, an alias or an attribute) or `__import__` is an error,
+  whatever it loads. The lint reads source; it isn't a sandbox.
+- **Connector template:** `connector/__init__.py` imports nothing and
+  `PluginSpec.connector` names the module with `execute`
+  (`"<app>.connector.execute"`). Existing connectors whose `__init__.py` loads
+  `execute` lazily point `connector` at that module instead.
+
+## 0.66.0b2
 
 - **Hold button:** losing pointer capture no longer cancels a hold. Chrome can drop a
   mouse's capture on the next move with the button still down, which cancelled the hold

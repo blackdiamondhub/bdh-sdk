@@ -1,12 +1,12 @@
 """@@APP_ID@@'s connector: the only code that talks to the vendor.
 
-The hub imports this module by the ``connector`` path in ``plugin.py`` and
-calls :func:`execute` for each command attempt (``POST
-/_bdh/appliances/execute``). It runs without Django; ``bdh_sdk.lint`` checks
-that nothing here imports Django or the rest of the app, and that the rest of
-the app reaches it only through ``connector/reads.py``.
+The hub calls ``execute`` in ``execute.py`` (the ``connector`` path in
+``plugin.py``) for each command attempt (``POST /_bdh/appliances/execute``).
+It runs without Django; ``bdh_sdk.lint`` checks that nothing here imports
+Django or the rest of the app, and that the rest of the app reaches it only
+through ``connector/reads.py``.
+
+This file imports nothing. When ``plugin.py`` imports ``connector/contract.py``
+(contract extensions) the hub runs this file too, so the lint allows only the
+standard library and ``bdh_sdk`` here, anywhere in the file.
 """
-
-from .execute import execute
-
-__all__ = ["execute"]

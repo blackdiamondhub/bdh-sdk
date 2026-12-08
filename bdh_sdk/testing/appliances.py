@@ -22,7 +22,7 @@ Use it with :func:`install_fake_appliances`::
 
     with install_fake_appliances(app_id="petkit") as hub:
         hub.add("feeder", "pet_feeder/1", local_id="d1")
-        hub.serve(petkit.connector.execute)
+        hub.serve(petkit.connector.write.execute)
         res = ap.client.command("feeder", "feed", 1, hub.ticket("feeder", "feed", 1))
 """
 import asyncio
