@@ -1,7 +1,13 @@
 /* On-screen keyboard for the hub's own wall display.
  *
- * Only runs on the hub screen: a wide touch-only device (coarse pointer, no
- * hover). Override with localStorage 'hub-kb' = 'on' | 'off'.
+ * Runs in the BDH Display kiosk (the app puts window.BDHDisplay in every
+ * frame, app iframes included) at any width, and on other wide touch-only
+ * devices (coarse pointer, no hover). Override with localStorage 'hub-kb' =
+ * 'on' | 'off'. Wherever it runs, Android's own keyboard is kept away by
+ * inputmode="none" on each field it covers, set before the field takes focus.
+ *
+ * The hub (hub/static/hub/keyboard.js) and bdh-sdk
+ * (bdh_sdk/runtime/static/bdh/keyboard.js) ship the same file: change both.
  */
 (function () {
     'use strict';
@@ -11,6 +17,7 @@
         try { pref = localStorage.getItem('hub-kb'); } catch (e) { /* private mode */ }
         if (pref === 'on') return true;
         if (pref === 'off') return false;
+        if ('BDHDisplay' in window) return true;
         const mq = (q) => window.matchMedia && window.matchMedia(q).matches;
         return window.innerWidth >= 1280 && mq('(any-pointer: coarse)') && !mq('(any-hover: hover)');
     }
@@ -31,9 +38,22 @@
         return TYPES.includes((el.dataset.kbType || el.getAttribute('type') || 'text').toLowerCase());
     }
 
+    // A digits-only pattern: [0-9]{4,8}, \d{6}, \d+ ...
+    const DIGITS = /^(\[0-9\]|\\d)(\{\d+(,\d*)?\}|[+*])?$/;
+
     function kind(el) {
-        const t = (el.dataset.kbType || el.getAttribute('type') || 'text').toLowerCase();
+        if (el.dataset.kbType) {
+            const k = el.dataset.kbType.toLowerCase();
+            return k === 'number' || k === 'tel' ? 'num' : k;
+        }
+        const t = (el.getAttribute('type') || 'text').toLowerCase();
         if (t === 'number' || t === 'tel') return 'num';
+        // inputmode="numeric" gets the number pad only on a field that takes digits
+        // alone (one-time codes, PINs); MM-DD or h:mm fields need the full keyboard.
+        const im = (el.hasAttribute('data-kb-im') ? el.getAttribute('data-kb-im') : el.getAttribute('inputmode')) || '';
+        if (t === 'text' && im.toLowerCase() === 'numeric' &&
+            ((el.getAttribute('autocomplete') || '').toLowerCase() === 'one-time-code' ||
+             DIGITS.test(el.getAttribute('pattern') || ''))) return 'num';
         return t;
     }
 
@@ -62,7 +82,12 @@
         return list[list.indexOf(el) + 1] || null;
     }
 
+    // A one-paragraph field (a bdh-sdk "text" setting, textarea[data-bdh-text]) takes no
+    // line breaks, so its Enter key moves on like a one-line field's, but never submits.
+    function paragraph(el) { return el.tagName === 'TEXTAREA' && el.hasAttribute('data-bdh-text'); }
+
     function enterLabel(el) {
+        if (paragraph(el)) return nextField(el) ? 'Next' : 'Done';
         if (el.tagName === 'TEXTAREA') return '↵';
         if (nextField(el)) return 'Next';
         const btn = el.form && el.form.querySelector('button[type=submit], input[type=submit], button:not([type])');
@@ -86,6 +111,18 @@
 
     function changed(el) {
         el.dispatchEvent(new Event('input', { bubbles: true }));
+        syncGo();
+    }
+
+    // A field the page marks aria-invalid="true" can't be entered: its Enter key is off.
+    function blocked(el) { return !!el && el.getAttribute('aria-invalid') === 'true'; }
+    function syncGo() {
+        if (!keys) return;
+        const off = blocked(field);
+        keys.querySelectorAll('.hub-kb-key.go').forEach((k) => {
+            k.classList.toggle('is-off', off);
+            k.setAttribute('aria-disabled', off ? 'true' : 'false');
+        });
     }
 
     function insert(text) {
@@ -120,10 +157,26 @@
     function enter() {
         const el = field;
         if (!el) return;
-        if (el.tagName === 'TEXTAREA') { insert('\n'); return; }
+        const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+        if (paragraph(el)) {
+            const next = nextField(el);
+            if (next) { next.focus(); open(next); return; }
+            close();
+            el.blur();
+            return;
+        }
+        if (el.tagName === 'TEXTAREA') {
+            // Ask first, as a hardware key would: a field that cancels the
+            // keydown (one-paragraph "text" settings) gets nothing, and its
+            // selection is left alone.
+            const go = el.dispatchEvent(new KeyboardEvent('keydown', opts));
+            if (go) insert('\n');
+            el.dispatchEvent(new KeyboardEvent('keyup', opts));
+            return;
+        }
+        if (blocked(el)) return;
         const next = nextField(el);
         if (next) { next.focus(); open(next); return; }
-        const opts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
         const ok = el.dispatchEvent(new KeyboardEvent('keydown', opts));
         el.dispatchEvent(new KeyboardEvent('keyup', opts));
         const form = el.form;
@@ -195,6 +248,7 @@
         if (email) bottom.push(key('fn w15', '.com', 'ch', '.com'));
         bottom.push(key('go w2', enterLabel(field), 'enter'));
         keys.appendChild(row(bottom));
+        syncGo();
     }
 
     function build() {
@@ -326,21 +380,49 @@
         });
     }
 
+    // Set by the first tap in this frame. A field focused by script before then
+    // (autofocus on load) gets no keyboard; after it, it opens like a tapped one.
+    let tapped = false;
+
     document.addEventListener('pointerdown', (e) => {
+        tapped = true;
         if (kb && kb.contains(e.target)) return;
         const el = e.target.closest && e.target.closest('input, textarea');
         if (el && eligible(el)) {
             suppressNative(el);
             open(el);
         } else if (field) {
-            close();
+            closeAfterTap(field);
         }
     }, true);
 
-    // Moving focus between fields (e.g. a page's own Tab handling) while open.
+    // A tap outside closes the keyboard once the tap has landed (its click), not
+    // as the finger goes down: closing gives the page its room back and moves
+    // things (the home screen's edit bar sits just above the keyboard), and the
+    // click would then land on whatever moved under the finger.
+    function closeAfterTap(was) {
+        let t = 0;
+        function done() {
+            clearTimeout(t);
+            window.removeEventListener('click', done, true);
+            window.removeEventListener('pointercancel', done, true);
+            if (field === was) close();
+        }
+        window.addEventListener('click', done, true);
+        window.addEventListener('pointercancel', done, true);
+        t = setTimeout(done, 800);
+    }
+
+    // Every way into a field (script focus(), autofocus, a label, Tab) passes
+    // here. Blink fires focusin before it decides whether to raise Android's
+    // keyboard, so inputmode="none" set now keeps it down even on a field the
+    // page has only just added, before the MutationObserver has seen it.
     document.addEventListener('focusin', (e) => {
-        if (field && e.target !== field && eligible(e.target)) open(e.target);
-    });
+        const el = e.target;
+        if (!eligible(el)) return;
+        suppressNative(el);
+        if (el !== field && (field || tapped)) open(el);
+    }, true);
 
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape' && field) close();
@@ -358,5 +440,5 @@
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
     else init();
 
-    window.hubKeyboard = { open, close, isOpen: () => !!field };
+    window.hubKeyboard = { open, close, isOpen: () => !!field, refresh: syncGo };
 })();

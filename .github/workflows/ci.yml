@@ -89,11 +89,11 @@ jobs:
       - name: textsetting.js parses as ES5 (kiosk WebView)
         run: npx --yes acorn@8 --ecma5 --silent bdh_sdk/runtime/static/bdh/textsetting.js
 
-      - name: Run hold button and text setting browser tests
+      - name: Run hold button, keyboard and text setting browser tests
         run: |
           python -m pip install playwright==${{ matrix.playwright }}
           python -m playwright install --with-deps chromium
-          python -m unittest tests.test_hold -v
+          python -m unittest tests.test_hold tests.test_keyboard -v
           python -m pip install -e .
           python -m unittest tests.test_text_setting -v
 
