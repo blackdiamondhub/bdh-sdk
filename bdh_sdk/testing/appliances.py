@@ -27,6 +27,7 @@ Use it with :func:`install_fake_appliances`::
 """
 import asyncio
 import contextlib
+import hashlib
 import itertools
 import json
 import logging
@@ -78,7 +79,12 @@ class FakeAppliances:
     the next execute answers), :attr:`unreachable` (every op fails as a
     refused connection), :attr:`faults` (``"before"``/``"after"`` entries: the
     next ``command`` fails before or after the hub took it) and
-    :attr:`on_preflight` (runs before the preflight checks; a barrier).
+    :attr:`on_preflight` (runs before the preflight checks; a barrier),
+    :attr:`paused` (control is paused: new commands are refused ``paused`` to a
+    caller that sent ``reasons`` 2 or more, ``writes_disabled`` to older ones)
+    and :attr:`legacy_preflight` (answer ``ok`` without ``authority``, as a hub
+    without the permit-time authority check does). :meth:`change_authority`
+    moves an appliance's admitted authority without a new epoch.
     """
 
     app_from_token = True
@@ -93,6 +99,8 @@ class FakeAppliances:
         self.unreachable = False
         self.faults = []
         self.on_preflight = None
+        self.paused = False
+        self.legacy_preflight = False
         self.caller = None  # act as another install for connector ops (wrong-caller tests)
         # The pre-S16 rule, for the harness's negative control only: drop evidence before the ack.
         self.evidence_after_ack_only = False
@@ -140,7 +148,7 @@ class FakeAppliances:
                 "descriptor": check_descriptor(c, descriptor) if descriptor else {},
                 "connector": connector or self.app_id, "binding_gen": 1, "auth_epoch": 0,
                 "guest_shared": guest_shared, "guests_can": set(guests_can), "sensitivity": sensitivity,
-                "history": [],
+                "history": [], "authority": _authority(contract, 0),
             }
         return ref
 
@@ -158,6 +166,13 @@ class FakeAppliances:
         """A change that could narrow who may command ``key`` (S15.1)."""
         with self._lock:
             self.appliances[key]["auth_epoch"] += 1
+
+    def change_authority(self, key):
+        """The admitted authority of ``key`` changes under the same contract id and epoch (a widened
+        extension approved, say): commands accepted before it no longer get a permit."""
+        with self._lock:
+            a = self.appliances[key]
+            a["authority"] = _authority(a["contract"], a["authority"])
 
     def rebind(self, key, connector=None):
         """Rebind ``key`` (a new binding generation; optionally to another app)."""
@@ -300,7 +315,7 @@ class FakeAppliances:
         return True
 
     def preflight(self, app_id, payload, timeout=None):
-        """S15.4 plus the S4 write permit: ``{"ok": True}`` or ``{"ok": False, "reason"}``."""
+        """S15.4 plus the S4 write permit: ``{"ok": True, "authority"}`` or ``{"ok": False, "reason"}``."""
         self._up()
         if self.on_preflight is not None:
             self.on_preflight(payload)
@@ -324,11 +339,13 @@ class FakeAppliances:
             return {"ok": False, "reason": "stale_attempt"}
         if self.now() >= rec["send_by"]:
             return {"ok": False, "reason": "deadline"}
+        if a["authority"] != rec["authority"]:
+            return {"ok": False, "reason": "authority_changed"}
         if rec["permit"] is not None:
             return {"ok": False, "reason": "already_permitted"}
         rec["permit"] = att["id"]
         att["permitted_at"] = self.now()
-        return {"ok": True}
+        return {"ok": True} if self.legacy_preflight else {"ok": True, "authority": rec["authority"]}
 
     # -- consumer ops ------------------------------------------------------------------------------
 
@@ -442,6 +459,8 @@ class FakeAppliances:
                     # The recorded outcome, marked as a replay of this request_id (client.command
                     # trusts a refusal after a maybe-sent attempt only with this marker).
                     return {**self._result(self.commands[seen[1]]), "replayed": True, "request_id": request_id}
+            if self.paused:
+                return self._refused("paused" if _reasons(p) >= 2 else "writes_disabled")
             try:
                 rec = self._accept(p, via, confirmation)
             except CommandError as exc:
@@ -508,7 +527,7 @@ class FakeAppliances:
             "request_id": p.get("request_id"), "correlation_id": p.get("correlation_id"),
             "issued_at": now, "send_by": send_by,
             "observe_by": send_by + ctl.observe["within"] if ctl.observe else None,
-            "binding_gen": a["binding_gen"], "auth_epoch": a["auth_epoch"],
+            "binding_gen": a["binding_gen"], "auth_epoch": a["auth_epoch"], "authority": a["authority"],
             "state": "accepted", "reason": None, "at": now, "value_observed": None,
             "history": ["accepted"], "attempts": [], "current": None, "permit": None, "app": self.app_id,
         }
@@ -599,7 +618,8 @@ class FakeAppliances:
                 control=rec["control"], value=rec["value"], principal_class=rec["principal"], via=rec["via"],
                 issued_at=rec["issued_at"], send_by=rec["send_by"], binding_gen=rec["binding_gen"],
                 auth_epoch=rec["auth_epoch"], correlation_id=rec["correlation_id"],
-                request_id=rec["request_id"], confirmation=rec["confirmation"], observe_by=rec["observe_by"])
+                request_id=rec["request_id"], confirmation=rec["confirmation"], observe_by=rec["observe_by"],
+                authority=rec["authority"])
 
     def ack(self, attempt_id, answer):
         """The connector's execute answer for ``attempt_id`` (None: the ack was lost); the result."""
@@ -854,6 +874,16 @@ def run_seam_vector(section, case):
         first = next((i for i, s in enumerate(h) if s in FINAL), None)
         got["never_after_final"] = first is None or first == len(h) - 1
     return got
+
+
+def _authority(contract, salt):
+    """A fake admitted-authority digest (the hub's is over the effective contract it admitted)."""
+    return hashlib.sha256(f"{contract}|{salt}".encode()).hexdigest()
+
+
+def _reasons(payload):
+    level = payload.get("reasons", 1)
+    return level if isinstance(level, int) and not isinstance(level, bool) and level > 0 else 1
 
 
 def _preflight_outcome(answer):

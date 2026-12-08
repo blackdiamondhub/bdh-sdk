@@ -115,6 +115,7 @@ __all__ = [
     "PROBLEM",
     "READINESS",
     "REASONS",
+    "REASONS_LEVEL",
     "REASON_WORDS",
     "RESERVED_SOURCES",
     "SENSOR_KINDS",
@@ -967,11 +968,14 @@ LINK_REASONS = (
     "no_connector", "connector_changed", "stale_attempt", "not_bound", "hub_unreachable",
     "not_admitted", "source_unavailable", "not_ready", "deadline", "handoff_timeout",
     "send_error", "invalid_translation", "fence_mismatch", "already_permitted",
-    "offline", "busy", "device_refused",
+    "offline", "busy", "device_refused", "paused",
 )
 FAILED_REASONS = ("not_applied", "superseded")
 #: The closed S2 reason enum.
 REASONS = POLICY_REASONS + LINK_REASONS + FAILED_REASONS
+#: The reason set this SDK reads (sent as ``reasons`` on consumer ops): 2 adds ``paused``. A hub sends
+#: ``paused`` only to a caller that said 2; anyone else hears ``writes_disabled``.
+REASONS_LEVEL = 2
 #: The reasons a connector's ``execute`` (and :func:`preflight`) may answer with (S4, S15.4).
 CONNECTOR_REASONS = (
     "offline", "busy", "device_refused", "invalid_value", "deadline", "connector_changed",
@@ -996,6 +1000,7 @@ REASON_WORDS = {
     "cap_reached": "Limit reached for now.",
     "control_not_approved": "An admin hasn't allowed this control yet.",
     "writes_disabled": "Control is off for this hub.",
+    "paused": "Control is paused for now. Try again later.",
     "local_override": "Someone changed it on the device.",
     "request_id_reused": "A different change was already sent.",
     "authority_changed": "Who can change it was updated just now.",
@@ -1039,6 +1044,11 @@ def _canon(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
+#: The hub's admitted-authority digest (S15.4 seam 2): the effective contract the command was accepted
+#: under, echoed by preflight's ok answer.
+_AUTHORITY_RE = re.compile(r"[0-9a-f]{64}")
+
+
 @dataclass(frozen=True)
 class Command:
     """One attempt of a hub command as the connector's ``execute`` gets it (seam S2/S4 envelope)."""
@@ -1059,6 +1069,7 @@ class Command:
     request_id: str | None = None
     confirmation: str | None = None
     observe_by: float | None = None
+    authority: str | None = None
     seam: int = 1
 
     def __post_init__(self):
@@ -1087,6 +1098,9 @@ class Command:
         object.__setattr__(self, "observe_by", _time("observe_by", self.observe_by, optional=True))
         _gen("binding_gen", self.binding_gen)
         _gen("auth_epoch", self.auth_epoch)
+        if self.authority is not None and not (isinstance(self.authority, str)
+                                               and _AUTHORITY_RE.fullmatch(self.authority)):
+            raise ValueError("command authority must be a hex SHA-256")
 
     @property
     def payload_digest(self):
@@ -1101,7 +1115,7 @@ class Command:
 
     _FIELDS = ("command_id", "attempt_id", "request_id", "correlation_id", "key", "contract", "control",
                "value", "principal_class", "via", "confirmation", "issued_at", "send_by", "observe_by",
-               "binding_gen", "auth_epoch")
+               "binding_gen", "auth_epoch", "authority")
 
     def to_dict(self):
         return {"seam": self.seam, **{k: getattr(self, k) for k in self._FIELDS}}
@@ -1312,11 +1326,14 @@ class MemoryAppliancesBackend:
 
     def preflight(self, app_id, payload, timeout):
         self._keep("preflight", app_id, payload)
-        return {"ok": True}
+        return {"ok": True, "authority": MEMORY_AUTHORITY}
 
     def consumer(self, op, payload):
         raise RuntimeError(f"appliances.{op} needs a hub; in tests use bdh_sdk.testing.install_fake_appliances()")
 
+
+#: The authority the memory backend's preflight answers with (it knows no contracts).
+MEMORY_AUTHORITY = "0" * 64
 
 _backend = MemoryAppliancesBackend()
 
@@ -1524,8 +1541,10 @@ def preflight(command):
             client.feed(feeder.id, cmd.value)                  # the single write
             return ap.Accepted()
 
-    It fails closed: a hub error or no answer within 1 s is
-    ``Refused("hub_unreachable")``, and a send-by time that passes while it
+    It fails closed: a hub error, no answer within 1 s, or an ok without the
+    hub's ``authority`` (a hub without the permit-time authority check) is
+    ``Refused("hub_unreachable")``; an ``authority`` other than the command's is
+    ``Refused("authority_changed")``, and a send-by time that passes while it
     waits (for the hub, or to record the permit) is ``Refused("deadline")``. It may be called once per ``execute``;
     a second call raises (one write per dispatch).
     """
@@ -1555,6 +1574,13 @@ def preflight(command):
             log.warning("appliances.preflight answered an unknown reason %r; refusing", reason)
             reason = "hub_unreachable"
         return refuse(reason)
+    authority = res.get("authority")
+    if not isinstance(authority, str) or not _AUTHORITY_RE.fullmatch(authority):
+        # A hub without the authority check at the permit (one rolled back past it): fail closed.
+        log.warning("appliances.preflight: the hub's ok carried no authority; refusing the write")
+        return refuse("hub_unreachable", "The hub didn't confirm the command's authority.")
+    if command.authority is not None and authority != command.authority:
+        return refuse("authority_changed", "What the connector may do changed since the command was sent.")
     if scope.on_permit is not None:
         try:
             refused = scope.on_permit()
@@ -1709,7 +1735,7 @@ class _Client:
           the appliance's next reading settles it.
         """
         payload = {"key": _name("appliance key", key, _KEY_RE), "control": _name("control", control),
-                   "value": value, "ticket": ticket,
+                   "value": value, "ticket": ticket, "reasons": REASONS_LEVEL,
                    "request_id": _id("request_id", request_id) if request_id is not None
                    else "sdk-" + uuid.uuid4().hex}
         if correlation_id is not None:
@@ -1752,7 +1778,8 @@ class _Client:
 
     def status(self, command_id):
         """The :class:`CommandResult` of a command this install submitted."""
-        return CommandResult.from_dict(self._call("command_status", {"id": _id("command id", command_id)}))
+        return CommandResult.from_dict(self._call("command_status", {"id": _id("command id", command_id),
+                                                                    "reasons": REASONS_LEVEL}))
 
     def wait(self, command_id, timeout=30.0):
         """Wait up to ``timeout`` seconds for a final state; the latest :class:`CommandResult`."""
@@ -1775,12 +1802,23 @@ class _Client:
         return res.get("next_allowed_at")
 
     def open_commands(self, key, ticket=None):
-        """This install's open (or just-finished) commands on ``key`` as :class:`CommandResult` objects."""
-        payload = {"key": _name("appliance key", key, _KEY_RE)}
+        """This install's open (or just-finished) commands on ``key`` as :class:`CommandResult` objects.
+
+        Tolerant: a row this SDK can't read (a reason from a newer hub, say) is
+        left out and logged, so one row never hides the rest.
+        """
+        payload = {"key": _name("appliance key", key, _KEY_RE), "reasons": REASONS_LEVEL}
         if ticket is not None:
             payload["ticket"] = ticket
         res = self._call("open_commands", payload) or {}
-        return [CommandResult.from_dict(c) for c in res.get("commands", [])]
+        rows = res.get("commands", []) if isinstance(res, dict) else []
+        out = []
+        for row in rows if isinstance(rows, list) else []:
+            try:
+                out.append(CommandResult.from_dict(row))
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                log.warning("appliances.open_commands: left out a row this SDK can't read (%s)", exc)
+        return out
 
 
 #: The consumer client (seam S6).
