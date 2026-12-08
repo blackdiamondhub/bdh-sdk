@@ -115,6 +115,27 @@ class ConnectorSplitTests(unittest.TestCase):
             "lamp/views.py": "from .connector import worker\n",
         }), [("lamp/views.py", 1)])
 
+    def test_only_the_plugin_may_import_the_contract(self):
+        """plugin.py declares the extensions (PluginSpec(extensions=...)); nothing else outside connector/."""
+        self.assertEqual(self.check({
+            "lamp/connector/contract.py": "import re\nfrom bdh_sdk.appliances import Extension\n",
+            "lamp/plugin.py": "from .connector.contract import LAMP\nfrom lamp.connector import contract\n"
+                              "from .connector import worker\n",                               # 3
+            "lamp/views.py": "from .connector.contract import LAMP\n",                        # 1
+            "lamp/apps.py": "from .connector.contract import LAMP\n",                         # 1
+        }), [("lamp/apps.py", 1), ("lamp/plugin.py", 3), ("lamp/views.py", 1)])
+
+    def test_the_contract_imports_only_the_standard_library_and_the_sdk(self):
+        """The hub imports plugin.py, so the contract must not drag in the vendor client or its libraries."""
+        self.assertEqual(self.check({
+            "lamp/connector/contract.py": "import re\nimport json, typing\nfrom bdh_sdk import appliances\n"
+                                          "import aiohttp\n"              # 4
+                                          "from . import client\n"        # 5
+                                          "from .client import json\n"    # 6
+                                          "import lamp.views\n",          # 7
+            "lamp/views.py": "",
+        }), [("lamp/connector/contract.py", n) for n in range(4, 8)])
+
     def test_connector_importing_django_or_the_ui_half_fails(self):
         self.assertEqual(self.check({
             "lamp/views.py": "",

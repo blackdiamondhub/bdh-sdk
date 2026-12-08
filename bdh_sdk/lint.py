@@ -21,8 +21,11 @@ the only code that talks to the vendor, and it runs without Django.
 ``connector/`` imports no ``django`` and nothing of the app outside
 ``connector/``; the rest of the app imports only ``<app>.connector.reads``
 from it (a read-only facade), never the client or ``execute``. The one
-exception is ``<app>/apps.py``, which may import ``<app>.connector.worker``
-to start the connector's background work. Tests are not checked.
+exceptions: ``<app>/apps.py`` may import ``<app>.connector.worker`` to start
+the connector's background work, and ``<app>/plugin.py`` may import
+``<app>.connector.contract`` to declare the app's contract extensions. The
+hub imports ``plugin.py``, so ``connector/contract.py`` imports only the
+standard library and ``bdh_sdk``. Tests are not checked.
 """
 
 import ast
@@ -105,6 +108,12 @@ def _within(name, prefix):
 
 def _connector_problem(module, name, from_base, pkg):
     conn = pkg + ".connector"
+    if module == conn + ".contract":
+        top = name.split(".")[0]
+        if top != "bdh_sdk" and top not in sys.stdlib_module_names:
+            return (f"connector/contract.py imports {name}; plugin.py imports it on the hub, "
+                    "so it may use only the standard library and bdh_sdk")
+        return None
     if _within(module, conn):
         if _within(name, "django"):
             return f"connector/ imports {name}; the connector runs without Django"
@@ -113,6 +122,8 @@ def _connector_problem(module, name, from_base, pkg):
         return None
     if module == pkg + ".apps" and _within(name, conn + ".worker"):
         return None  # the AppConfig starts the connector's background work, and nothing else
+    if module == pkg + ".plugin" and _within(name, conn + ".contract"):
+        return None  # the PluginSpec declares the connector's contract extensions
     if _within(name, conn) and not _within(name, conn + ".reads") and not (from_base and name == conn):
         return f"imports {name}; outside connector/ use only {conn}.reads"
     return None
