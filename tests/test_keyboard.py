@@ -165,6 +165,38 @@ class KeyboardBrowserTests(unittest.TestCase):
         self.page.click(".hub-kb-key[data-c='a']")
         self.assertEqual(self.js("document.getElementById('first').value"), "a")
 
+    def test_submit_stays_above_the_keyboard(self):
+        # PR BlackDiamondHub#563: on the 1920x1080 wall screen our keyboard opened
+        # over the sign-in page's Sign in button.
+        for height in (1080, 800, 720):
+            with self.subTest(height=height):
+                self.load(width=1920)
+                self.page.set_viewport_size({"width": 1920, "height": height})
+                self.js("""() => {
+                    document.body.style.margin = '0';
+                    document.getElementById('blank').style.height = (innerHeight - 160) + 'px';
+                    document.getElementById('slot').insertAdjacentHTML('beforeend',
+                        '<input id="pw" type="password" name="pw" style="display:block;height:48px">');
+                    document.querySelector('button[type=submit]').style.cssText = 'display:block;height:50px';
+                    document.getElementById('form').onsubmit = () => { window.sent = true; return false; };
+                }""")
+                self.page.click("#first")
+                self.page.wait_for_function("""() => {
+                    const kb = document.querySelector('.hub-kb.open');
+                    return kb && Math.abs(kb.getBoundingClientRect().top - (innerHeight - kb.offsetHeight)) < 1;
+                }""")
+                self.page.wait_for_timeout(700)  # the smooth scroll
+                got = self.js("""() => {
+                    const b = document.querySelector('button[type=submit]').getBoundingClientRect();
+                    const top = document.querySelector('.hub-kb').getBoundingClientRect().top;
+                    const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+                    const f = document.getElementById('first').getBoundingClientRect();
+                    return [b.bottom <= top, !!hit && hit.closest('button[type=submit]') !== null, f.top >= 0];
+                }""")
+                self.assertEqual(got, [True, True, True])
+                self.page.click("button[type=submit]")
+                self.assertTrue(self.js("window.sent === true"))
+
     def test_number_pad_only_for_digits_only_fields(self):
         self.load()
         self.tap_blank()
