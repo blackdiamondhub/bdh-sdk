@@ -334,6 +334,7 @@ class ExecuteHarnessTests(unittest.TestCase):
         self.assertEqual(self.harness.sent[0][2], {"result": "uncertain"})
         # No permit, so its report is no evidence (§13.3): it never settles from it and times out.
         self.assertNotEqual(self.hub.status(cid).state, "observed")
+        self.hub.advance(60)
         self.assertEqual(self.hub.status(cid).state, "timed_out")
 
     def test_refused_after_the_permit_is_uncertain(self):

@@ -846,7 +846,9 @@ def run_seam_vector(section, case):
         elif "report" in step:
             cmd = attempts.get(step["report"]) if step["report"] else None
             _, att = hub._attempt(cmd.attempt_id) if cmd else (None, None)
-            at = (att["claimed_at"] if att else hub.now()) + step.get("at", 0.1)
+            # Sampled ``at`` seconds after the permit (or the claim, for an attempt that never got one).
+            base = (att.get("permitted_at") or att["claimed_at"]) if att else hub.now()
+            at = base + step.get("at", 0.1)
             # A 0.67 envelope: the vector's time is when the vendor sampled the values (§13.3).
             payload = {"key": step.get("key", "dev"), "values": step["values"], "observed_at": at,
                        "report_sample_time": True, "sampled_at": at}
