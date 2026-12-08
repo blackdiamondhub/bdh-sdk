@@ -162,6 +162,15 @@ class MemoryBackendTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ap.report("hp1", {"online": True}, source=bad)
 
+    def test_water_heater_charge_is_optional_tank_temp_is_not(self):
+        wh = ap.get_type("water_heater/1")
+        self.assertEqual(wh.required, ("online", "mode", "upper_tank_temp"))
+        self.assertFalse(wh.sensors["hot_water_pct"].required)
+        # a heater with no charge reading still reports; a bad charge value is still refused
+        ap.Decoded({"online": True, "mode": "eco", "upper_tank_temp": 50.0}).check("water_heater/1")
+        with self.assertRaises(ValueError):
+            ap.Decoded({"hot_water_pct": "full"}).check("water_heater/1")
+
     def test_heat_pump_type(self):
         hp = ap.get_type("heat_pump/1")
         self.assertEqual(hp.required, ("online", "working_mode", "operation"))

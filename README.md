@@ -570,7 +570,7 @@ def decode(appliance, snapshot):
   makes the verdict `unknown`.
 - An `ApplianceType` lists its sensors (`SensorDef(kind, unit, required)`,
   kinds `bool`, `num`, `str`, `list` of strings). `water_heater/1` requires
-  `online`, `mode`, `hot_water_pct` and `upper_tank_temp`; `heat_pump/1`
+  `online`, `mode` and `upper_tank_temp` (`hot_water_pct` is optional); `heat_pump/1`
   requires `online`, `working_mode` and `operation` (plus compressor, water
   temperatures, setpoint, power, heat out, COP, flow, fan, EEV, defrost and
   `fault_codes`). `Decoded.values`

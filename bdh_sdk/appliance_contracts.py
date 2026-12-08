@@ -598,7 +598,8 @@ BASE = {c.id: c for c in (
     Contract("water_heater/1", "Water heater", rate={"appliance_cap": "20/h"}, sensors={
         "online": SensorDef(BOOL, required=True),
         "mode": SensorDef(STR, required=True),
-        "hot_water_pct": SensorDef(NUM, "%", required=True),
+        # Optional (seam erratum 2): not every heater reports a charge; the tank temperature is the floor.
+        "hot_water_pct": SensorDef(NUM, "%"),
         "upper_tank_temp": SensorDef(NUM, _C, required=True),
         "lower_tank_temp": SensorDef(NUM, _C),
         "ambient_temp": SensorDef(NUM, _C),

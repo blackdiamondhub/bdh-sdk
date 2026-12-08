@@ -6,6 +6,7 @@ status: final
 owners: M5 (S1, S4, S12, S14, S15, S16), M3 (S2, S3, S5–S11, S13)
 co-signed: M3 engineer (1501388e) and M5 engineer, 2026-12-06, on sha256 bbe748a94009efbe2ea7cab1ec754e29a8bfd1135d2497159ed10ee05317b5f8 (commit db02cee); only this header changed since
 erratum 1: S1 water_heater/1 setpoint has no step and a 0.5 °C tolerance (was half_step), approved by the lead 2026-12-06; co-signed by M3 and M5 (sha256 f8471b11a8b440315071f65d7aef4a2fb3b82944f21e041a46772bdc0046fe83)
+erratum 2: S1 water_heater/1 hot_water_pct is optional (was required); upper_tank_temp stays required. Pre-stable and Rheem is the only producer; requested by M8, approved by the lead 2026-12-07
 ```
 
 This is the contract between the hub's appliance command pipeline, connector apps and consumer apps.
