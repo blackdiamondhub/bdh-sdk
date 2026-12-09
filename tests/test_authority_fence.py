@@ -43,7 +43,7 @@ class AuthorityFenceTests(unittest.TestCase):
 
     def command(self):
         return self.hub._op_command({"key": "lamp1", "control": "power", "value": True,
-                                     "ticket": self.hub.ticket("lamp1", "power", True)})["command_id"]
+                                     "ticket": self.hub.ticket("lamp1", "power", True), "vid": self.hub.vid()})["command_id"]
 
     def test_ok_with_the_commands_authority_writes_once(self):
         # Also the negative control for the two refusals below: the same rig writes when the fence holds.
@@ -133,7 +133,7 @@ class PausedReasonTests(unittest.TestCase):
         # Negative control: without reasons:2 the same pause is the old reason.
         self.hub.paused = True
         out = self.hub.consumer("command", {"key": "lamp1", "control": "power", "value": True,
-                                            "ticket": self.hub.ticket("lamp1", "power", True)})
+                                            "ticket": self.hub.ticket("lamp1", "power", True), "vid": self.hub.vid()})
         self.assertEqual(out["reason"], "writes_disabled")
 
     def test_every_consumer_op_says_reasons_2(self):

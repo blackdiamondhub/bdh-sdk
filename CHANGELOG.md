@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.67.0b1
+
+Appliances: the hub execute path (M5 H2) and the M8 visitor-id gate. Ship to apps only
+on a hub that runs H2 (BlackDiamondHub #568 or later).
+
+- **Results:** a new execute result `Confirmed` (wire `"confirmed"`, "the vendor's API
+  positively confirmed this write"). A connector returning it declares
+  `execute_results: 2` on every preflight; the hub takes it only for a control with
+  `observe=None` (class C) from the permit holder, otherwise it counts as `Accepted`.
+  `confirmed` is a new final state (`STATES`, `FINAL_STATES`); a reader at
+  `reasons: 1` sees it as a final `dispatched` ("Sent").
+- **Reasons:** `paused` (control paused for maintenance) in `LINK_REASONS` and
+  `REASON_WORDS`. `command`, `command_status` and `open_commands` send `reasons: 2`.
+- **Authority fence:** `preflight` refuses a permit without the hub's authority
+  (`hub_unreachable`) or with a different one (`authority_changed`).
+- **`report(..., sampled_at=)`:** the time the vendor value was sampled. On a 0.67 hub a
+  report without it isn't evidence that settles a command (§13.3).
+- **`ControlDef.observe` is required** (breaking for contracts that omit it): `None` for
+  a control with no sensor, else a dict. A control without the key is refused, so
+  nothing becomes "no sensor" by omission. `ControlDef.settle_class` gives the §13.1
+  class (`SETTLE_VALUE_MATCH` "A", `SETTLE_ATTEMPT_BOUND` "B", `SETTLE_NO_SENSOR` "C").
+- **Tickets carry the visitor id:** `ap.ticket(request)` returns an `ap.Ticket` (a `str`)
+  with `.vid`, from the hub's signed identity (`request.bdh_visitor_id`, new).
+  `client.command` (and the reads that take a ticket) send it as `vid`; pass
+  `vid=` for a plain-string ticket. Hubs with the M8 gate answer a page ticket without
+  its session's vid `bad_ticket`, so apps must be rebuilt on 0.67 before it ships.
+- **`FakeAppliances`:** settles like the hub (`confirmed`, final `dispatched`, sample
+  times, frozen settle class and observe rule per command), and requires the vid
+  (`require_vid`; `vid(session)`, `ticket_vid(ticket)`). `confirm()` and the seam
+  vectors send it. It checks the credential and vid before a request id's receipt
+  and replays a receipt only to the caller that made it, as the hub does.
+- **Rollout (lead ruling):** the bdh-supervisor runtime pin to 0.67 stays held. The
+  Gemstone and PetKit betas must pass `sampled_at` (Gemstone's power settle, PetKit's
+  correlated "Fed") before any runtime-only rebuild. The hub's vid gate merges only
+  after SDK 0.67.0 final **and** stable Gemstone and PetKit images built on it are
+  installed at both sites.
+
 ## 0.66.0b4
 
 - **Appliances, `generator/1`:** a new base type for standby generators,

@@ -23,7 +23,8 @@ A signature is good once: the app remembers nonces for the
 
 :class:`IdentityMiddleware` checks the signature and sets ``request.user``
 to a :class:`HubUser` (or :data:`ANONYMOUS`) and ``request.bdh_mode`` /
-``request.bdh_stay_key``. Requests with a bad or stale signature get 403, so
+``request.bdh_stay_key`` (and ``request.bdh_visitor_id``, the hub's per-session
+visitor id, "" when absent). Requests with a bad or stale signature get 403, so
 an app port reached directly (not through the hub) serves nothing.
 """
 import base64
@@ -253,4 +254,8 @@ class IdentityMiddleware:
         request.bdh_mode = str(identity.get("mode") or "guest")
         request.bdh_stay_key = str(identity.get("stay") or "")
         request.bdh_hub_origin = str(identity.get("o") or "")
+        # The hub's per-session visitor id (M8 §2.1). ``ap.ticket(request)`` carries it so
+        # ``client.command`` can prove the ticket and the request came from the same visitor.
+        vid = identity.get("vid")
+        request.bdh_visitor_id = vid if isinstance(vid, str) else ""
         return self.get_response(request)

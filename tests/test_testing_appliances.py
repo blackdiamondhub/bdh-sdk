@@ -310,7 +310,7 @@ class ExecuteHarnessTests(unittest.TestCase):
 
     def command(self, value=True):
         return self.hub._op_command({"key": "lamp1", "control": "power", "value": value,
-                                     "ticket": self.hub.ticket("lamp1", "power", value)})["command_id"]
+                                     "ticket": self.hub.ticket("lamp1", "power", value), "vid": self.hub.vid()})["command_id"]
 
     def test_happy_path_is_observed_with_one_write(self):
         cid = self.command()
@@ -504,7 +504,7 @@ class SendByAtEveryWaitTests(unittest.TestCase):
 
     def _run(self, point):
         cid = self.hub._op_command({"key": "lamp1", "control": "power", "value": True,
-                                    "ticket": self.hub.ticket("lamp1", "power", True)})["command_id"]
+                                    "ticket": self.hub.ticket("lamp1", "power", True), "vid": self.hub.vid()})["command_id"]
         cmd = self.hub.begin(cid)
         fired = []
 

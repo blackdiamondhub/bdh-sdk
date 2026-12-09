@@ -40,7 +40,8 @@ import uuid
 from pathlib import Path
 
 from .. import appliances as ap
-from ..appliance_contracts import CommandError, check_command, check_descriptor, parse_rate, value_digest
+from ..appliance_contracts import (SETTLE_NO_SENSOR, CommandError, check_command, check_descriptor, parse_rate,
+                                   value_digest)
 
 __all__ = ["ExecuteHarness", "FakeAppliances", "FakeHubError", "VendorDouble", "install_fake_appliances",
            "load_seam_vectors", "run_seam_vector"]
@@ -102,6 +103,8 @@ class FakeAppliances:
         self.faults = []
         self.on_preflight = None
         self.paused = False
+        # M8 §2.1: a page ticket stands only with its session's vid. False emulates a hub before the gate.
+        self.require_vid = True
         self.legacy_preflight = False
         self.caller = None  # act as another install for connector ops (wrong-caller tests)
         # The pre-S16 rule, for the harness's negative control only: drop evidence before the ack.
@@ -109,7 +112,7 @@ class FakeAppliances:
         self.appliances = {}  # key -> dict (see add)
         self.proposals = {}  # (app, local_id) -> register payload
         self.commands = {}  # command_id -> record
-        self.requests = {}  # (scope, request_id) -> (digest, command_id)
+        self.requests = {}  # (scope, request_id) -> (digest, command_id, caller)
         self.tickets = {}  # ticket -> dict
         self.reports = []  # connector report/event/signal/describe payloads with "op" and "app"
         self.preflights = []  # (attempt_id, answer)
@@ -195,7 +198,9 @@ class FakeAppliances:
         """A principal ticket as the hub would mint it (S5).
 
         A ``page`` ticket is bound to ``key``/``control``/``value`` (and
-        ``request_id`` when given), single use, 30 s. A ``tool`` ticket binds
+        ``request_id`` when given), single use, 30 s, and to its session's visitor
+        id: the :class:`~bdh_sdk.appliances.Ticket` returned carries it
+        (:meth:`vid`), and a command must send it. A ``tool`` ticket binds
         only the person: 10 uses, 60 s.
         """
         t = f"bdhpt1.fake{next(self._ids)}"
@@ -203,12 +208,23 @@ class FakeAppliances:
         with self._lock:
             self.tickets[t] = {
                 "kind": kind, "principal": principal, "session": session, "request_id": request_id,
-                "key": key, "control": control,
+                "key": key, "control": control, "vid": self.vid(session),
                 "digest": value_digest(key, control, value) if page else None,
                 "uses": uses if uses is not None else (1 if page else 10),
                 "expires": self.now() + (ttl if ttl is not None else (30 if page else 60)),
             }
-        return t
+        return ap.Ticket(t, self.vid(session))
+
+    @staticmethod
+    def vid(session="s1"):
+        """The visitor id the fake hub gives ``session`` (what ``request.bdh_visitor_id`` would be)."""
+        return f"fakevid-{session}"[:64]
+
+    def ticket_vid(self, value):
+        """The vid of the session ``value`` was minted for: what :func:`ap.ticket` attaches when a test posts
+        to a view without the hub's signed identity."""
+        with self._lock:
+            return (self.tickets.get(value) or {}).get("vid", "")
 
     def sign_out(self, session="s1"):
         """End ``session``: its tickets stop working and every appliance's epoch moves on (S5)."""
@@ -455,9 +471,15 @@ class FakeAppliances:
         with self._lock:
             if request_id is not None:
                 digest = value_digest(key, control, value)
+                # M8 §2.3.1: the credential and its session's vid before the request id is looked up, and a
+                # receipt only for the caller (principal and vid) that made it, as the hub does.
+                try:
+                    caller = self._credential(p)
+                except CommandError as exc:
+                    return self._refused(exc.reason)
                 seen = self.requests.get((scope, request_id))
                 if seen is not None:
-                    if seen[0] != digest:
+                    if seen[0] != digest or seen[2] != caller:
                         return self._refused("request_id_reused")
                     # The recorded outcome, marked as a replay of this request_id (client.command
                     # trusts a refusal after a maybe-sent attempt only with this marker).
@@ -469,7 +491,7 @@ class FakeAppliances:
             except CommandError as exc:
                 return self._refused(exc.reason)
             if request_id is not None:
-                self.requests[(scope, request_id)] = (value_digest(key, control, value), rec["id"])
+                self.requests[(scope, request_id)] = (value_digest(key, control, value), rec["id"], caller)
             accepted = self._result(rec)
         if self.auto_dispatch:
             self.dispatch(rec["id"])
@@ -478,14 +500,30 @@ class FakeAppliances:
     def confirm(self, key, control, value, *, principal="admin", request_id=None):
         """The S14 screen path: prepare, hold, redeem and submit (``via=screen``); a result dict."""
         t = self.ticket(key, control, value, principal=principal, request_id=request_id)
-        return self._op_command({"key": key, "control": control, "value": value, "ticket": t,
+        return self._op_command({"key": key, "control": control, "value": value, "ticket": t, "vid": t.vid,
                                  "request_id": request_id}, via="screen", confirmation=f"conf-{uuid.uuid4().hex[:8]}")
+
+    def _credential(self, p):
+        """Who sends a command with a request id, checked before its receipt is looked up (M8 §2.3.1):
+        ``(principal, vid)``. No ticket is ``needs_ticket``; an unknown or expired one, or a page ticket
+        without its session's vid, ``bad_ticket``. A spent ticket still names its caller: its own retry
+        gets the replay."""
+        if not p.get("ticket"):
+            raise CommandError("needs_ticket", "")
+        t = self.tickets.get(p["ticket"])
+        if t is None or t["expires"] <= self.now():
+            raise CommandError("bad_ticket", "")
+        if t["kind"] == "page" and self.require_vid and p.get("vid") != t["vid"]:
+            raise CommandError("bad_ticket", "")
+        return t["principal"], t["vid"]
 
     def _accept(self, p, via, confirmation):
         key, control, value = p.get("key"), p.get("control"), p.get("value")
         if not p.get("ticket"):
             raise CommandError("needs_ticket", "")
         principal, t = self._principal(p["ticket"])
+        if t["kind"] == "page" and self.require_vid and p.get("vid") != t["vid"]:
+            raise CommandError("bad_ticket", "")  # M8: no vid, or another session's
         a = self.appliances.get(key)
         if a is None:
             raise CommandError("bad_ticket" if t["key"] not in (None, key) else "not_granted", "")
@@ -530,6 +568,9 @@ class FakeAppliances:
             "request_id": p.get("request_id"), "correlation_id": p.get("correlation_id"),
             "issued_at": now, "send_by": send_by,
             "observe_by": send_by + (ctl.observe["within"] if ctl.observe else CONFIRM_WINDOW), "ended": False,
+            # §13.5: settled by the rule frozen here, never by the live contract (a rebuild mid-command).
+            "settle_class": ctl.settle_class, "observe": dict(ctl.observe) if ctl.observe else None,
+            "tolerance": ctl.tolerance,
             "binding_gen": a["binding_gen"], "auth_epoch": a["auth_epoch"], "authority": a["authority"],
             "state": "accepted", "reason": None, "at": now, "value_observed": None,
             "history": ["accepted"], "attempts": [], "current": None, "permit": None, "app": self.app_id,
@@ -610,8 +651,7 @@ class FakeAppliances:
                 return None
             if rec["permit"] is not None and not force:
                 return None  # only the permit holder may write; S16 settles the command
-            ctl = ap.contract(rec["contract"]).controls[rec["control"]]
-            sensor = (ctl.observe or {}).get("sensor")
+            sensor = (rec["observe"] or {}).get("sensor")
             att = {"id": f"att-{uuid.uuid4().hex[:12]}", "claimed_at": self.now(), "state": "sending",
                    "evidence": [], "before": a["values"].get(sensor), "permitted_at": None}
             rec["attempts"].append(att)
@@ -654,9 +694,8 @@ class FakeAppliances:
     def _confirmable(self, rec, att):
         """``confirmed`` counts only for a control with no sensor, from the permit holder whose preflight
         said ``execute_results`` 2, before the command closed (§13 class C)."""
-        ctl = ap.contract(rec["contract"]).controls[rec["control"]]
-        return (ctl.observe is None and rec["permit"] == att["id"] and att.get("results", 1) >= 2
-                and _open(rec) and self.now() <= rec["observe_by"])
+        return (rec["settle_class"] == SETTLE_NO_SENSOR and rec["permit"] == att["id"]
+                and att.get("results", 1) >= 2 and _open(rec) and self.now() <= rec["observe_by"])
 
     def _attempt(self, attempt_id):
         for rec in self.commands.values():
@@ -677,8 +716,7 @@ class FakeAppliances:
         self._reconcile(rec)
 
     def _matches(self, rec, att, ev):
-        ctl = ap.contract(rec["contract"]).controls[rec["control"]]
-        obs = ctl.observe
+        obs = rec["observe"]
         # Only a sample taken after the write permit counts: an earlier (cached) value can't be the write's.
         if obs is None or ev["observed_at"] is None or att["permitted_at"] is None \
                 or not att["permitted_at"] <= ev["observed_at"] <= rec["observe_by"]:
@@ -691,7 +729,7 @@ class FakeAppliances:
         if isinstance(rec["value"], bool) or isinstance(got, bool):
             return got == rec["value"]
         if isinstance(got, (int, float)) and isinstance(rec["value"], (int, float)):
-            return abs(got - rec["value"]) <= ctl.tolerance
+            return abs(got - rec["value"]) <= rec["tolerance"]
         return got == rec["value"]
 
     def _reconcile(self, rec):
@@ -702,7 +740,7 @@ class FakeAppliances:
                 continue  # evidence on a sending attempt waits for its ack (S16.5)
             for ev in att["evidence"]:
                 if self._matches(rec, att, ev):
-                    sensor = ap.contract(rec["contract"]).controls[rec["control"]].observe["sensor"]
+                    sensor = rec["observe"]["sensor"]
                     rec["value_observed"] = ev["values"][sensor]
                     self._finish(rec, "observed", None)
                     return
@@ -713,8 +751,8 @@ class FakeAppliances:
         with self._lock:
             for rec in self.commands.values():
                 if _open(rec) and rec["attempts"] and self.now() > rec["observe_by"] + CLOSE_GRACE:
-                    ctl = ap.contract(rec["contract"]).controls[rec["control"]]
-                    if ctl.observe is None and rec["state"] == "dispatched" and rec["permit"] is not None:
+                    if rec["settle_class"] == SETTLE_NO_SENSOR and rec["state"] == "dispatched" \
+                            and rec["permit"] is not None:
                         rec["ended"] = True
                         rec["at"] = self.now()
                     else:
@@ -812,7 +850,7 @@ def run_seam_vector(section, case):
         for step in case["steps"]:
             t = hub.ticket("dev", control, step["command"], request_id=step["request_id"])
             out.append(hub._op_command({"key": "dev", "control": control, "value": step["command"],
-                                        "ticket": t, "request_id": step["request_id"]}))
+                                        "ticket": t, "vid": t.vid, "request_id": step["request_id"]}))
         got = {}
         if "same_command" in case["expect"]:
             got["same_command"] = len({r["command_id"] for r in out}) == 1 and out[0]["command_id"] is not None
@@ -825,8 +863,8 @@ def run_seam_vector(section, case):
     if ap.contract(contract).controls[control].confirm == "screen":
         res = hub.confirm("dev", control, value)
     else:
-        res = hub._op_command({"key": "dev", "control": control, "value": value,
-                               "ticket": hub.ticket("dev", control, value)})
+        t = hub.ticket("dev", control, value)
+        res = hub._op_command({"key": "dev", "control": control, "value": value, "ticket": t, "vid": t.vid})
     cid = res["command_id"]
     attempts, seen = {}, {}
     for step in case["steps"]:

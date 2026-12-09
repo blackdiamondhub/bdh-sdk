@@ -64,7 +64,7 @@ A contract is JSON, the same in the SDK, the app manifest, the catalog entry and
 | `type` | `bool`; `int` (`min`, `max`, `step`); `num` (`min`, `max`, `step?`); `enum` (`values`: a static list of strings, or `"dynamic"`); `object` (`fields`, the `contracts._check` subset plus int/num/enum) |
 | `kind` | `state` (becomes an intent, S11) or `action` (one-shot, logged) |
 | `label`, `unit` | Display only. They're excluded from the schema digest. |
-| `observe` | `null` (connector-attested only), `{sensor, equals: "value", within, tolerance?}` or `{sensor, changes: true, within}`. `within` is the readback window in seconds. `tolerance` is a number ≥ 0 or `"half_step"` (step / 2). |
+| `observe` | **Required** (0.67): `null` (no sensor; settles on the connector's word, class C), `{sensor, equals: "value", within, tolerance?}` (class A) or `{sensor, changes: true, within}` (class B, actions only). A control without the key is refused, so nothing becomes class C by omission (`ControlDef.settle_class`). `within` is the readback window in seconds. `tolerance` is a number ≥ 0 or `"half_step"` (step / 2). |
 | `rate` | Per principal class, `{"guest"?, "admin"?, "hub"?: "N/<unit>"}` (S7 class quotas; admin force skips them). Plus `min_interval_s?` (a per-appliance cooldown) and `cap?: "N/<unit>"`, a physical-send cap per (appliance, control) that force can't pass. |
 | `guest` | bool, the default for guest use when the connector is shared with guests (S11). Default false. |
 | `confirm` | absent, or `"screen"`: only the hub's S14 redeem path can submit it. It refuses every voice, page and tool ticket. |
@@ -108,7 +108,7 @@ generic Appliances UI or the assistant needs it. Everything else goes in an exte
 |---|---|
 | `seam` | 1 |
 | `command_id` | hub-made, uuid4 |
-| `request_id?` | caller-made (≤ 64 characters), unique per (scope, request_id) for 24 h: `app:<install>` for broker calls, `ui:<user>` for hub UI clicks. The same digest returns the existing command; a different payload is `refused(request_id_reused)`. |
+| `request_id?` | caller-made (≤ 64 characters), unique per (scope, request_id) for 24 h: `inst:<install>` for broker calls and S14 redemptions, `ui:<user>` for hub UI clicks. See **Replay** below. |
 | `correlation_id` | groups N commands of one user action (for example one per controller) |
 | `key`, `contract`, `control`, `value` | `contract` is the effective id (an extension id when the binding has one) |
 | `principal_class` | `guest`, `admin` or `hub` |
@@ -118,12 +118,29 @@ generic Appliances UI or the assistant needs it. Everything else goes in an exte
 | `observe_by?` | `send_by + observe.within`, fixed at accept (S16.4); absent when `observe` is null |
 | `binding_gen`, `auth_epoch` | captured at accept (S15.2) |
 
-**States:** `accepted → dispatched → observed | timed_out`, plus `refused(reason)` and
+**Replay** (M8): for a broker call or an S14 redemption, the hub checks the credential first (the
+ticket, its binding and its session's `vid`, S5) and only then looks up the request id. A missing,
+malformed or foreign `vid`, or a bad ticket, is `bad_ticket` and looks nothing up. Each receipt
+stores its caller (SHA-256 of user, principal class and `vid`). The same caller with the same payload
+gets the recorded result with `replayed: true`, even with its spent ticket or a fresh one. Another
+caller (another session of the same install, the same user and role included), a different payload,
+or a receipt stored before callers were, gets `refused(request_id_reused)`: never the earlier
+result, state or `command_id`. `FakeAppliances` follows the same rule.
+
+**States:** `accepted → dispatched → observed | confirmed | timed_out`, plus `refused(reason)` and
 `failed(reason)`.
 - `refused` promises nothing was sent.
 - `failed` means something was or may have been sent.
 - `observed` means the target was observed after the send. It isn't proof of cause.
+- `confirmed` (seam 1.2, final) means the connector's vendor API positively confirmed the write. Only
+  a control with `observe=None` (settle class C) can end `confirmed` (S16.2).
+- **Final `dispatched`** (class C): a class-C command whose connector answered `accepted` (not
+  `confirmed`) under its permit ends `dispatched` ("Sent") at `send_by` plus the grace. It is final and
+  never becomes `timed_out` or `confirmed`.
+- Reader levels: a reader at `reasons: 2` sees `confirmed`; an older reader sees a final `dispatched`.
 - A command never ends `failed(uncertain)`. A lost ack ends `observed` or `timed_out` (S16.5).
+- How each class settles: A (value match) and B (attempt-bound) end `observed` from evidence (S16.4)
+  or `timed_out`; C ends `confirmed` or a final `dispatched`.
 
 **Closed reason enum** (UX group in brackets):
 - `refused`, policy [neutral "Not changed" / "Not allowed"]:
@@ -350,10 +367,15 @@ app token. The hub calls it through the supervisor, pinned to the admitted image
   - The mint's refusal codes, in check order: `method_not_allowed`, `csrf_failed`, `bad_origin`,
     `not_signed_in`, `bad_request`, `unknown_app`, `not_granted`, `unknown_control`, `invalid_value`,
     `needs_screen` (409: use S14), `rate_limited` (2 per second per session).
-  - A page ticket is bound to the install, token generation, session, user, key, control, value digest
-    (S1) and request_id. It is single use, with a TTL of 30 s.
+  - A page ticket is bound to the install, token generation, session (and its visitor id, `vid`),
+    user, key, control, value digest (S1) and request_id. It is single use, with a TTL of 30 s.
   - The page sends it to its own backend in the body field `bdh_ticket`. The proxy keeps stripping
     `X-BDH-*`. The backend reads it with `ap.ticket(request)` and passes it to `ap.client.command`.
+  - **Visitor id (0.67, M8 §2.1):** `ap.ticket(request)` returns an `ap.Ticket` carrying `.vid`, the
+    `vid` of the request's signed `X-BDH-Identity` (`request.bdh_visitor_id`). `client.command` sends it
+    as `vid`. The hub's `appliances.command` answers a page ticket whose session vid isn't the one sent
+    (none, empty, another session's, or a ticket minted without one) `bad_ticket`: nothing recorded, the
+    ticket not spent. A ticket lifted from one visitor's page can't be used for another visitor's request.
 - **Tool tickets** are minted by `_run_app_tool` per call. They're bound to the tool session, the
   person and the display (TTL 60 s, 10 uses). The tool hook gets one as `ctx.ticket`.
 - **Verification:**
@@ -601,8 +623,14 @@ the wrong attempt.
 
 - The connector answers execute with exactly one of these:
   - `accepted`: it made the vendor write, or may have made it;
+  - `confirmed` (SDK 0.67): the vendor's API positively confirmed the write. A connector that can
+    return it declares `execute_results: 2` on every preflight. The hub takes it only from the permit
+    holder that declared it, and only for a class-C control (`observe=None`); otherwise it counts as
+    `accepted`. It settles the command `confirmed` at once;
   - `refused(reason)`: it made **zero** vendor writes;
   - `uncertain`: an SDK claim replay that can't tell, for example a `started` claim from an old boot.
+- A class-C command answered `accepted` ends a final `dispatched` (S2). Classes A and B never settle
+  from the execute response: they need evidence (S16.4).
 - A connector never answers `refused` after any vendor write byte may have left. A vendor timeout or
   5xx after the request was written is `accepted`. The evidence (S16.4) then decides the outcome.
 
@@ -610,6 +638,12 @@ the wrong attempt.
 
 - A report is bound to an attempt when it carries that attempt's `command_id` and `attempt_id`
   (`ap.report(..., command=cmd)` sets both).
+- **Sample time.** A 0.67 connector's report declares `report_sample_time` and carries `sampled_at`,
+  the time the vendor value was actually read (`ap.report(..., sampled_at=)`), not when a cached
+  value was packaged. A 0.67 report without `sampled_at` is applied as data but is **never
+  evidence**: a connector must pass it on every report that should settle a command (Gemstone's
+  power and brightness polls, PetKit's feed record). An older connector's report counts from the
+  hub's receipt time, or from its own `observed_at` when that is earlier.
 - It counts only if it is authenticated: the caller is the attempt's install, by its broker token,
   with the attempt's `binding_gen` still the binding's generation. The appliance is the command's
   appliance.
@@ -625,14 +659,24 @@ the wrong attempt.
 
 ### S16.4 What counts toward `observed`
 
-- `observe_by` is fixed at accept: `send_by + observe.within` of the control. It never moves.
-- Evidence on an attempt matches when:
-  - its `observed_at` is at or after that attempt's `claimed_at`, and at or before `observe_by`; and
-  - its values satisfy the control's `observe` rule (`equals` the value within `tolerance`, or
+- `observe_by` is fixed at accept: `send_by + observe.within` of the control. It never moves. The
+  settle class and `observe` rule are frozen on the command at accept too; a rebuild mid-command
+  doesn't change how it settles.
+- Evidence on an attempt is eligible when:
+  - its sample time (above) is at or after the command's `permitted_at` (the moment the permit
+    holder got the write permit, S4), and at or before `observe_by`;
+  - it comes from the binding generation and build the permit was granted to; and
+  - its values satisfy the frozen `observe` rule (`equals` the value within `tolerance`, or
     `changes` on the named sensor).
-- A report without a `command_id` is never evidence for a self-sourced command. This is how PetKit's
-  "Fed" stays tied to the vendor's record id (12.3): the connector attaches `command_id` only to the
-  feed record its own write created.
+- **Class A** (value match) counts attempt-bound reports and ordinary reports carrying the frozen
+  sensor. It proves the appliance reads the value asked for after the permit, not cause.
+- **Class B** (`changes`, attempt-bound) counts **only** reports bound to the attempt. An ordinary
+  poll, an unrelated record or an ack never settles it: a `changes` rule can't tell the write's
+  change from anyone else's, so only the record the write itself created proves it. This is how
+  PetKit's "Fed" stays tied to the vendor's record id (12.3): the connector attaches `command=cmd`
+  (and `sampled_at`) only to the feed record its own write created.
+- Class C never settles from evidence (S16.2).
+- Reconciliation reads stored evidence only, never the current value.
 
 ### S16.5 Reconciliation
 
@@ -642,8 +686,8 @@ the wrong attempt.
 - **Evidence after the ack:** a matching report moves a `dispatched` command to `observed`.
 - **Lost ack** (a timeout or indeterminate reply after the request was written, an `uncertain`
   answer, or a startup sweep finding the attempt `sending`): the attempt becomes `uncertain`. The
-  command stays open, never terminal, and the observe window runs from the attempt's `claimed_at` to
-  `observe_by`. Matching evidence in that window makes it `observed`.
+  command stays open, never terminal, and the observe window runs from the command's `permitted_at`
+  to `observe_by`. Matching evidence in that window makes it `observed`.
 - **Closing:** a command still open at `observe_by` plus a 5 s grace for reports in flight ends
   `timed_out`. That is also how a lost ack without evidence ends.
 - **A terminal result is never rewritten.** `observed`, `timed_out`, `refused(*)` and `failed(*)` are
@@ -667,7 +711,8 @@ with a headless SDK connector and the vendor double.
    rows) never contains a terminal state followed by another state.
 5. **Unauthenticated or misbound evidence:** a report with this `command_id` from another install,
    from the same install after a rebind (old `binding_gen`), for another appliance, or with an
-   `observed_at` before `claimed_at` doesn't count: the command ends `timed_out`.
+   sample time before `permitted_at`, or a 0.67 report without `sampled_at`, doesn't count: the command
+   ends `timed_out`.
 6. **Refused with evidence:** a connector that reports with `command=cmd` and then answers `refused`
    gives `observed` (the attempt `uncertain`, a logged violation), never `refused`.
 7. **PetKit:** the vendor double logs the feed record (tied to the write's record id) before the
@@ -688,6 +733,11 @@ with a headless SDK connector and the vendor double.
   `FakeAppliances`, and the results must be identical.
 
 ## Change log
+
+- seam 1.2 (SDK 0.67): S2 adds the final state `confirmed`, the final class-C `dispatched` and the
+  replay rule (credential before lookup, receipts bound to their caller). S16 adds the `confirmed`
+  execute result, `sampled_at` sample times, the `permitted_at` cutoff (was `claimed_at`) and the
+  class-B attempt-bound rule.
 
 - seam 1.1: S1 adds the base type `generator/1` (sensors only, no controls; standby generators). Additive: no wire, envelope or existing-contract change.
 - seam 1: first version (M3 + M5). Before co-sign: S4 write permit (lead ruling); M3 edits 1–5 (already_permitted in S2, permit for both transports, permit columns in M3's Command, the one retry case, guest intents).
