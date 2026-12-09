@@ -174,6 +174,20 @@ class FakeVidGateTests(unittest.TestCase):
     def test_screen_confirm_carries_it(self):
         self.assertEqual(self.hub.confirm("lamp1", "power", True)["state"], "accepted")
 
+    def test_the_vid_is_checked_before_any_grant(self):
+        """An unbound ticket never shows whether a grant (or the appliance) exists: bad_ticket first."""
+        hub = FakeAppliances("ui", grants=[], auto_dispatch=False)
+        hub.add("lamp1", "lights/1", connector="other")
+        for key in ("lamp1", "ghost"):
+            with self.subTest(key=key):
+                bare = hub.consumer("command", {"key": key, "control": "power", "value": True,
+                                                "ticket": str(hub.ticket(key, "power", True))})
+                self.assertEqual((bare["state"], bare["reason"]), ("refused", "bad_ticket"))
+                t = hub.ticket(key, "power", True)
+                bound = hub.consumer("command", {"key": key, "control": "power", "value": True, "ticket": str(t),
+                                                 "vid": t.vid})
+                self.assertEqual((bound["state"], bound["reason"]), ("refused", "not_granted"))
+
 
 @mock.patch.dict("os.environ", {"BDH_APP_TOKEN": TOKEN})
 class MiddlewareVidTests(unittest.TestCase):
