@@ -29,7 +29,13 @@ on a hub that runs H2 (BlackDiamondHub #568 or later).
 - **`FakeAppliances`:** settles like the hub (`confirmed`, final `dispatched`, sample
   times, frozen settle class and observe rule per command), and requires the vid
   (`require_vid`; `vid(session)`, `ticket_vid(ticket)`). `confirm()` and the seam
-  vectors send it.
+  vectors send it. It checks the credential and vid before a request id's receipt
+  and replays a receipt only to the caller that made it, as the hub does.
+- **Rollout (lead ruling):** the bdh-supervisor runtime pin to 0.67 stays held. The
+  Gemstone and PetKit betas must pass `sampled_at` (Gemstone's power settle, PetKit's
+  correlated "Fed") before any runtime-only rebuild. The hub's vid gate merges only
+  after SDK 0.67.0 final **and** stable Gemstone and PetKit images built on it are
+  installed at both sites.
 
 ## 0.66.0b4
 

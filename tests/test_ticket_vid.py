@@ -189,6 +189,69 @@ class FakeVidGateTests(unittest.TestCase):
                 self.assertEqual((bound["state"], bound["reason"]), ("refused", "not_granted"))
 
 
+class FakeReplayCallerTests(unittest.TestCase):
+    """Review r1 H (M8 §2.3.1), as the hub: the credential and its vid before the receipt is looked up, and
+    the receipt only to the caller that made it. Never another session's command id."""
+
+    BASE = {"key": "lamp1", "control": "power", "value": True, "request_id": "r1"}
+
+    def setUp(self):
+        self.hub = FakeAppliances("ui", auto_dispatch=False)
+        self.hub.add("lamp1", "lights/1", connector="ui")
+        self.t = self.hub.ticket("lamp1", "power", True, request_id="r1")
+        self.first = self.send(ticket=str(self.t), vid=self.t.vid)
+        self.assertEqual(self.first["state"], "accepted")
+
+    def send(self, **extra):
+        return self.hub.consumer("command", {**self.BASE, **extra})
+
+    def assert_no_leak(self, res, reason):
+        self.assertEqual((res["state"], res["reason"], res.get("command_id"), res.get("replayed", False)),
+                         ("refused", reason, None, False), res)
+        self.assertNotIn(self.first["command_id"], json.dumps(res))
+        self.assertEqual(len(self.hub.commands), 1)
+
+    def test_a_missing_malformed_or_foreign_vid_never_gets_the_receipt(self):
+        for name, vid in (("no vid", None), ("empty", ""), ("not a string", 5), ("malformed", self.t.vid + "x"),
+                          ("another session's", self.hub.vid("s2"))):
+            with self.subTest(name):
+                extra = {"ticket": str(self.t)}
+                if vid is not None:
+                    extra["vid"] = vid
+                self.assert_no_leak(self.send(**extra), "bad_ticket")
+
+    def test_no_ticket_or_an_unknown_one_never_gets_the_receipt(self):
+        self.assert_no_leak(self.send(), "needs_ticket")
+        self.assert_no_leak(self.send(ticket="bdhpt1.nope", vid=self.t.vid), "bad_ticket")
+
+    def test_another_valid_caller_gets_request_id_reused(self):
+        for name, kw in (("another session", {"session": "s2"}), ("a guest", {"session": "s3", "principal": "guest"})):
+            with self.subTest(name):
+                theirs = self.hub.ticket("lamp1", "power", True, request_id="r1", **kw)
+                self.assert_no_leak(self.send(ticket=str(theirs), vid=theirs.vid), "request_id_reused")
+                self.assertEqual(self.hub.tickets[str(theirs)]["uses"], 1)  # nothing spent
+
+    def test_the_same_session_retrying_gets_its_receipt(self):
+        """The negative control: the spent ticket, and a fresh one of the same session, are replayed."""
+        fresh = self.hub.ticket("lamp1", "power", True, request_id="r1")
+        for name, t in (("the same ticket", self.t), ("a fresh ticket", fresh)):
+            with self.subTest(name):
+                again = self.send(ticket=str(t), vid=t.vid)
+                self.assertEqual((again["command_id"], again["replayed"]), (self.first["command_id"], True))
+        self.assertEqual(len(self.hub.commands), 1)
+
+    def test_the_screen_confirm_path_shares_the_rule(self):
+        """S14 (``confirm``) submits through the same op: another session's confirm of the id is reused."""
+        first = self.hub.confirm("lamp1", "power", False, request_id="c1")
+        self.assertEqual(first["state"], "accepted")
+        with mock.patch.object(self.hub, "vid", side_effect=lambda session="s1": "fakevid-other"):
+            theirs = self.hub.confirm("lamp1", "power", False, request_id="c1")
+        self.assertEqual((theirs["state"], theirs["reason"], theirs.get("command_id")),
+                         ("refused", "request_id_reused", None))
+        again = self.hub.confirm("lamp1", "power", False, request_id="c1")
+        self.assertEqual((again["command_id"], again["replayed"]), (first["command_id"], True))
+
+
 @mock.patch.dict("os.environ", {"BDH_APP_TOKEN": TOKEN})
 class MiddlewareVidTests(unittest.TestCase):
     def setUp(self):

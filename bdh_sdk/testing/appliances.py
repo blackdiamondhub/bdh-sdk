@@ -112,7 +112,7 @@ class FakeAppliances:
         self.appliances = {}  # key -> dict (see add)
         self.proposals = {}  # (app, local_id) -> register payload
         self.commands = {}  # command_id -> record
-        self.requests = {}  # (scope, request_id) -> (digest, command_id)
+        self.requests = {}  # (scope, request_id) -> (digest, command_id, caller)
         self.tickets = {}  # ticket -> dict
         self.reports = []  # connector report/event/signal/describe payloads with "op" and "app"
         self.preflights = []  # (attempt_id, answer)
@@ -471,9 +471,15 @@ class FakeAppliances:
         with self._lock:
             if request_id is not None:
                 digest = value_digest(key, control, value)
+                # M8 §2.3.1: the credential and its session's vid before the request id is looked up, and a
+                # receipt only for the caller (principal and vid) that made it, as the hub does.
+                try:
+                    caller = self._credential(p)
+                except CommandError as exc:
+                    return self._refused(exc.reason)
                 seen = self.requests.get((scope, request_id))
                 if seen is not None:
-                    if seen[0] != digest:
+                    if seen[0] != digest or seen[2] != caller:
                         return self._refused("request_id_reused")
                     # The recorded outcome, marked as a replay of this request_id (client.command
                     # trusts a refusal after a maybe-sent attempt only with this marker).
@@ -485,7 +491,7 @@ class FakeAppliances:
             except CommandError as exc:
                 return self._refused(exc.reason)
             if request_id is not None:
-                self.requests[(scope, request_id)] = (value_digest(key, control, value), rec["id"])
+                self.requests[(scope, request_id)] = (value_digest(key, control, value), rec["id"], caller)
             accepted = self._result(rec)
         if self.auto_dispatch:
             self.dispatch(rec["id"])
@@ -496,6 +502,20 @@ class FakeAppliances:
         t = self.ticket(key, control, value, principal=principal, request_id=request_id)
         return self._op_command({"key": key, "control": control, "value": value, "ticket": t, "vid": t.vid,
                                  "request_id": request_id}, via="screen", confirmation=f"conf-{uuid.uuid4().hex[:8]}")
+
+    def _credential(self, p):
+        """Who sends a command with a request id, checked before its receipt is looked up (M8 §2.3.1):
+        ``(principal, vid)``. No ticket is ``needs_ticket``; an unknown or expired one, or a page ticket
+        without its session's vid, ``bad_ticket``. A spent ticket still names its caller: its own retry
+        gets the replay."""
+        if not p.get("ticket"):
+            raise CommandError("needs_ticket", "")
+        t = self.tickets.get(p["ticket"])
+        if t is None or t["expires"] <= self.now():
+            raise CommandError("bad_ticket", "")
+        if t["kind"] == "page" and self.require_vid and p.get("vid") != t["vid"]:
+            raise CommandError("bad_ticket", "")
+        return t["principal"], t["vid"]
 
     def _accept(self, p, via, confirmation):
         key, control, value = p.get("key"), p.get("control"), p.get("value")
