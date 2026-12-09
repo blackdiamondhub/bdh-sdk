@@ -134,6 +134,37 @@ class SampleTimeTests(_Base):
                          (True, 123.0))
 
 
+class FreezeTests(_Base):
+    """§13.5: a command settles by the class and observe rule frozen when it was accepted, not by a
+    contract rebuilt while it runs."""
+
+    def rebuild(self, observe):
+        ext = {**EXT.to_dict(), "controls": {"lamp_scene": {**EXT.controls["lamp_scene"].to_dict(),
+                                                            "observe": observe}}}
+        ap.register_extension(ext)
+        self.addCleanup(ap.register_extension, EXT)
+
+    def test_a_no_sensor_command_stays_class_c_after_a_rebuild_adds_a_sensor(self):
+        self.hub.auto_dispatch = False
+        self.answer = ap.Confirmed()
+        res = self.cmd("lamp_scene")
+        self.rebuild({"sensor": "on", "equals": "value", "within": 10})
+        self.assertEqual(ap.contract("lamp.lights/1").controls["lamp_scene"].settle_class, "A")
+        self.hub.dispatch(res.command_id)
+        self.assertEqual(self.hub.status(res.command_id).state, "confirmed")
+
+    def test_a_class_a_command_stays_class_a_after_a_rebuild_drops_its_sensor(self):
+        self.rebuild({"sensor": "on", "equals": "value", "within": 10})
+        self.hub.auto_dispatch = False
+        self.answer = ap.Confirmed()
+        res = self.cmd("lamp_scene")
+        ap.register_extension(EXT)  # the next build: no sensor (class C)
+        self.hub.dispatch(res.command_id)
+        self.assertEqual(self.hub.status(res.command_id).state, "dispatched")  # a confirmed is only accepted
+        self.close()
+        self.assertEqual(self.hub.status(res.command_id).state, "timed_out")
+
+
 class WireTests(unittest.TestCase):
     def test_final_dispatched_round_trips(self):
         r = ap.CommandResult.from_dict({"command_id": "c", "state": "dispatched", "final": True})
