@@ -64,7 +64,7 @@ A contract is JSON, the same in the SDK, the app manifest, the catalog entry and
 | `type` | `bool`; `int` (`min`, `max`, `step`); `num` (`min`, `max`, `step?`); `enum` (`values`: a static list of strings, or `"dynamic"`); `object` (`fields`, the `contracts._check` subset plus int/num/enum) |
 | `kind` | `state` (becomes an intent, S11) or `action` (one-shot, logged) |
 | `label`, `unit` | Display only. They're excluded from the schema digest. |
-| `observe` | `null` (connector-attested only), `{sensor, equals: "value", within, tolerance?}` or `{sensor, changes: true, within}`. `within` is the readback window in seconds. `tolerance` is a number ≥ 0 or `"half_step"` (step / 2). |
+| `observe` | **Required** (0.67): `null` (no sensor; settles on the connector's word, class C), `{sensor, equals: "value", within, tolerance?}` (class A) or `{sensor, changes: true, within}` (class B, actions only). A control without the key is refused, so nothing becomes class C by omission (`ControlDef.settle_class`). `within` is the readback window in seconds. `tolerance` is a number ≥ 0 or `"half_step"` (step / 2). |
 | `rate` | Per principal class, `{"guest"?, "admin"?, "hub"?: "N/<unit>"}` (S7 class quotas; admin force skips them). Plus `min_interval_s?` (a per-appliance cooldown) and `cap?: "N/<unit>"`, a physical-send cap per (appliance, control) that force can't pass. |
 | `guest` | bool, the default for guest use when the connector is shared with guests (S11). Default false. |
 | `confirm` | absent, or `"screen"`: only the hub's S14 redeem path can submit it. It refuses every voice, page and tool ticket. |
@@ -350,10 +350,15 @@ app token. The hub calls it through the supervisor, pinned to the admitted image
   - The mint's refusal codes, in check order: `method_not_allowed`, `csrf_failed`, `bad_origin`,
     `not_signed_in`, `bad_request`, `unknown_app`, `not_granted`, `unknown_control`, `invalid_value`,
     `needs_screen` (409: use S14), `rate_limited` (2 per second per session).
-  - A page ticket is bound to the install, token generation, session, user, key, control, value digest
-    (S1) and request_id. It is single use, with a TTL of 30 s.
+  - A page ticket is bound to the install, token generation, session (and its visitor id, `vid`),
+    user, key, control, value digest (S1) and request_id. It is single use, with a TTL of 30 s.
   - The page sends it to its own backend in the body field `bdh_ticket`. The proxy keeps stripping
     `X-BDH-*`. The backend reads it with `ap.ticket(request)` and passes it to `ap.client.command`.
+  - **Visitor id (0.67, M8 §2.1):** `ap.ticket(request)` returns an `ap.Ticket` carrying `.vid`, the
+    `vid` of the request's signed `X-BDH-Identity` (`request.bdh_visitor_id`). `client.command` sends it
+    as `vid`. The hub's `appliances.command` answers a page ticket whose session vid isn't the one sent
+    (none, empty, another session's, or a ticket minted without one) `bad_ticket`: nothing recorded, the
+    ticket not spent. A ticket lifted from one visitor's page can't be used for another visitor's request.
 - **Tool tickets** are minted by `_run_app_tool` per call. They're bound to the tool session, the
   person and the display (TTL 60 s, 10 uses). The tool hook gets one as `ctx.ticket`.
 - **Verification:**

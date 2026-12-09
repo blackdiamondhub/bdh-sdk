@@ -154,6 +154,7 @@ __all__ = [
     "SensorDef",
     "Signal",
     "Snapshot",
+    "Ticket",
     "check_identity",
     "check_source",
     "check_values",
@@ -1659,6 +1660,38 @@ def _ask_preflight(payload):
 # -- consumer side (seam S5, S6, S9) ---------------------------------------------------------------
 
 _TICKET_RE = re.compile(r"bdhpt1\.[A-Za-z0-9_=.-]{1,4000}")
+_VID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+class Ticket(str):
+    """A principal ticket (the string the hub minted) plus ``vid``: the hub's visitor id of the request it
+    came with (M8 §2.1). :meth:`client.command` sends the vid, and the hub refuses a page ticket whose
+    session vid isn't it (``bad_ticket``), so a ticket lifted from one visitor's page can't be redeemed
+    by another's request. Compares and serialises as the plain ticket string."""
+
+    vid = ""
+
+    def __new__(cls, value, vid=""):
+        self = super().__new__(cls, value)
+        self.vid = vid if isinstance(vid, str) and _VID_RE.fullmatch(vid) else ""
+        return self
+
+    def __repr__(self):
+        return f"Ticket(<{len(self)} chars>, vid={self.vid!r})"  # never the ticket itself in a log
+
+    def __reduce__(self):
+        return (Ticket, (str(self), self.vid))
+
+
+def _request_vid(request, value):
+    """The visitor id of ``request`` (set by :class:`~bdh_sdk.identity.IdentityMiddleware` from the hub's
+    signed identity); in tests that post without one, the backend's ``ticket_vid`` (the fake hub's)."""
+    vid = getattr(request, "bdh_visitor_id", "") or ""
+    if not vid:
+        hook = getattr(_backend, "ticket_vid", None)
+        if hook is not None:
+            vid = hook(value) or ""
+    return vid
 
 
 def ticket(request):
@@ -1667,6 +1700,8 @@ def ticket(request):
     The page gets it from ``bdh.ticket({key, control, value, request_id})`` in
     ``embed.js`` and posts it with the action, in JSON or a form. Pass it to
     :meth:`client.command` with the same ``request_id``; never log or store it.
+    It's a :class:`Ticket`: it carries the request's visitor id, which
+    ``client.command`` sends with it (0.67; the hub requires it).
     """
     value = None
     post = getattr(request, "POST", None)
@@ -1682,8 +1717,20 @@ def ticket(request):
             if isinstance(body, dict):
                 value = body.get("bdh_ticket")
     if isinstance(value, str) and len(value) <= MAX_TICKET and _TICKET_RE.fullmatch(value):
-        return value
+        return Ticket(value, _request_vid(request, value))
     return None
+
+
+def _add_ticket(payload, ticket, vid=None):
+    """Put ``ticket`` in ``payload`` with its visitor id (``vid`` when given, else the :class:`Ticket`'s)."""
+    payload["ticket"] = str(ticket) if isinstance(ticket, str) else ticket
+    if vid is None:
+        vid = getattr(ticket, "vid", "") or ""
+    elif not isinstance(vid, str) or not _VID_RE.fullmatch(vid):
+        raise ValueError("vid must be the hub's visitor id (1-64 of A-Z a-z 0-9 _ -)")
+    if vid:
+        payload["vid"] = vid
+    return payload
 
 
 class HubError(Exception):
@@ -1746,7 +1793,7 @@ class _Client:
         if key is not None:
             payload["key"] = _name("appliance key", key, _KEY_RE)
         if ticket is not None:
-            payload["ticket"] = ticket
+            _add_ticket(payload, ticket)
         return self._call("state", payload)
 
     def history(self, key, sensor, since, until, step=None, ticket=None):
@@ -1756,11 +1803,17 @@ class _Client:
         if step is not None:
             payload["step"] = step
         if ticket is not None:
-            payload["ticket"] = ticket
+            _add_ticket(payload, ticket)
         return self._call("history", payload)
 
-    def command(self, key, control, value, ticket, request_id=None, correlation_id=None, deadline_s=None):
+    def command(self, key, control, value, ticket, request_id=None, correlation_id=None, deadline_s=None, *,
+                vid=None):
         """Ask the hub to set ``control`` of ``key`` to ``value``; a :class:`CommandResult` (usually ``accepted``).
+
+        ``ticket`` is the page's principal ticket, as :func:`ticket` returns
+        it: a :class:`Ticket`, whose visitor id is sent with it. ``vid``
+        overrides that (a plain-string ticket has none). From 0.67 the hub
+        answers a page ticket without its session's vid ``bad_ticket``.
 
         It never waits for the device: follow it with :meth:`wait` or
         :meth:`status`. When the hub can't be reached it tries once more with
@@ -1783,9 +1836,10 @@ class _Client:
           the appliance's next reading settles it.
         """
         payload = {"key": _name("appliance key", key, _KEY_RE), "control": _name("control", control),
-                   "value": value, "ticket": ticket, "reasons": REASONS_LEVEL,
+                   "value": value, "reasons": REASONS_LEVEL,
                    "request_id": _id("request_id", request_id) if request_id is not None
                    else "sdk-" + uuid.uuid4().hex}
+        _add_ticket(payload, ticket, vid)
         if correlation_id is not None:
             payload["correlation_id"] = _id("correlation_id", correlation_id)
         if deadline_s is not None:
@@ -1845,7 +1899,7 @@ class _Client:
         """When the caller may next send ``control`` (epoch seconds), or None when it may now."""
         payload = {"key": _name("appliance key", key, _KEY_RE), "control": _name("control", control)}
         if ticket is not None:
-            payload["ticket"] = ticket
+            _add_ticket(payload, ticket)
         res = self._call("next_allowed", payload) or {}
         return res.get("next_allowed_at")
 
@@ -1857,7 +1911,7 @@ class _Client:
         """
         payload = {"key": _name("appliance key", key, _KEY_RE), "reasons": REASONS_LEVEL}
         if ticket is not None:
-            payload["ticket"] = ticket
+            _add_ticket(payload, ticket)
         res = self._call("open_commands", payload) or {}
         rows = res.get("commands", []) if isinstance(res, dict) else []
         out = []

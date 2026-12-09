@@ -37,6 +37,9 @@ __all__ = [
     "SENSITIVE_BASES",
     "SENSITIVITIES",
     "SENSOR_KINDS",
+    "SETTLE_ATTEMPT_BOUND",
+    "SETTLE_NO_SENSOR",
+    "SETTLE_VALUE_MATCH",
     "CommandError",
     "Contract",
     "ControlDef",
@@ -90,6 +93,26 @@ _CONTROL_KEYS = frozenset({"type", "kind", "label", "unit", "min", "max", "step"
 _CONTRACT_KEYS = frozenset({"id", "minor", "title", "extends", "owner", "sensitivity", "rate",
                             "sensors", "controls"})
 _DISPLAY_KEYS = ("title", "label", "unit")
+
+#: §13.1 settlement classes (the same letters the hub stores on a command).
+SETTLE_VALUE_MATCH, SETTLE_ATTEMPT_BOUND, SETTLE_NO_SENSOR = "A", "B", "C"
+
+
+class _NoObserve:
+    """The ``ControlDef.observe`` default: absent, which validation refuses (§13.1: no fall-through to C)."""
+
+    def __repr__(self):
+        return "<observe not given>"
+
+    def __reduce__(self):
+        return (_no_observe, ())
+
+
+def _no_observe():
+    return _NO_OBSERVE
+
+
+_NO_OBSERVE = _NoObserve()
 
 
 class CommandError(ValueError):
@@ -325,7 +348,7 @@ class ControlDef:
     step: float | None = None
     values: object = None  # list of str, or "dynamic"
     fields: dict = field(default=None, hash=False)
-    observe: dict | None = field(default=None, hash=False)
+    observe: dict | None = field(default=_NO_OBSERVE, hash=False)  # required: None means no sensor
     rate: dict = field(default_factory=dict, hash=False)
     guest: bool = False
     confirm: str | None = None
@@ -365,6 +388,9 @@ class ControlDef:
 
     def _check_observe(self):
         o = self.observe
+        if o is _NO_OBSERVE:
+            # §13.1: only an explicit observe=None is "no sensor" (class C); nothing falls through to it.
+            raise ValueError("control observe must be given: a dict, or None for a control with no sensor")
         if o is None:
             return
         if not isinstance(o, dict):
@@ -409,6 +435,14 @@ class ControlDef:
         object.__setattr__(self, "rate", dict(r))
 
     @property
+    def settle_class(self):
+        """§13.1: ``"A"`` (value match: ``equals``), ``"B"`` (attempt-bound: an action's ``changes``) or
+        ``"C"`` (no sensor: an explicit ``observe=None``). Validation has already refused anything else."""
+        if self.observe is None:
+            return SETTLE_NO_SENSOR
+        return SETTLE_VALUE_MATCH if self.observe.get("equals") == "value" else SETTLE_ATTEMPT_BOUND
+
+    @property
     def tolerance(self):
         """The readback tolerance as a number (0 when exact)."""
         tol = (self.observe or {}).get("tolerance", 0)
@@ -443,7 +477,7 @@ class ControlDef:
         return cls(type=d.get("type"), kind=d.get("kind"), label=d.get("label") or "",
                    unit=d.get("unit") or "", min=d.get("min"), max=d.get("max"), step=d.get("step"),
                    values=list(values) if isinstance(values, (list, tuple)) else values,
-                   fields=d.get("fields"), observe=d.get("observe"), rate=d.get("rate") or {},
+                   fields=d.get("fields"), observe=d.get("observe", _NO_OBSERVE), rate=d.get("rate") or {},
                    guest=d.get("guest", False), confirm=d.get("confirm"),
                    alert_external=d.get("alert_external", False))
 
