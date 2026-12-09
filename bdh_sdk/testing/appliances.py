@@ -27,6 +27,7 @@ Use it with :func:`install_fake_appliances`::
 """
 import asyncio
 import contextlib
+import hashlib
 import itertools
 import json
 import logging
@@ -46,6 +47,8 @@ __all__ = ["ExecuteHarness", "FakeAppliances", "FakeHubError", "VendorDouble", "
 
 #: How long the hub waits past ``observe_by`` for reports in flight (S16.5).
 CLOSE_GRACE = 5.0
+#: How long past ``send_by`` the hub waits for a ``confirmed`` on a control with no sensor (S16, §13).
+CONFIRM_WINDOW = 15.0
 OPEN, FINAL = ("accepted", "dispatched"), ap.FINAL_STATES
 _LOGGERS = ("bdh_sdk.runtime.commands", "bdh_sdk.appliances")
 
@@ -78,7 +81,12 @@ class FakeAppliances:
     the next execute answers), :attr:`unreachable` (every op fails as a
     refused connection), :attr:`faults` (``"before"``/``"after"`` entries: the
     next ``command`` fails before or after the hub took it) and
-    :attr:`on_preflight` (runs before the preflight checks; a barrier).
+    :attr:`on_preflight` (runs before the preflight checks; a barrier),
+    :attr:`paused` (control is paused: new commands are refused ``paused`` to a
+    caller that sent ``reasons`` 2 or more, ``writes_disabled`` to older ones)
+    and :attr:`legacy_preflight` (answer ``ok`` without ``authority``, as a hub
+    without the permit-time authority check does). :meth:`change_authority`
+    moves an appliance's admitted authority without a new epoch.
     """
 
     app_from_token = True
@@ -93,6 +101,8 @@ class FakeAppliances:
         self.unreachable = False
         self.faults = []
         self.on_preflight = None
+        self.paused = False
+        self.legacy_preflight = False
         self.caller = None  # act as another install for connector ops (wrong-caller tests)
         # The pre-S16 rule, for the harness's negative control only: drop evidence before the ack.
         self.evidence_after_ack_only = False
@@ -140,7 +150,7 @@ class FakeAppliances:
                 "descriptor": check_descriptor(c, descriptor) if descriptor else {},
                 "connector": connector or self.app_id, "binding_gen": 1, "auth_epoch": 0,
                 "guest_shared": guest_shared, "guests_can": set(guests_can), "sensitivity": sensitivity,
-                "history": [],
+                "history": [], "authority": _authority(contract, 0),
             }
         return ref
 
@@ -158,6 +168,13 @@ class FakeAppliances:
         """A change that could narrow who may command ``key`` (S15.1)."""
         with self._lock:
             self.appliances[key]["auth_epoch"] += 1
+
+    def change_authority(self, key):
+        """The admitted authority of ``key`` changes under the same contract id and epoch (a widened
+        extension approved, say): commands accepted before it no longer get a permit."""
+        with self._lock:
+            a = self.appliances[key]
+            a["authority"] = _authority(a["contract"], a["authority"])
 
     def rebind(self, key, connector=None):
         """Rebind ``key`` (a new binding generation; optionally to another app)."""
@@ -300,7 +317,7 @@ class FakeAppliances:
         return True
 
     def preflight(self, app_id, payload, timeout=None):
-        """S15.4 plus the S4 write permit: ``{"ok": True}`` or ``{"ok": False, "reason"}``."""
+        """S15.4 plus the S4 write permit: ``{"ok": True, "authority"}`` or ``{"ok": False, "reason"}``."""
         self._up()
         if self.on_preflight is not None:
             self.on_preflight(payload)
@@ -324,11 +341,14 @@ class FakeAppliances:
             return {"ok": False, "reason": "stale_attempt"}
         if self.now() >= rec["send_by"]:
             return {"ok": False, "reason": "deadline"}
+        if a["authority"] != rec["authority"]:
+            return {"ok": False, "reason": "authority_changed"}
         if rec["permit"] is not None:
             return {"ok": False, "reason": "already_permitted"}
         rec["permit"] = att["id"]
         att["permitted_at"] = self.now()
-        return {"ok": True}
+        att["results"] = p.get("execute_results", 1) if isinstance(p.get("execute_results"), int) else 1
+        return {"ok": True} if self.legacy_preflight else {"ok": True, "authority": rec["authority"]}
 
     # -- consumer ops ------------------------------------------------------------------------------
 
@@ -411,7 +431,7 @@ class FakeAppliances:
             rec = self.commands.get(p.get("id"))
             if rec is None or rec["app"] != self.app_id:
                 raise FakeHubError("not_found", "no such command")
-            return self._result(rec)
+            return self._result(rec, _reasons(p))
 
     def _op_next_allowed(self, p):
         with self._lock:
@@ -423,9 +443,9 @@ class FakeAppliances:
         self.sweep()
         with self._lock:
             self._get(p["key"], "read", p.get("ticket"))
-            return {"commands": [self._result(r) for r in self.commands.values()
+            return {"commands": [self._result(r, _reasons(p)) for r in self.commands.values()
                                  if r["key"] == p["key"] and r["app"] == self.app_id
-                                 and (r["state"] in OPEN or self.now() - r["at"] < 60)]}
+                                 and (_open(r) or self.now() - r["at"] < 60)]}
 
     def _op_command(self, p, *, via="page", confirmation=None):
         """S6 ``appliances.command``: refusals come back as ``refused`` results, never errors."""
@@ -442,6 +462,8 @@ class FakeAppliances:
                     # The recorded outcome, marked as a replay of this request_id (client.command
                     # trusts a refusal after a maybe-sent attempt only with this marker).
                     return {**self._result(self.commands[seen[1]]), "replayed": True, "request_id": request_id}
+            if self.paused:
+                return self._refused("paused" if _reasons(p) >= 2 else "writes_disabled")
             try:
                 rec = self._accept(p, via, confirmation)
             except CommandError as exc:
@@ -507,8 +529,8 @@ class FakeAppliances:
             "value": normalised, "principal": principal, "via": via, "confirmation": confirmation,
             "request_id": p.get("request_id"), "correlation_id": p.get("correlation_id"),
             "issued_at": now, "send_by": send_by,
-            "observe_by": send_by + ctl.observe["within"] if ctl.observe else None,
-            "binding_gen": a["binding_gen"], "auth_epoch": a["auth_epoch"],
+            "observe_by": send_by + (ctl.observe["within"] if ctl.observe else CONFIRM_WINDOW), "ended": False,
+            "binding_gen": a["binding_gen"], "auth_epoch": a["auth_epoch"], "authority": a["authority"],
             "state": "accepted", "reason": None, "at": now, "value_observed": None,
             "history": ["accepted"], "attempts": [], "current": None, "permit": None, "app": self.app_id,
         }
@@ -577,7 +599,7 @@ class FakeAppliances:
         """
         with self._lock:
             rec = self.commands[command_id]
-            if rec["state"] in FINAL:
+            if _final(rec):
                 return None
             if self.route is None:
                 self._finish(rec, "refused", "no_connector")
@@ -599,14 +621,18 @@ class FakeAppliances:
                 control=rec["control"], value=rec["value"], principal_class=rec["principal"], via=rec["via"],
                 issued_at=rec["issued_at"], send_by=rec["send_by"], binding_gen=rec["binding_gen"],
                 auth_epoch=rec["auth_epoch"], correlation_id=rec["correlation_id"],
-                request_id=rec["request_id"], confirmation=rec["confirmation"], observe_by=rec["observe_by"])
+                request_id=rec["request_id"], confirmation=rec["confirmation"], observe_by=rec["observe_by"],
+                authority=rec["authority"])
 
     def ack(self, attempt_id, answer):
         """The connector's execute answer for ``attempt_id`` (None: the ack was lost); the result."""
         with self._lock:
             rec, att = self._attempt(attempt_id)
             result = (answer or {}).get("result")
-            if result == "accepted":
+            if result == "confirmed" and self._confirmable(rec, att):
+                att["state"] = "sent"
+                self._finish(rec, "confirmed", None)
+            elif result in ("accepted", "confirmed"):  # an unconfirmable confirmed is only an accepted
                 att["state"] = "sent"
                 if rec["state"] == "accepted":
                     self._move(rec, "dispatched")
@@ -617,13 +643,20 @@ class FakeAppliances:
                 else:
                     att["state"] = "not_sent"
                     if rec["permit"] in (None, att["id"]) and answer.get("reason") != "already_permitted" \
-                            and rec["state"] in OPEN:
+                            and _open(rec):
                         reason = answer.get("reason")
                         self._finish(rec, "refused", reason if reason in ap.REASONS else "hub_unreachable")
             else:  # lost, uncertain or junk: the attempt may have written
                 att["state"] = "uncertain"
             self._reconcile(rec)
             return self._result(rec)
+
+    def _confirmable(self, rec, att):
+        """``confirmed`` counts only for a control with no sensor, from the permit holder whose preflight
+        said ``execute_results`` 2, before the command closed (§13 class C)."""
+        ctl = ap.contract(rec["contract"]).controls[rec["control"]]
+        return (ctl.observe is None and rec["permit"] == att["id"] and att.get("results", 1) >= 2
+                and _open(rec) and self.now() <= rec["observe_by"])
 
     def _attempt(self, attempt_id):
         for rec in self.commands.values():
@@ -640,13 +673,15 @@ class FakeAppliances:
             return
         if self.evidence_after_ack_only and att["state"] == "sending":
             return  # the old rule (S16.6 test 8's negative control): early evidence is dropped
-        att["evidence"].append({"observed_at": payload["observed_at"], "values": dict(payload["values"])})
+        att["evidence"].append({"observed_at": _sample_time(payload, self.now()), "values": dict(payload["values"])})
         self._reconcile(rec)
 
     def _matches(self, rec, att, ev):
         ctl = ap.contract(rec["contract"]).controls[rec["control"]]
         obs = ctl.observe
-        if obs is None or not att["claimed_at"] <= ev["observed_at"] <= rec["observe_by"]:
+        # Only a sample taken after the write permit counts: an earlier (cached) value can't be the write's.
+        if obs is None or ev["observed_at"] is None or att["permitted_at"] is None \
+                or not att["permitted_at"] <= ev["observed_at"] <= rec["observe_by"]:
             return False
         if obs["sensor"] not in ev["values"]:
             return False
@@ -660,7 +695,7 @@ class FakeAppliances:
         return got == rec["value"]
 
     def _reconcile(self, rec):
-        if rec["state"] not in OPEN:
+        if not _open(rec):
             return
         for att in rec["attempts"]:
             if att["state"] not in ("sent", "uncertain"):
@@ -673,12 +708,17 @@ class FakeAppliances:
                     return
 
     def sweep(self):
-        """Close commands still open at ``observe_by`` plus the grace: ``timed_out`` (S16.5)."""
+        """Close commands still open at ``observe_by`` plus the grace (S16.5): ``timed_out``, or for a
+        dispatched control with no sensor a final ``dispatched`` ("Sent"; §13 class C)."""
         with self._lock:
             for rec in self.commands.values():
-                if rec["state"] in OPEN and rec["observe_by"] is not None and rec["attempts"] \
-                        and self.now() > rec["observe_by"] + CLOSE_GRACE:
-                    self._finish(rec, "timed_out", None)
+                if _open(rec) and rec["attempts"] and self.now() > rec["observe_by"] + CLOSE_GRACE:
+                    ctl = ap.contract(rec["contract"]).controls[rec["control"]]
+                    if ctl.observe is None and rec["state"] == "dispatched" and rec["permit"] is not None:
+                        rec["ended"] = True
+                        rec["at"] = self.now()
+                    else:
+                        self._finish(rec, "timed_out", None)
 
     def _move(self, rec, state):
         rec["state"] = state
@@ -686,14 +726,19 @@ class FakeAppliances:
         rec["history"].append(state)
 
     def _finish(self, rec, state, reason):
-        if rec["state"] in FINAL:
+        if _final(rec):
             return  # a final result is never rewritten
         rec["reason"] = reason
         self._move(rec, state)
 
-    def _result(self, rec):
-        return {"command_id": rec["id"], "state": rec["state"], "reason": rec["reason"], "at": rec["at"],
-                "value_observed": rec["value_observed"]}
+    def _result(self, rec, reasons=ap.REASONS_LEVEL):
+        out = {"command_id": rec["id"], "state": rec["state"], "reason": rec["reason"], "at": rec["at"],
+               "value_observed": rec["value_observed"]}
+        if rec["state"] == "confirmed" and reasons < 2:
+            out["state"] = "dispatched"  # an older reader doesn't know confirmed: final "Sent"
+        if out["state"] == "dispatched" and (rec.get("ended") or rec["state"] == "confirmed"):
+            out["final"] = True
+        return out
 
     def _refused(self, reason):
         return {"command_id": None, "state": "refused", "reason": reason, "at": self.now(), "value_observed": None}
@@ -801,8 +846,12 @@ def run_seam_vector(section, case):
         elif "report" in step:
             cmd = attempts.get(step["report"]) if step["report"] else None
             _, att = hub._attempt(cmd.attempt_id) if cmd else (None, None)
-            at = (att["claimed_at"] if att else hub.now()) + step.get("at", 0.1)
-            payload = {"key": step.get("key", "dev"), "values": step["values"], "observed_at": at}
+            # Sampled ``at`` seconds after the permit (or the claim, for an attempt that never got one).
+            base = (att.get("permitted_at") or att["claimed_at"]) if att else hub.now()
+            at = base + step.get("at", 0.1)
+            # A 0.67 envelope: the vector's time is when the vendor sampled the values (§13.3).
+            payload = {"key": step.get("key", "dev"), "values": step["values"], "observed_at": at,
+                       "report_sample_time": True, "sampled_at": at}
             if cmd is not None:
                 payload.update(command_id=cmd.command_id, attempt_id=cmd.attempt_id)
             hub.caller = step.get("caller")
@@ -854,6 +903,34 @@ def run_seam_vector(section, case):
         first = next((i for i, s in enumerate(h) if s in FINAL), None)
         got["never_after_final"] = first is None or first == len(h) - 1
     return got
+
+
+def _authority(contract, salt):
+    """A fake admitted-authority digest (the hub's is over the effective contract it admitted)."""
+    return hashlib.sha256(f"{contract}|{salt}".encode()).hexdigest()
+
+
+def _open(rec):
+    return rec["state"] in OPEN and not rec.get("ended")
+
+
+def _final(rec):
+    return rec["state"] in FINAL or bool(rec.get("ended"))
+
+
+def _sample_time(payload, received):
+    """When a report's values were sampled, as the hub counts it: a 0.67 report (``report_sample_time``)
+    says so in ``sampled_at`` or not at all (None: never evidence); an older one counts from the receipt
+    time, or its own ``observed_at`` when that is earlier (never later than it arrived)."""
+    if payload.get("report_sample_time"):
+        return payload.get("sampled_at")
+    claimed = payload.get("observed_at")
+    return received if claimed is None else min(received, claimed)
+
+
+def _reasons(payload):
+    level = payload.get("reasons", 1)
+    return level if isinstance(level, int) and not isinstance(level, bool) and level > 0 else 1
 
 
 def _preflight_outcome(answer):

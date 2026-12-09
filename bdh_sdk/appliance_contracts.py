@@ -377,6 +377,9 @@ class ControlDef:
         if (equals == "value") == (changes is True) or (equals not in (None, "value")) \
                 or changes not in (None, True):
             raise ValueError('control observe needs exactly one of equals: "value" or changes: true')
+        if changes is True and self.kind == "state":
+            # A state's result is a value: "changes" can't say whether it is the one asked for.
+            raise ValueError('a state control observes equals: "value", not changes')
         within = o.get("within")
         if not _integer(within) or not 1 <= within <= MAX_OBSERVE_WITHIN:
             raise ValueError(f"control observe within must be 1..{MAX_OBSERVE_WITHIN} seconds")

@@ -147,7 +147,7 @@ class MemoryBackendTests(unittest.TestCase):
             self.assertTrue(ap.signal("hpwh", SIGNAL))
         self.assertEqual(ap.sent(), [
             {"op": "report", "app": "rheem", "key": "hpwh", "values": {"hot_water_pct": 62.5},
-             "observed_at": 100.0},
+             "observed_at": 100.0, "report_sample_time": True},
             {"op": "event", "app": "rheem", "key": "hpwh", "kind": "draw", "observed_at": 90.0,
              "data": {"litres": 40}},
             {"op": "signal", "app": "rheem", "key": "hpwh", "signal": SIGNAL.to_dict()},
@@ -204,7 +204,8 @@ class BrokerTests(unittest.TestCase):
         self.assertTrue(ap.event("hpwh", "element_on", 6))
         self.assertTrue(ap.signal("hpwh", SIGNAL))
         self.assertEqual([(op, p) for op, p in broker.calls], [
-            ("appliances.report", {"key": "hpwh", "values": {"online": True}, "observed_at": 5.0}),
+            ("appliances.report", {"key": "hpwh", "values": {"online": True}, "observed_at": 5.0,
+                                   "report_sample_time": True}),
             ("appliances.event", {"key": "hpwh", "kind": "element_on", "observed_at": 6.0, "data": {}}),
             ("appliances.signal", {"key": "hpwh", "signal": SIGNAL.to_dict()}),
         ])

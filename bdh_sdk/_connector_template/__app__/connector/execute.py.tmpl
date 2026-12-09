@@ -8,8 +8,10 @@ The order is fixed:
    asks the hub for the command's one write permit; return its refusal as
    it is.
 4. Make **one** vendor write. Never retry it.
-5. Report what the device shows with ``command=cmd`` (the hub's evidence)
-   and return :class:`~bdh_sdk.appliances.Accepted`.
+5. Report what the device shows with ``command=cmd`` and ``sampled_at``
+   (when the vendor read it; the hub's evidence) and return
+   :class:`~bdh_sdk.appliances.Accepted`. A report without ``sampled_at``
+   updates the values but never confirms a command.
 
 Once preflight has passed, never return ``Refused``: the write may have
 left. If the write raises, let it: the runtime answers ``uncertain`` and the
@@ -17,6 +19,7 @@ device's next reading settles the command.
 """
 
 import logging
+import time
 
 from bdh_sdk import appliances as ap
 
@@ -39,10 +42,11 @@ def execute(appliance, cmd):
     if refused:
         return refused
     client.vendor.write(appliance.local_id, cmd.control, cmd.value)
+    sampled = time.time()  # a live read: the device's state from now on (a cache would pass its own time)
     try:
         after = client.vendor.read(appliance.local_id)
     except (ConnectionError, TimeoutError):
         log.info("%s: no read-back after the write; the next poll settles it", appliance.key)
         return ap.Accepted("Sent; the lamp's next reading confirms it.")
-    ap.report(appliance.key, values(after), command=cmd)
+    ap.report(appliance.key, values(after), command=cmd, sampled_at=sampled)
     return ap.Accepted()

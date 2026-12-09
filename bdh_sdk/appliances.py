@@ -100,6 +100,7 @@ __all__ = [
     "FAILED_REASONS",
     "FAMILIES",
     "FINAL_STATES",
+    "EXECUTE_RESULTS_LEVEL",
     "GOOD",
     "HA",
     "IDENTITY_FIELDS",
@@ -115,6 +116,7 @@ __all__ = [
     "PROBLEM",
     "READINESS",
     "REASONS",
+    "REASONS_LEVEL",
     "REASON_WORDS",
     "RESERVED_SOURCES",
     "SENSOR_KINDS",
@@ -130,6 +132,7 @@ __all__ = [
     "VERDICTS",
     "VIAS",
     "Accepted",
+    "Confirmed",
     "ApplianceRef",
     "ApplianceType",
     "ClimateCmd",
@@ -951,8 +954,10 @@ def translation_from_dict(body, mapping=None):
 
 # -- commands (seam S2, S4) -----------------------------------------------------------------------
 
-STATES = ("accepted", "dispatched", "observed", "timed_out", "refused", "failed")
-FINAL_STATES = ("observed", "timed_out", "refused", "failed")
+#: ``confirmed`` (0.67): a control with no sensor whose connector confirmed the vendor applied it. A
+#: ``dispatched`` result may be final too (``CommandResult.final``): "Sent", nothing more will be known.
+STATES = ("accepted", "dispatched", "observed", "confirmed", "timed_out", "refused", "failed")
+FINAL_STATES = ("observed", "confirmed", "timed_out", "refused", "failed")
 VIAS = ("screen", "voice", "tool", "page", "hub")
 CAUSES = ("connector_schedule", "vendor_schedule")
 
@@ -967,11 +972,17 @@ LINK_REASONS = (
     "no_connector", "connector_changed", "stale_attempt", "not_bound", "hub_unreachable",
     "not_admitted", "source_unavailable", "not_ready", "deadline", "handoff_timeout",
     "send_error", "invalid_translation", "fence_mismatch", "already_permitted",
-    "offline", "busy", "device_refused",
+    "offline", "busy", "device_refused", "paused",
 )
 FAILED_REASONS = ("not_applied", "superseded")
 #: The closed S2 reason enum.
 REASONS = POLICY_REASONS + LINK_REASONS + FAILED_REASONS
+#: The reason set this SDK reads (sent as ``reasons`` on consumer ops): 2 adds ``paused``. A hub sends
+#: ``paused`` only to a caller that said 2; anyone else hears ``writes_disabled``.
+REASONS_LEVEL = 2
+#: The execute results this SDK's connectors may answer (sent on :func:`preflight`): 2 adds
+#: :class:`Confirmed`. A hub counts ``confirmed`` only from an attempt whose preflight said 2.
+EXECUTE_RESULTS_LEVEL = 2
 #: The reasons a connector's ``execute`` (and :func:`preflight`) may answer with (S4, S15.4).
 CONNECTOR_REASONS = (
     "offline", "busy", "device_refused", "invalid_value", "deadline", "connector_changed",
@@ -996,6 +1007,7 @@ REASON_WORDS = {
     "cap_reached": "Limit reached for now.",
     "control_not_approved": "An admin hasn't allowed this control yet.",
     "writes_disabled": "Control is off for this hub.",
+    "paused": "Control is paused for now. Try again later.",
     "local_override": "Someone changed it on the device.",
     "request_id_reused": "A different change was already sent.",
     "authority_changed": "Who can change it was updated just now.",
@@ -1039,6 +1051,11 @@ def _canon(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
+#: The hub's admitted-authority digest (S15.4 seam 2): the effective contract the command was accepted
+#: under, echoed by preflight's ok answer.
+_AUTHORITY_RE = re.compile(r"[0-9a-f]{64}")
+
+
 @dataclass(frozen=True)
 class Command:
     """One attempt of a hub command as the connector's ``execute`` gets it (seam S2/S4 envelope)."""
@@ -1059,6 +1076,7 @@ class Command:
     request_id: str | None = None
     confirmation: str | None = None
     observe_by: float | None = None
+    authority: str | None = None
     seam: int = 1
 
     def __post_init__(self):
@@ -1087,6 +1105,9 @@ class Command:
         object.__setattr__(self, "observe_by", _time("observe_by", self.observe_by, optional=True))
         _gen("binding_gen", self.binding_gen)
         _gen("auth_epoch", self.auth_epoch)
+        if self.authority is not None and not (isinstance(self.authority, str)
+                                               and _AUTHORITY_RE.fullmatch(self.authority)):
+            raise ValueError("command authority must be a hex SHA-256")
 
     @property
     def payload_digest(self):
@@ -1101,7 +1122,7 @@ class Command:
 
     _FIELDS = ("command_id", "attempt_id", "request_id", "correlation_id", "key", "contract", "control",
                "value", "principal_class", "via", "confirmation", "issued_at", "send_by", "observe_by",
-               "binding_gen", "auth_epoch")
+               "binding_gen", "auth_epoch", "authority")
 
     def to_dict(self):
         return {"seam": self.seam, **{k: getattr(self, k) for k in self._FIELDS}}
@@ -1125,6 +1146,25 @@ class Accepted:
 
     def to_dict(self):
         return {"result": "accepted", "note": self.note}
+
+
+@dataclass(frozen=True)
+class Confirmed:
+    """``execute``'s answer when the vendor said, in so many words, that it applied the write (0.67).
+
+    Only for a control with no sensor (``observe=None``): the hub has nothing to check it against, so this
+    is the result ("Confirmed by <app>"). Return it only on a definite vendor success for this write; an
+    ambiguous or empty vendor answer is :class:`Accepted` ("Sent"). On a control with a sensor the hub
+    treats it as :class:`Accepted` and waits for the reading.
+    """
+
+    note: str = ""
+
+    def __post_init__(self):
+        _text("confirmed note", self.note, MAX_TEXT, required=False)
+
+    def to_dict(self):
+        return {"result": "confirmed", "note": self.note}
 
 
 @dataclass(frozen=True)
@@ -1166,6 +1206,9 @@ class CommandResult:
     reason: str | None = None
     at: float | None = None
     value_observed: object = None
+    #: A ``dispatched`` result that is final (the hub's ``final: true``): "Sent", and nothing more will be
+    #: known (a control with no sensor whose connector didn't confirm it).
+    ended: bool = False
 
     def __post_init__(self):
         if self.state not in STATES:
@@ -1175,11 +1218,14 @@ class CommandResult:
 
     @property
     def final(self):
-        return self.state in FINAL_STATES
+        return self.state in FINAL_STATES or (self.state == "dispatched" and self.ended)
 
     def to_dict(self):
-        return {"command_id": self.command_id, "state": self.state, "reason": self.reason, "at": self.at,
-                "value_observed": self.value_observed}
+        out = {"command_id": self.command_id, "state": self.state, "reason": self.reason, "at": self.at,
+               "value_observed": self.value_observed}
+        if self.state == "dispatched" and self.ended:
+            out["final"] = True
+        return out
 
     @classmethod
     def from_dict(cls, d):
@@ -1198,7 +1244,8 @@ class CommandResult:
             cid = _id("command id", cid, optional=True)
         else:
             cid = _id("command id", cid)
-        return cls(cid, state, d.get("reason"), d.get("at"), d.get("value_observed"))
+        return cls(cid, state, d.get("reason"), d.get("at"), d.get("value_observed"),
+                   ended=state == "dispatched" and d.get("final") is True)
 
 
 @dataclass(frozen=True)
@@ -1225,7 +1272,8 @@ def _split_words(text):
     return first[0].lower() + first[1:], rest.strip()
 
 
-def result_text(state, reason=None, *, done="Set", waiting="", observed="", device="", unconfirmed=""):
+def result_text(state, reason=None, *, done="Set", waiting="", observed="", device="", unconfirmed="", app="",
+                final=False):
     """The words for a command ``state`` and ``reason`` (seam S2 groups, UX rule 43).
 
     ``done`` is the green word for ``observed`` ("Set"; PetKit says "Fed").
@@ -1235,6 +1283,9 @@ def result_text(state, reason=None, *, done="Set", waiting="", observed="", devi
     ("The heater is on Energy Saver"). ``device`` names the device in the
     ``timed_out`` line ("heater": "This shows the heater's next reading."),
     and ``unconfirmed`` replaces that line outright ("Check the bowl.").
+    ``confirmed`` reads ``done`` with "Confirmed by <app>" (``app``: the app's
+    name). A ``dispatched`` result that is ``final`` reads "Sent" with no
+    waiting line, so it never looks like it's still going.
     Every state and every reason in :data:`REASONS` has words; anything else
     raises ``ValueError``, so a new code can't reach a screen as a code.
 
@@ -1248,9 +1299,11 @@ def result_text(state, reason=None, *, done="Set", waiting="", observed="", devi
     if state == "accepted":
         return ResultText("spinner", "Sending", "pending")
     if state == "dispatched":
-        return ResultText("check", "Sent", "good", waiting)
+        return ResultText("check", "Sent", "good", "" if final else waiting)
     if state == "observed":
         return ResultText("check", done, "good", observed)
+    if state == "confirmed":
+        return ResultText("check", done, "good", f"Confirmed by {app}" if app else "Confirmed by the app")
     if state == "timed_out":
         if unconfirmed:
             return ResultText("clock", "Not confirmed", "warn", unconfirmed)
@@ -1312,11 +1365,14 @@ class MemoryAppliancesBackend:
 
     def preflight(self, app_id, payload, timeout):
         self._keep("preflight", app_id, payload)
-        return {"ok": True}
+        return {"ok": True, "authority": MEMORY_AUTHORITY}
 
     def consumer(self, op, payload):
         raise RuntimeError(f"appliances.{op} needs a hub; in tests use bdh_sdk.testing.install_fake_appliances()")
 
+
+#: The authority the memory backend's preflight answers with (it knows no contracts).
+MEMORY_AUTHORITY = "0" * 64
 
 _backend = MemoryAppliancesBackend()
 
@@ -1348,7 +1404,7 @@ def _send(op, payload):
         return False
 
 
-def report(key, values, observed_at=None, source=None, *, cause=None, command=None):
+def report(key, values, observed_at=None, source=None, *, cause=None, command=None, sampled_at=None):
     """Current sensor values for appliance ``key``; True when the hub took them.
 
     ``observed_at`` defaults to now. The hub checks the values against the
@@ -1361,10 +1417,19 @@ def report(key, values, observed_at=None, source=None, *, cause=None, command=No
     write caused, such as the feed record the write created. ``cause``
     (``connector_schedule`` or ``vendor_schedule``) explains a change the
     connector made on its own (S10).
+
+    ``sampled_at`` (0.67) is when the vendor actually read these values: the
+    device's or the cloud's own timestamp, never when your code packaged a
+    cached copy. A hub settles a command only from a reading sampled after
+    its write permit, so a report without ``sampled_at`` still updates the
+    values but never confirms a command. There is no default on purpose.
     """
     _name("appliance key", key, _KEY_RE)
     payload = {"key": key, "values": check_values(values),
-               "observed_at": _time("observed_at", time.time() if observed_at is None else observed_at)}
+               "observed_at": _time("observed_at", time.time() if observed_at is None else observed_at),
+               "report_sample_time": True}
+    if sampled_at is not None:
+        payload["sampled_at"] = _time("sampled_at", sampled_at)
     if source is not None:
         payload["source"] = check_source(source)
     if cause is not None:
@@ -1524,8 +1589,10 @@ def preflight(command):
             client.feed(feeder.id, cmd.value)                  # the single write
             return ap.Accepted()
 
-    It fails closed: a hub error or no answer within 1 s is
-    ``Refused("hub_unreachable")``, and a send-by time that passes while it
+    It fails closed: a hub error, no answer within 1 s, or an ok without the
+    hub's ``authority`` (a hub without the permit-time authority check) is
+    ``Refused("hub_unreachable")``; an ``authority`` other than the command's is
+    ``Refused("authority_changed")``, and a send-by time that passes while it
     waits (for the hub, or to record the permit) is ``Refused("deadline")``. It may be called once per ``execute``;
     a second call raises (one write per dispatch).
     """
@@ -1546,7 +1613,7 @@ def preflight(command):
         return refuse("deadline", "The command's send-by time passed.")
     started = time.monotonic()
     res = _ask_preflight({"attempt_id": command.attempt_id, "binding_gen": command.binding_gen,
-                          "auth_epoch": command.auth_epoch})
+                          "auth_epoch": command.auth_epoch, "execute_results": EXECUTE_RESULTS_LEVEL})
     if res is None or time.monotonic() - started > PREFLIGHT_TIMEOUT:
         return refuse("hub_unreachable", "The hub didn't answer the pre-write check.")
     if res.get("ok") is not True:
@@ -1555,6 +1622,13 @@ def preflight(command):
             log.warning("appliances.preflight answered an unknown reason %r; refusing", reason)
             reason = "hub_unreachable"
         return refuse(reason)
+    authority = res.get("authority")
+    if not isinstance(authority, str) or not _AUTHORITY_RE.fullmatch(authority):
+        # A hub without the authority check at the permit (one rolled back past it): fail closed.
+        log.warning("appliances.preflight: the hub's ok carried no authority; refusing the write")
+        return refuse("hub_unreachable", "The hub didn't confirm the command's authority.")
+    if command.authority is not None and authority != command.authority:
+        return refuse("authority_changed", "What the connector may do changed since the command was sent.")
     if scope.on_permit is not None:
         try:
             refused = scope.on_permit()
@@ -1709,7 +1783,7 @@ class _Client:
           the appliance's next reading settles it.
         """
         payload = {"key": _name("appliance key", key, _KEY_RE), "control": _name("control", control),
-                   "value": value, "ticket": ticket,
+                   "value": value, "ticket": ticket, "reasons": REASONS_LEVEL,
                    "request_id": _id("request_id", request_id) if request_id is not None
                    else "sdk-" + uuid.uuid4().hex}
         if correlation_id is not None:
@@ -1752,7 +1826,8 @@ class _Client:
 
     def status(self, command_id):
         """The :class:`CommandResult` of a command this install submitted."""
-        return CommandResult.from_dict(self._call("command_status", {"id": _id("command id", command_id)}))
+        return CommandResult.from_dict(self._call("command_status", {"id": _id("command id", command_id),
+                                                                    "reasons": REASONS_LEVEL}))
 
     def wait(self, command_id, timeout=30.0):
         """Wait up to ``timeout`` seconds for a final state; the latest :class:`CommandResult`."""
@@ -1775,12 +1850,23 @@ class _Client:
         return res.get("next_allowed_at")
 
     def open_commands(self, key, ticket=None):
-        """This install's open (or just-finished) commands on ``key`` as :class:`CommandResult` objects."""
-        payload = {"key": _name("appliance key", key, _KEY_RE)}
+        """This install's open (or just-finished) commands on ``key`` as :class:`CommandResult` objects.
+
+        Tolerant: a row this SDK can't read (a reason from a newer hub, say) is
+        left out and logged, so one row never hides the rest.
+        """
+        payload = {"key": _name("appliance key", key, _KEY_RE), "reasons": REASONS_LEVEL}
         if ticket is not None:
             payload["ticket"] = ticket
         res = self._call("open_commands", payload) or {}
-        return [CommandResult.from_dict(c) for c in res.get("commands", [])]
+        rows = res.get("commands", []) if isinstance(res, dict) else []
+        out = []
+        for row in rows if isinstance(rows, list) else []:
+            try:
+                out.append(CommandResult.from_dict(row))
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                log.warning("appliances.open_commands: left out a row this SDK can't read (%s)", exc)
+        return out
 
 
 #: The consumer client (seam S6).

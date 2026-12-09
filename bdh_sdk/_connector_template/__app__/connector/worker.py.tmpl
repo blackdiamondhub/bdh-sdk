@@ -9,6 +9,7 @@ quiet, so the hub never shows a stale "on" as current.
 import logging
 import os
 import threading
+import time
 
 from bdh_sdk import appliances as ap
 
@@ -31,7 +32,8 @@ def sync_once():
             continue
         keys.append(reg.key)
         try:
-            ap.report(reg.key, values(client.vendor.read(local_id)))
+            sampled = time.time()  # a live read; a cached value would pass the vendor's own read time
+            ap.report(reg.key, values(client.vendor.read(local_id)), sampled_at=sampled)
         except (ConnectionError, TimeoutError):
             ap.report(reg.key, {"online": False})
     return keys

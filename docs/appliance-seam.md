@@ -134,7 +134,10 @@ generic Appliances UI or the assistant needs it. Everything else goes in an exte
   - `no_connector`, `connector_changed`, `stale_attempt`, `not_bound`, `hub_unreachable`;
   - `not_admitted`, `source_unavailable`, `not_ready`, `deadline`, `handoff_timeout`;
   - `send_error`, `invalid_translation`, `fence_mismatch`, `already_permitted`;
-  - the connector's `offline`, `busy`, `device_refused`.
+  - the connector's `offline`, `busy`, `device_refused`;
+  - `paused` (the hub's appliance control is paused). The hub sends it only to a caller that sent
+    `reasons: 2` (or more) on the consumer op, or, for a push, whose install generation negotiated it;
+    any other caller hears `writes_disabled`. Never a connector reason.
 - `failed`: `not_applied` [red "Not set"], `superseded` [neutral]. `timed_out` [amber "Not confirmed"].
 - **`already_permitted` is attempt-level only** (S4). It is never a command's reason and never
   replaces one, and it's not in the reason-priority list. The command resolves through the permit
@@ -228,8 +231,13 @@ app token. The hub calls it through the supervisor, pinned to the admitted image
 - Only the attempt holding the permit may make a vendor write.
 - **Preflight outcomes:**
   - S15.4 checks fail: the S15.4 reason, and no permit is granted.
-  - S15.4 checks pass, and the permit is NULL or already this attempt's: `{ok: true}`, and the permit
-    is this attempt's.
+  - S15.4 checks pass, and the permit is NULL or already this attempt's: `{ok: true, authority}`, and
+    the permit is this attempt's. `authority` is the admitted-authority digest the command was accepted
+    under (the envelope's optional `command.authority`).
+  - **Authority fence (SDK side):** an `ok` without a well-formed `authority` (a hub without the
+    permit-time authority check, e.g. one rolled back past it) is `refused(hub_unreachable)` with zero
+    writes; an `authority` other than `command.authority` (when the envelope has one) is
+    `refused(authority_changed)` with zero writes.
   - S15.4 checks pass, and another attempt holds the permit: `{ok: false, reason: "already_permitted"}`.
     The connector makes zero writes.
 - **The permit never reopens,** whatever happens: a timeout, a restart, a late ack, a lost preflight
