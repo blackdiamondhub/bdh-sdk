@@ -31,7 +31,7 @@ class _Base(unittest.TestCase):
         refused = ap.preflight(cmd)
         if refused:
             return refused
-        if cmd.control == "power":
+        if cmd.control == "power" and self.sampled != "skip":
             at = {"after": self.hub.now(), "before": self.hub.now() - 30, "none": None}[self.sampled]
             ap.report(appliance.key, {"online": True, "on": cmd.value}, command=cmd, sampled_at=at)
         return self.answer
@@ -132,6 +132,117 @@ class SampleTimeTests(_Base):
         ap.report("lamp1", {"online": True}, sampled_at=123.0)
         self.assertEqual((self.hub.reports[-1]["report_sample_time"], self.hub.reports[-1]["sampled_at"]),
                          (True, 123.0))
+
+
+class ReadingTests(_Base):
+    """§13.3 readings, as the hub settles them (BlackDiamondHub ``appliances/tests/test_h2_settle.py``
+    ``ClassATests``; same test names): a plain report, naming no command, settles an open class-A command
+    when it carries the frozen sensor sampled after the permit. The shared seam vectors (``S13.3 …``)
+    script the same cases."""
+
+    def setUp(self):
+        super().setUp()
+        self.sampled = "skip"  # the connector reports nothing bound: only plain readings can settle
+
+    def sent(self):
+        res = self.cmd("power")
+        self.assertEqual(self.hub.status(res.command_id).state, "dispatched")
+        return res.command_id
+
+    def permitted_at(self, cid):
+        return self.hub.commands[cid]["attempts"][-1]["permitted_at"]
+
+    def test_ack_then_a_reading(self):
+        cid = self.sent()
+        ap.report("lamp1", {"online": True, "on": True}, sampled_at=self.hub.now())
+        got = self.hub.status(cid)
+        self.assertEqual((got.state, got.value_observed), ("observed", True))
+        self.assertEqual([e["source"] for e in self.hub.commands[cid]["attempts"][-1]["evidence"]], ["reading"])
+
+    def test_a_reading_with_another_value_settles_nothing(self):
+        cid = self.sent()
+        ap.report("lamp1", {"online": True, "on": False}, sampled_at=self.hub.now())
+        self.assertEqual(self.hub.status(cid).state, "dispatched")
+
+    def test_a_pre_permit_sample_is_not_evidence(self):
+        cid = self.sent()
+        ap.report("lamp1", {"online": True, "on": True}, sampled_at=self.permitted_at(cid) - 5)
+        self.assertEqual(self.hub.status(cid).state, "dispatched")
+        self.assertEqual(self.hub.commands[cid]["attempts"][-1]["evidence"], [])
+
+    def test_a_067_report_without_a_sample_time_is_not_evidence(self):
+        cid = self.sent()
+        ap.report("lamp1", {"online": True, "on": True})
+        self.assertEqual(self.hub.status(cid).state, "dispatched")
+        self.assertTrue(self.hub.appliances["lamp1"]["values"]["on"])  # the value still counts as data
+
+    def test_a_066_report_counts_from_receipt_not_its_own_time(self):
+        cid = self.sent()
+        self.hub.report("lamp", {"key": "lamp1", "values": {"on": True}, "observed_at": self.permitted_at(cid) - 30})
+        self.assertEqual(self.hub.status(cid).state, "dispatched")
+        self.hub.report("lamp", {"key": "lamp1", "values": {"on": True}, "observed_at": self.hub.now() + 3600})
+        self.assertEqual(self.hub.status(cid).state, "observed")
+        ev = self.hub.commands[cid]["attempts"][-1]["evidence"][0]["observed_at"]
+        self.assertLessEqual(ev, self.hub.now())
+
+    def test_a_reading_for_another_appliance_settles_nothing(self):
+        self.hub.add("lamp2", "lamp.lights/1", values={"online": True, "on": False})
+        cid = self.sent()
+        ap.report("lamp2", {"online": True, "on": True}, sampled_at=self.hub.now())
+        self.assertEqual(self.hub.status(cid).state, "dispatched")
+
+    def test_a_reading_after_observe_by_settles_nothing(self):
+        cid = self.sent()
+        ap.report("lamp1", {"online": True, "on": True}, sampled_at=self.hub.commands[cid]["observe_by"] + 1)
+        self.assertEqual(self.hub.status(cid).state, "dispatched")
+        self.assertEqual(self.hub.commands[cid]["attempts"][-1]["evidence"], [])  # not stored (store_evidence)
+
+    def test_a_reading_before_the_ack_waits_for_it(self):
+        hub = FakeAppliances("lamp", auto_dispatch=False)
+        with install_fake_appliances(hub):
+            hub.add("lamp1", "lamp.lights/1", values={"online": True, "on": False})
+            hub.serve(lambda appliance, cmd: ap.preflight(cmd) or ap.Accepted())
+            res = ap.client.command("lamp1", "power", True, hub.ticket("lamp1", "power", True))
+            cmd = hub.begin(res.command_id)
+            hub.preflight("lamp", {"attempt_id": cmd.attempt_id, "binding_gen": cmd.binding_gen,
+                                   "auth_epoch": cmd.auth_epoch})
+            ap.report("lamp1", {"online": True, "on": True}, sampled_at=hub.now())
+            self.assertEqual(hub.status(res.command_id).state, "accepted")  # still sending: waits
+            hub.ack(cmd.attempt_id, {"result": "accepted"})
+            self.assertEqual(hub.status(res.command_id).state, "observed")
+
+    def test_a_rebind_before_reconcile_settles_nothing(self):
+        hub = FakeAppliances("lamp", auto_dispatch=False)
+        with install_fake_appliances(hub):
+            hub.add("lamp1", "lamp.lights/1", values={"online": True, "on": False})
+            hub.serve(lambda appliance, cmd: ap.preflight(cmd) or ap.Accepted())
+            res = ap.client.command("lamp1", "power", True, hub.ticket("lamp1", "power", True))
+            cmd = hub.begin(res.command_id)
+            hub.preflight("lamp", {"attempt_id": cmd.attempt_id, "binding_gen": cmd.binding_gen,
+                                   "auth_epoch": cmd.auth_epoch})
+            ap.report("lamp1", {"online": True, "on": True}, sampled_at=hub.now())
+            self.assertTrue(hub.commands[res.command_id]["attempts"][-1]["evidence"])
+            hub.rebind("lamp1")
+            hub.ack(cmd.attempt_id, {"result": "accepted"})
+            self.assertEqual(hub.status(res.command_id).state, "dispatched")
+
+    def test_a_reading_through_another_binding_is_not_stored(self):
+        cid = self.sent()
+        self.hub.rebind("lamp1")
+        ap.report("lamp1", {"online": True, "on": True}, sampled_at=self.hub.now())
+        self.assertEqual(self.hub.commands[cid]["attempts"][-1]["evidence"], [])
+
+    def test_a_class_b_command_never_settles_from_a_reading(self):
+        hub = FakeAppliances("pk")
+        with install_fake_appliances(hub):
+            hub.add("feeder", "pet_feeder/1", values={"online": True, "last_fed_at": 1000})
+            hub.serve(lambda appliance, cmd: ap.preflight(cmd) or ap.Accepted())
+            cid = hub.confirm("feeder", "feed", 1)["command_id"]  # a feed is confirmed on the screen (S14)
+            self.assertEqual(hub.commands[cid]["settle_class"], "B")
+            self.assertEqual(hub.status(cid).state, "dispatched")
+            ap.report("feeder", {"online": True, "last_fed_at": hub.now(), "last_fed_portions": 1},
+                      sampled_at=hub.now())
+            self.assertEqual(hub.status(cid).state, "dispatched")
 
 
 class FreezeTests(_Base):

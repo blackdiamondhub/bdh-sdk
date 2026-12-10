@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.67.0b2
+
+Test tooling only: no runtime or wire change.
+
+- **`FakeAppliances` settles from readings, as the hub does (§13.3).** A report that
+  names no command now settles an open class-A (value-match) command when it carries
+  the command's frozen sensor, was sampled within `permitted_at` .. `observe_by`
+  (`sampled_at` on a 0.67 report; the receipt time, or an earlier `observed_at`, on an
+  older one) and arrives through the command's binding. It is stored on the permit
+  holder and waits for that attempt's ack. Class B (attempt-bound, a Fed) still needs
+  the attempt's own correlated report, and a rebind before the reconcile settles
+  nothing. Before this, the fake counted only reports naming the command, so an app
+  could not show a power change settling as observed against it.
+- Seam vectors: seven `S13.3` reconcile cases for plain readings.
+
 ## 0.67.0b1
 
 Appliances: the hub execute path (M5 H2) and the M8 visitor-id gate. Ship to apps only

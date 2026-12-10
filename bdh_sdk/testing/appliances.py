@@ -40,8 +40,8 @@ import uuid
 from pathlib import Path
 
 from .. import appliances as ap
-from ..appliance_contracts import (SETTLE_NO_SENSOR, CommandError, check_command, check_descriptor, parse_rate,
-                                   value_digest)
+from ..appliance_contracts import (SETTLE_NO_SENSOR, SETTLE_VALUE_MATCH, CommandError, check_command,
+                                   check_descriptor, parse_rate, value_digest)
 
 __all__ = ["ExecuteHarness", "FakeAppliances", "FakeHubError", "VendorDouble", "install_fake_appliances",
            "load_seam_vectors", "run_seam_vector"]
@@ -293,6 +293,7 @@ class FakeAppliances:
                 a["history"].append((at, name, v))
             if payload.get("command_id"):
                 self._evidence(caller, a, payload)
+            self._readings(a, payload)
         return True
 
     def event(self, app_id, payload):
@@ -712,8 +713,34 @@ class FakeAppliances:
             return
         if self.evidence_after_ack_only and att["state"] == "sending":
             return  # the old rule (S16.6 test 8's negative control): early evidence is dropped
-        att["evidence"].append({"observed_at": _sample_time(payload, self.now()), "values": dict(payload["values"])})
+        att["evidence"].append({"observed_at": _sample_time(payload, self.now()), "values": dict(payload["values"]),
+                                "source": "attempt"})
         self._reconcile(rec)
+
+    def _readings(self, a, payload):
+        """§13.3, as the hub's ``store_evidence``: any report from the bound connector (naming a command or
+        not) is a reading for every open class-A command on this appliance that holds a write permit and
+        whose frozen sensor it carries, when it was sampled within ``permitted_at`` .. ``observe_by``
+        through the command's binding. Stored on the permit holder; an attempt still sending waits for its
+        ack (S16.5). Class B (attempt-bound) and C (no sensor) never settle from a reading."""
+        at = _sample_time(payload, self.now())
+        if at is None:
+            return
+        for rec in list(self.commands.values()):
+            if rec["key"] != payload.get("key") or not _open(rec) or rec["settle_class"] != SETTLE_VALUE_MATCH \
+                    or rec["binding_gen"] != a["binding_gen"]:
+                continue
+            sensor = (rec["observe"] or {}).get("sensor")
+            if not sensor or sensor not in payload["values"]:
+                continue
+            _, att = self._attempt(rec["permit"])  # (None, None) while no attempt holds the permit
+            if att is None or not att["permitted_at"] <= at or not at <= rec["observe_by"]:
+                continue
+            if self.evidence_after_ack_only and att["state"] == "sending":
+                continue  # the old rule (S16.6 test 8's negative control), for readings too
+            att["evidence"].append({"observed_at": at, "values": {sensor: payload["values"][sensor]},
+                                    "source": "reading"})
+            self._reconcile(rec)
 
     def _matches(self, rec, att, ev):
         obs = rec["observe"]
@@ -735,6 +762,8 @@ class FakeAppliances:
     def _reconcile(self, rec):
         if not _open(rec):
             return
+        if self.appliances[rec["key"]]["binding_gen"] != rec["binding_gen"]:
+            return  # rebound since: the old binding's evidence settles nothing (as the hub's reconcile)
         for att in rec["attempts"]:
             if att["state"] not in ("sent", "uncertain"):
                 continue  # evidence on a sending attempt waits for its ack (S16.5)
@@ -883,13 +912,17 @@ def run_seam_vector(section, case):
             hub.ack(attempts[step["ack"]].attempt_id, answer)
         elif "report" in step:
             cmd = attempts.get(step["report"]) if step["report"] else None
-            _, att = hub._attempt(cmd.attempt_id) if cmd else (None, None)
+            # ``after``: a plain report (no command named) timed from that attempt's permit (§13.3 readings).
+            ref = cmd or attempts.get(step.get("after"))
+            _, att = hub._attempt(ref.attempt_id) if ref else (None, None)
             # Sampled ``at`` seconds after the permit (or the claim, for an attempt that never got one).
             base = (att.get("permitted_at") or att["claimed_at"]) if att else hub.now()
             at = base + step.get("at", 0.1)
             # A 0.67 envelope: the vector's time is when the vendor sampled the values (§13.3).
             payload = {"key": step.get("key", "dev"), "values": step["values"], "observed_at": at,
                        "report_sample_time": True, "sampled_at": at}
+            if step.get("sample") == "none":  # a 0.67 report that carries no sample time
+                del payload["sampled_at"]
             if cmd is not None:
                 payload.update(command_id=cmd.command_id, attempt_id=cmd.attempt_id)
             hub.caller = step.get("caller")
