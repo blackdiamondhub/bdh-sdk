@@ -283,7 +283,8 @@ class UserWordsTests(unittest.TestCase):
         import bdh_sdk
         root = Path(bdh_sdk.__file__).parent
         files = [p for p in root.rglob("*") if p.is_file() and (
-            p.suffix in (".html", ".js", ".css") or p.name.endswith((".html.tmpl", ".js.tmpl", ".css.tmpl")))]
+            p.suffix in (".html", ".js", ".css") or p.name.endswith((".html.tmpl", ".js.tmpl", ".css.tmpl")))
+            and "runtime/static/vendor" not in p.relative_to(root).as_posix()]  # third-party Bootstrap/FA
         self.assertTrue(any(p.name == "embed.js" for p in files))
         bad = [f"{p.relative_to(root)}:{n}" for p in files
                for n, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1) if self.WORD.search(line)]

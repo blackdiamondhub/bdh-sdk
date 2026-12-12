@@ -37,6 +37,13 @@ In plugin.py, connector/contract.py and connector/__init__.py any use of
 ``importlib`` (an import, an alias or an attribute) or ``__import__`` is an
 error, whatever it loads. Tests are not checked.
 
+Off-host assets: a page loads its stylesheets, scripts and fonts from the app.
+An off-host ``<link href>``, ``<script src>`` or CSS ``@import``/``url()`` (``http://``,
+``https://`` or ``//``) in a template or .css file is reported, since the page renders
+without it while that host or its DNS is down; a warning for now (exit status unchanged)
+until the apps that still load from CDNs serve their own copies. The runtime serves Bootstrap and
+Font Awesome itself. Add ``bdh-lint: allow-offhost`` to a line to skip it.
+
 This is a lint over the source, not a sandbox: it catches mistakes and keeps
 the split visible in review, and code that sets out to hide an import (exec,
 getattr chains, sys.modules) can get past it.
@@ -47,6 +54,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 SUFFIXES = {".js", ".mjs", ".html", ".htm"}
 SKIP_PARTS = {"tests", "test", "node_modules", "vendor", ".git", "tools"}
@@ -424,6 +432,61 @@ def width_overrides(root):
     return found
 
 
+# Off-host assets: an app page loads every stylesheet, script and font from the app itself. Bootstrap
+# and Font Awesome came from jsdelivr and cdnjs until a resolver answered NXDOMAIN for
+# cdn.jsdelivr.net and pages rendered without Bootstrap; the runtime serves both now (static/vendor).
+OFFHOST_SUFFIXES = {".html", ".htm", ".css"}
+ALLOW_OFFHOST = "bdh-lint: allow-offhost"
+ASSET_TAG = re.compile(r"<(link|script)\b[^>]*>", re.I | re.S)
+ASSET_ATTR = re.compile(r"""\b(href|src)\s*=\s*["']?([^"'\s>]+)""", re.I)
+DJANGO_COMMENT = re.compile(r"\{#.*?#\}", re.S)
+CSS_REF = re.compile(r"""@import\s+(?:url\()?\s*["']?([^"')\s;]+)|url\(\s*["']?([^"')\s]+)""", re.I)
+
+
+def off_host(url):
+    """True for a URL that names another host (``http://x``, ``https://x``, ``//x``)."""
+    url = url.strip()
+    if url.startswith(("data:", "#", "{")):
+        return False
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return bool(parts.netloc) or parts.scheme in ("http", "https")
+
+
+def offhost_urls(text, css=False):
+    """[(offset, url)] for each off-host ``<link href>``/``<script src>`` (or CSS ``@import``/``url()``)."""
+    clean = _hide_comments(_blank(DJANGO_COMMENT, text))
+    found = []
+    if css:
+        found += [(m.start(), m.group(1) or m.group(2)) for m in CSS_REF.finditer(clean)]
+    else:
+        for tag in ASSET_TAG.finditer(clean):
+            a = ASSET_ATTR.search(tag.group())
+            if a:
+                found.append((tag.start(), a.group(2)))
+        for block in STYLE_BLOCK.finditer(clean):
+            found += [(block.start(2) + m.start(), m.group(1) or m.group(2)) for m in CSS_REF.finditer(block.group(2))]
+    return [(at, url) for at, url in found if off_host(url)]
+
+
+def offhost_assets(root):
+    """[(relative path, line number, url)] for each stylesheet, script or font a page loads from another host."""
+    found = []
+    for path, rel in _files(root, OFFHOST_SUFFIXES):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        raw = text.splitlines()
+        for at, url in offhost_urls(text, css=path.suffix.lower() == ".css"):
+            n = text.count("\n", 0, at) + 1
+            if ALLOW_OFFHOST not in raw[n - 1]:
+                found.append((str(rel).replace("\\", "/"), n, url))
+    return found
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     root = argv[0] if argv else "."
@@ -446,6 +509,17 @@ def main(argv=None):
         status = 1
     else:
         print("No settings width overrides.")
+    remote = offhost_assets(root)
+    for rel, n, url in remote:
+        print(f"{rel}:{n}: loads from another host: {url[:120]}")
+    if remote:
+        # A warning for now: several apps' popups and maps still load from CDNs, and app CI runs this lint
+        # at v0. It becomes an error once they serve their own copies.
+        print("\nWarning: a page loads its stylesheets, scripts and fonts from the app, never a CDN: the runtime "
+              "serves Bootstrap and Font Awesome itself ({% static 'vendor/...' %}, see base.html), and anything "
+              f"else goes in the app's static/. Add '{ALLOW_OFFHOST}' to a line to skip it. See bdh_sdk/lint.py.")
+    else:
+        print("No off-host assets.")
     split = connector_imports(root)
     for rel, n, problem in split:
         print(f"{rel}:{n}: {problem}")

@@ -15,6 +15,15 @@ identical results.
   against what comes back fails against the fake as it would on a hub (Gemstone 0.3.0b6).
 - **Rollout:** the hub's vid gate (M8) merges only after stable Gemstone and PetKit
   built on 0.67.0 are installed at both sites; the hub's pin to 0.67.0 rides with it.
+- **The runtime serves Bootstrap 5.3.3 and Font Awesome 6.0.0-beta3 itself**
+  (`runtime/static/vendor/`, the hub's copies byte for byte); `base.html` no longer loads
+  them from cdn.jsdelivr.net and cdnjs, so an app page renders when a CDN or its DNS is
+  down (cdn.jsdelivr.net answered NXDOMAIN on Mercer Island's resolvers, 2026-12-12).
+  Pages that don't extend `base.html` can use `{% static 'vendor/...' %}` too.
+- **`bdh_sdk.lint` reports off-host assets**: a `<link href>`, `<script src>` or CSS
+  `@import`/`url()` pointing at another host. A warning in this release (exit status
+  unchanged), since flights, frame, inventory, restaurants, shuttle, timers and
+  vacation_mode still load from CDNs; `bdh-lint: allow-offhost` skips a line.
 
 ## 0.67.0b2
 

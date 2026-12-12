@@ -1,2 +1,3 @@
 *.sh text eol=lf
 builder/* text eol=lf
+bdh_sdk/runtime/static/vendor/** -text
