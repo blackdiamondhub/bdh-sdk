@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.67.1 (2026-12-12)
+
+The reviewed 0.67.0 final. **0.67.0 was published early**: the release workflow publishes
+on a push to `release/*`, and the first push of the `release/0.67.0` branch released
+0.67.0 from commit 5c4fd11 (and moved `v0` there) before review. That 0.67.0 has the
+correlation-id change below except that a command with **no** correlation id kept none
+in the fake (the hub gives it a fresh UUID), and it has neither the vendored
+Bootstrap/Font Awesome nor the off-host lint. The v0.67.0 tag and release are left as
+they are; use 0.67.1. The hub, supervisor and apps pin 0.67.1.
+
+Everything listed under 0.67.0 below is in 0.67.1.
+
+## 0.67.0 (2026-12-12, published early from 5c4fd11; see 0.67.1)
+
+Final of 0.67.0b1 and 0.67.0b2 (below), and the first final since 0.64.1, so it also
+finalises 0.65.0b2 to 0.66.0b4. All 29 stable apps were checked at their stable tags
+(lint, `hub_smoke`, their tests on hub main) with 0.67.0 and with the hub's 0.66.0b4:
+identical results.
+
+- **`FakeAppliances` keeps the correlation id as the hub does.** A UUID is kept (as the
+  hub writes it), any other id becomes `uuid5(NAMESPACE_URL, "bdh:<sending app>:<id>")`
+  (`appliances.control.consumer._correlation`), and no id gets a fresh UUID, as the hub's
+  pipeline does. The connector's
+  Execute and the command record carry that, so an app matching its own non-UUID id
+  against what comes back fails against the fake as it would on a hub (Gemstone 0.3.0b6).
+- **Rollout:** the hub's vid gate (M8) merges only after stable Gemstone and PetKit
+  built on 0.67.0 are installed at both sites; the hub's pin to 0.67.0 rides with it.
+- **The runtime serves Bootstrap 5.3.3 and Font Awesome 6.0.0-beta3 itself**
+  (`runtime/static/vendor/`, the hub's copies byte for byte); `base.html` no longer loads
+  them from cdn.jsdelivr.net and cdnjs, so an app page renders when a CDN or its DNS is
+  down (cdn.jsdelivr.net answered NXDOMAIN on Mercer Island's resolvers, 2026-12-12).
+  Pages that don't extend `base.html` can use `{% static 'vendor/...' %}` too.
+- **`bdh_sdk.lint` reports off-host assets**: a `<link href>`, `<script src>` or CSS
+  `@import`/`url()` pointing at another host. A warning in this release (exit status
+  unchanged), since flights, frame, inventory, restaurants, shuttle, timers and
+  vacation_mode still load from CDNs; `bdh-lint: allow-offhost` skips a line.
+
 ## 0.67.0b2
 
 Test tooling only: no runtime or wire change.

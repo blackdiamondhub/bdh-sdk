@@ -113,6 +113,8 @@ class RoleTests(unittest.TestCase):
             if path.suffix not in {".py", ".html", ".js", ".css", ".txt"} or path.name == "qr.py":
                 continue
             rel = path.relative_to(root).as_posix()
+            if rel.startswith("runtime/static/vendor/"):  # third-party Bootstrap/Font Awesome, the hub's copies
+                continue
             words = r"dashboard" if path.name in allowed_files else r"owner|dashboard"
             for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
                 if re.search(words, line, re.I) and not any(
