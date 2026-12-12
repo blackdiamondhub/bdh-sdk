@@ -567,7 +567,8 @@ class FakeAppliances:
             "id": str(uuid.uuid4()), "key": key, "contract": a["contract"], "control": control,
             "value": normalised, "principal": principal, "via": via, "confirmation": confirmation,
             "request_id": p.get("request_id"),
-            "correlation_id": _correlation(self.app_id, p.get("correlation_id")),
+            # No id: a fresh one, as the hub's pipeline does after _correlation.
+            "correlation_id": _correlation(self.app_id, p.get("correlation_id")) or str(uuid.uuid4()),
             "issued_at": now, "send_by": send_by,
             "observe_by": send_by + (ctl.observe["within"] if ctl.observe else CONFIRM_WINDOW), "ended": False,
             # §13.5: settled by the rule frozen here, never by the live contract (a rebuild mid-command).

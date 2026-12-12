@@ -46,11 +46,18 @@ class FakeCorrelationTests(unittest.TestCase):
                     self.assertNotEqual(got, raw)
         self.assertNotEqual(self.send("lamp", "gs1"), self.send("ui", "gs1"))  # another app, another id
 
-    def test_a_uuid_is_kept_and_no_id_stays_none(self):
+    def test_a_uuid_is_kept(self):
         u = str(uuid.uuid4())
         self.assertEqual(self.send("lamp", u), u)
         self.assertEqual(self.send("lamp", u.upper()), u)  # the hub keeps the UUID, not the spelling
-        self.assertIsNone(self.send("lamp", None))
+
+    def test_no_id_gets_a_fresh_uuid_like_the_hub_pipeline(self):
+        # pipeline.py: ``correlation_id or uuid.uuid4()`` after _correlation.
+        a, b = self.send("lamp", None), self.send("ui", None)
+        for got in (a, b):
+            self.assertIsNotNone(got)
+            self.assertEqual(str(uuid.UUID(got)), got)
+        self.assertNotEqual(a, b)
 
 
 if __name__ == "__main__":

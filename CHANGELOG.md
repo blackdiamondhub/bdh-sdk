@@ -9,7 +9,8 @@ identical results.
 
 - **`FakeAppliances` keeps the correlation id as the hub does.** A UUID is kept (as the
   hub writes it), any other id becomes `uuid5(NAMESPACE_URL, "bdh:<sending app>:<id>")`
-  (`appliances.control.consumer._correlation`), and no id stays none. The connector's
+  (`appliances.control.consumer._correlation`), and no id gets a fresh UUID, as the hub's
+  pipeline does. The connector's
   Execute and the command record carry that, so an app matching its own non-UUID id
   against what comes back fails against the fake as it would on a hub (Gemstone 0.3.0b6).
 - **Rollout:** the hub's vid gate (M8) merges only after stable Gemstone and PetKit
