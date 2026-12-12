@@ -1,6 +1,18 @@
 # Changelog
 
-## 0.67.0 (2026-12-12)
+## 0.67.1 (2026-12-12)
+
+The reviewed 0.67.0 final. **0.67.0 was published early**: the release workflow publishes
+on a push to `release/*`, and the first push of the `release/0.67.0` branch released
+0.67.0 from commit 5c4fd11 (and moved `v0` there) before review. That 0.67.0 has the
+correlation-id change below except that a command with **no** correlation id kept none
+in the fake (the hub gives it a fresh UUID), and it has neither the vendored
+Bootstrap/Font Awesome nor the off-host lint. The v0.67.0 tag and release are left as
+they are; use 0.67.1. The hub, supervisor and apps pin 0.67.1.
+
+Everything listed under 0.67.0 below is in 0.67.1.
+
+## 0.67.0 (2026-12-12, published early from 5c4fd11; see 0.67.1)
 
 Final of 0.67.0b1 and 0.67.0b2 (below), and the first final since 0.64.1, so it also
 finalises 0.65.0b2 to 0.66.0b4. All 29 stable apps were checked at their stable tags

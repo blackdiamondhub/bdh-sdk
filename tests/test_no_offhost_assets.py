@@ -1,4 +1,4 @@
-"""0.67.0: app pages load every stylesheet, script and font from the app itself.
+"""0.67.1: app pages load every stylesheet, script and font from the app itself.
 
 The runtime's base.html loaded Bootstrap from cdn.jsdelivr.net and Font Awesome from cdnjs. When
 cdn.jsdelivr.net answered NXDOMAIN on Mercer Island's resolvers (2026-12-12), pages rendered without
@@ -125,7 +125,7 @@ class OffhostLint(unittest.TestCase):
             ("app/templates/app/page.html", 2, "//cdnjs.cloudflare.com/x.js"),
             ("app/templates/app/page.html", 4, "http://fonts.example/a.css"),
         ])
-        # A warning in 0.67.0 (several apps' popups and maps still load from CDNs): listed, exit status 0.
+        # A warning in 0.67.1 (several apps' popups and maps still load from CDNs): listed, exit status 0.
         self.assertEqual(status, 0)
         self.assertIn("loads from another host", out)
         self.assertIn("Warning:", out)

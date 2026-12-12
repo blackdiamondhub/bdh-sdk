@@ -1,4 +1,4 @@
-"""0.67.0: the fake hub keeps a command's correlation id the way the hub does.
+"""0.67.1: the fake hub keeps a command's correlation id the way the hub does.
 
 The hub (``appliances.control.consumer._correlation``) keeps a UUID as given and replaces any other id with
 ``uuid5(NAMESPACE_URL, "bdh:<sending app>:<id>")``; the connector's Execute carries that. Gemstone's page
