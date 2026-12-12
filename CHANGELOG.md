@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.67.0 (2026-12-12)
+
+Final of 0.67.0b1 and 0.67.0b2 (below), and the first final since 0.64.1, so it also
+finalises 0.65.0b2 to 0.66.0b4. All 29 stable apps were checked at their stable tags
+(lint, `hub_smoke`, their tests on hub main) with 0.67.0 and with the hub's 0.66.0b4:
+identical results.
+
+- **`FakeAppliances` keeps the correlation id as the hub does.** A UUID is kept (as the
+  hub writes it), any other id becomes `uuid5(NAMESPACE_URL, "bdh:<sending app>:<id>")`
+  (`appliances.control.consumer._correlation`), and no id stays none. The connector's
+  Execute and the command record carry that, so an app matching its own non-UUID id
+  against what comes back fails against the fake as it would on a hub (Gemstone 0.3.0b6).
+- **Rollout:** the hub's vid gate (M8) merges only after stable Gemstone and PetKit
+  built on 0.67.0 are installed at both sites; the hub's pin to 0.67.0 rides with it.
+
 ## 0.67.0b2
 
 Test tooling only: no runtime or wire change.

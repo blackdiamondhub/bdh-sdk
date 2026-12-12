@@ -566,7 +566,8 @@ class FakeAppliances:
         rec = {
             "id": str(uuid.uuid4()), "key": key, "contract": a["contract"], "control": control,
             "value": normalised, "principal": principal, "via": via, "confirmation": confirmation,
-            "request_id": p.get("request_id"), "correlation_id": p.get("correlation_id"),
+            "request_id": p.get("request_id"),
+            "correlation_id": _correlation(self.app_id, p.get("correlation_id")),
             "issued_at": now, "send_by": send_by,
             "observe_by": send_by + (ctl.observe["within"] if ctl.observe else CONFIRM_WINDOW), "ended": False,
             # §13.5: settled by the rule frozen here, never by the live contract (a rebuild mid-command).
@@ -979,6 +980,18 @@ def run_seam_vector(section, case):
 def _authority(contract, salt):
     """A fake admitted-authority digest (the hub's is over the effective contract it admitted)."""
     return hashlib.sha256(f"{contract}|{salt}".encode()).hexdigest()
+
+
+def _correlation(app_id, raw):
+    """The correlation id as the hub keeps it (``appliances.control.consumer._correlation``): a UUID as given,
+    any other id namespaced to the sending app (``uuid5(NAMESPACE_URL, "bdh:<app>:<raw>")``), none as none.
+    An app that matches its own id against the command it gets back sees what it would see on a real hub."""
+    if raw is None:
+        return None
+    try:
+        return str(uuid.UUID(raw))
+    except ValueError:
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"bdh:{app_id}:{raw}"))
 
 
 def _open(rec):
