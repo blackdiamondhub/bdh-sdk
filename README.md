@@ -1520,7 +1520,10 @@ and the hub proxies to it inside an iframe.
   The hub sends the app `{bdh: 1, type: 'screensaver', on}` when its
   screensaver comes up (`on: true`) and goes away (`on: false`), posted to the
   app's origin only; listen with `bdh.on('screensaver', function (d) {...})`
-  (e.g. to put a wall-display page back in its resting state). Any hub
+  (e.g. to put a wall-display page back in its resting state). It is a
+  transition notification with no replay: a frame that loads while the saver
+  is already up gets no `on: true` for it (only the `on: false` when it goes
+  away) and hears `on: true` at the saver's next start. Any hub
   version without it simply never sends it.
   `bdh.stats(fn)` adds the object `fn()` returns to the hub's remote
   `frame state` (development only). While the hub's remote is on it can drive
