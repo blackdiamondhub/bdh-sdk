@@ -1517,6 +1517,11 @@ and the hub proxies to it inside an iframe.
 - `bdh/embed.js` talks to the hub shell with `postMessage` (title, resize,
   activity, navigate, toast, theme, open-overlay). `theme` sends the page's
   background colour so the hub paints it behind the frame (no white flash).
+  The hub sends the app `{bdh: 1, type: 'screensaver', on}` when its
+  screensaver comes up (`on: true`) and goes away (`on: false`), posted to the
+  app's origin only; listen with `bdh.on('screensaver', function (d) {...})`
+  (e.g. to put a wall-display page back in its resting state). Any hub
+  version without it simply never sends it.
   `bdh.stats(fn)` adds the object `fn()` returns to the hub's remote
   `frame state` (development only). While the hub's remote is on it can drive
   the app's frame: the first `remote` message loads `bdh/embed-remote.js`, which
