@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.67.2b1 (2026-12-16)
+
+- **Secret-looking query values never reach a log line** (bdh-app-voice#47). uvicorn logs
+  every websocket handshake with its full query string (`"WebSocket /path?..." [accepted]`,
+  `... 403`) even with `access_log=False`, so the display's signed screen id
+  (`/voice/api/listen?...&screen=...`) sat in the voice container's log. New
+  `bdh_sdk.logredact`: `redact(text)` replaces the value of each query parameter whose
+  name is secret-looking with `[redacted]` and keeps the name. Names, percent-decoded and
+  case-folded: exactly `screen`, `sig`, `code`, `pin`, `otp`, `session`, `ticket`, `pwd`,
+  `jwt`, or containing `token`, `key`, `secret`, `signature`, `password`, `passwd`,
+  `credential`, `auth`, `hmac`. Separators `? & ;` and their percent-encodings, `=` or
+  `%3D`; the value ends at `& ; #`, whitespace, a quote, `< > \` or `%26`. Idempotent.
+- The runtime installs it for every record before anything logs (`runtime.main`,
+  `runtime.setup`, headless `setup`) as a chained record factory, and as a handler filter
+  on uvicorn's handlers (`log_config=logredact.uvicorn_log_config()`), the Django console
+  handler and the headless root handlers. Args are redacted one by one, so formatters
+  that read `record.args` keep working; a record whose message still holds a secret is
+  flattened. Exception and stack text are redacted too.
+- `identity.verify` logs a replayed signature's path without its query.
+- Limits: a value logged without a `name=` before it (a bare token in a message, a header
+  dump) is not recognised; neither is a name outside the list. Lines written before this
+  version are not rewritten; they age out with the normal app update and Docker log
+  rotation.
+
 ## 0.67.1 (2026-12-12)
 
 The reviewed 0.67.0 final. **0.67.0 was published early**: the release workflow publishes

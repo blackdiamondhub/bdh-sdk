@@ -97,6 +97,10 @@ def app_spec():
 
 def setup():
     """Configure Django for the app and point the SDK at the broker."""
+    from .. import logredact
+
+    # Before anything logs: secret-looking query values never reach a log line (#47).
+    logredact.install()
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "bdh_sdk.runtime.settings")
     from .. import rpc
 
@@ -114,6 +118,9 @@ def main(argv=None):
     A headless app (``PluginSpec(headless=True)``) is served without Django
     by :mod:`bdh_sdk.runtime.headless` instead.
     """
+    from .. import logredact
+
+    logredact.install()
     spec = app_spec()
     if spec.headless:
         from . import headless
@@ -137,4 +144,6 @@ def main(argv=None):
         access_log=False,
         proxy_headers=False,
         server_header=False,
+        # uvicorn logs every websocket handshake with its query string, access log or not.
+        log_config=logredact.uvicorn_log_config(),
     )
