@@ -7,14 +7,16 @@
   `... 403`) even with `access_log=False`, so the display's signed screen id
   (`/voice/api/listen?...&screen=...`) sat in the voice container's log. New
   `bdh_sdk.logredact`: `redact(text)` replaces the value of each query parameter whose
-  name is secret-looking with `[redacted]` and keeps the name. A parameter list starts
-  after a raw `?` or `#` (the fragment is its own list) or at `&`/`;` followed by
-  `name=`; pairs split on raw `&`/`;` only, so a `%26` inside a value stays in it. A
-  name is secret if, percent-decoded, it is one of the exact names (`screen`, `sig`,
-  `code`, `pin`, `otp`, `session`, `ticket`, `token`, `key`, `secret`, ...) or one of its
-  words, split on `_ - . ~ +` and camelCase, is one (`api_key`, `apiKey`,
-  `X-Amz-Signature`, `id-token`); `keyboard`, `author`, `pinned` are not. A redirect
-  target nested in a value is scanned too, raw or percent-encoded (one level).
+  name is secret-looking with `[redacted]` and keeps the name. The rule is anchored on
+  names, not URL structure: a name counts wherever it follows a boundary (start,
+  whitespace, `? & # ; / ! " ' ( , =`, or `%3F %26 %23 %2F %3B`) and is followed by `=`
+  or `%3D`, so queries, fragments, hash routes and nested redirect targets are all
+  covered. A value runs to a raw `&`, `#`, whitespace, `"`, `'`, `<`, `>` or the end (a
+  `%26`, `;`, `?` or backslash inside it is part of it); after `%3D` it also stops at
+  `%26` and `%23`. A name is secret if, percent-decoded, it is one of the exact names
+  (`screen`, `sig`, `code`, `pin`, `otp`, `session`, `ticket`, `token`, `key`, `secret`,
+  ...) or one of its words, split on `_ - . ~ +` and camelCase, is one (`api_key`,
+  `apiKey`, `X-Amz-Signature`, `id-token`); `keyboard`, `author`, `pinned` are not.
   Idempotent. The vectors are `bdh_sdk/testing/logredact_vectors.json`, shared with the
   hub MCP and the BDH Display.
 - Redaction is on output only: `RedactFormatter` wraps a handler's formatter and
@@ -22,10 +24,12 @@
   them as logged. The runtime wraps uvicorn's formatters
   (`log_config=logredact.uvicorn_log_config()`), the Django console handler's, and the
   headless root handlers' (`logredact.protect(handler)`). A line with no `=` or `%3D` is
-  not scanned. A handler an app adds itself is its own to protect.- `identity.verify` logs a replayed signature's path without its query.
+  not scanned. A handler an app adds itself is its own to protect.
+- `identity.verify` logs a replayed signature's path without its query.
 - Limits: a value logged without a `name=` before it (a bare token in a message, a header
   dump) is not recognised; neither is a name outside the list, nor doubly encoded
-  nesting (`%253F`). Lines written before this
+  nesting (`%253F`), nor a name after a non-boundary character (`x:token=`). A secret
+  value containing a raw `'` ends at it, so the rest of that value is logged. Lines written before this
   version are not rewritten; they age out with the normal app update and Docker log
   rotation.
 

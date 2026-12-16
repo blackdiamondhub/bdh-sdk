@@ -11,32 +11,31 @@ and formatters see them as they were. The runtime protects its own handlers: uvi
 (:func:`protect`). A handler an app adds itself is its own to protect.
 
 The rule (the hub's MCP read side and the BDH Display port it; all three load
-``bdh_sdk/testing/logredact_vectors.json``):
+``bdh_sdk/testing/logredact_vectors.json``) is anchored on names, not on URL structure:
+where a name sits (query, fragment, a route in a fragment, a nested redirect target, a
+bare ``a=1&b=2`` string) doesn't matter.
 
-- **Parameter lists.** A list starts after a raw ``?`` (query) or ``#`` (fragment), or
-  at a raw ``&`` or ``;`` directly followed by ``name=``. Pairs are split on raw ``&``
-  and ``;`` only. A ``%26`` inside a value is part of the value. The list ends at
-  whitespace, a quote, ``<``, ``>`` or a backslash. A ``#`` ends a query, and the
-  fragment after it is scanned as its own list, so a query value never runs into it. A
-  fragment that starts with a route (``#/callback?screen=...``: a leading ``/`` or ``!``
-  and no ``=`` before the first ``?``) keeps the route up to that ``?``; the parameters
-  follow it. Any other fragment (``#token=ab?cd``) is one parameter list.
+- **Names.** A name is a run of ``A-Z a-z 0-9 . _ ~ + -`` and percent escapes other than
+  ``%3D %3F %26 %23 %2F %3B``. It counts when it directly follows a boundary (the start of
+  the text, whitespace, one of ``? & # ; / ! " ' ( , =``, or ``%3F %26 %23 %2F %3B`` in
+  any case) and is directly followed by ``=`` or ``%3D``.
 - **Secret names.** A name is secret when, percent-decoded, it is one of :data:`EXACT`
   (case-insensitive), or one of its words is in :data:`WORDS`. Words are split on
   ``_ - . ~ +`` and camelCase. So ``api_key``, ``apiKey``, ``X-Amz-Signature`` and
   ``id-token`` are secret; ``keyboard``, ``author``, ``pinned`` and ``zip_code`` are not.
-- **Redaction.** A secret pair's non-empty value becomes :data:`MARK` and the name
-  stays. Repeated keys are each redacted. Redaction is idempotent.
-- **Nested URLs.** A non-secret value holding a raw ``?`` or ``#`` (an unencoded
-  redirect target) is scanned as its own text. Encoded nesting
-  (``next=%2Fcb%3Ftoken%3D...``) is a separate scan over the whole line, with the
-  encoded delimiters: ``%3F`` and ``%23`` start lists, ``%26`` and ``%3B`` split
-  pairs, ``%3D`` splits name from value, and a value's start counts too. One level of
-  encoding only.
+- **Values.** After ``=`` a value runs to the first raw ``&``, ``#``, whitespace, ``"``,
+  ``'``, ``<``, ``>`` or the end, so a ``%26``, ``;``, ``?``, ``/`` or backslash inside it
+  is part of it. After ``%3D`` it also stops at ``%26`` and ``%23``. A secret name's
+  non-empty value becomes :data:`MARK` and the name stays. Repeated keys are each
+  redacted. Redaction is idempotent.
+- A non-secret value is not skipped: the scan goes on inside it, so a nested redirect
+  target (``next=%2Fcb%3Ftoken%3D...``) is covered, at one level of encoding.
 
 Not covered: a value with no ``name=`` before it (a bare token in a message, a header
-dump), names outside the list, doubly encoded nesting, handlers the runtime doesn't own,
-``print()`` and direct writes to ``sys.stdout``/``sys.stderr``.
+dump); names outside the list; a name after a character that is not a boundary
+(``x:token=``); doubly encoded nesting (``%253D``); the part of a secret value after a raw
+``'`` (the value ends at the quote); handlers the runtime doesn't own; ``print()`` and
+direct writes to ``sys.stdout``/``sys.stderr``.
 """
 import copy
 import importlib
@@ -44,7 +43,7 @@ import logging
 import re
 from urllib.parse import unquote
 
-__all__ = ["EXACT", "MARK", "WORDS", "RedactFormatter", "formatter", "protect", "redact", "secret_name",
+__all__ = ["EXACT", "MARK", "WORDS", "RedactFormatter", "formatter", "mask", "protect", "redact", "secret_name",
            "uvicorn_log_config"]
 
 MARK = "[redacted]"
@@ -61,18 +60,15 @@ WORDS = frozenset({
     "credentials", "auth", "hmac", "jwt", "otp", "apikey", "sessionid",
 })
 
-_NAME = re.compile(r"[A-Za-z0-9._~%+-]+\Z")
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _SPLIT = re.compile(r"[_.~+-]+")
-_RAW_AHEAD = re.compile(r"[A-Za-z0-9._~%+-]+=")
-_ENC_AHEAD = re.compile(r"(?i)(?:(?!%3d|%3f|%26|%3b|%23)[A-Za-z0-9._~%+-])+%3d")
-_STOPS = frozenset("\"'<>\\")
-
-# (query start, fragment start, pair separators, name/value separator) per level
-_RAW = (("?",), ("#",), ("&", ";"), "=")
-_ENC = (("%3f",), ("%23",), ("%26", "%3b"), "%3d")
-ROUTE_STARTS = ("/", "!")
-ROUTE_STARTS_ENC = ("/", "!", "%2f", "%21")
+_NAME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+-")
+_HEX = frozenset("0123456789ABCDEFabcdef")
+_BOUNDARY = frozenset("?&#;/!\"'(,=")
+_BOUNDARY_ENC = frozenset({"%3f", "%26", "%23", "%2f", "%3b"})
+_NOT_NAME_ENC = _BOUNDARY_ENC | {"%3d"}
+_VALUE_STOPS = frozenset("&#\"'<>")
+_VALUE_STOPS_ENC = frozenset({"%26", "%23"})
 
 
 def _decode(name):
@@ -92,126 +88,78 @@ def secret_name(name):
     return any(w.lower() in WORDS for w in _SPLIT.split(_CAMEL.sub("_", name)) if w)
 
 
-def _stop(c):
-    return c.isspace() or c in _STOPS
+def _boundary(text, i):
+    if i == 0:
+        return True
+    c = text[i - 1]
+    return c.isspace() or c in _BOUNDARY or (i >= 3 and text[i - 3:i].lower() in _BOUNDARY_ENC)
 
 
-def _at(text, i, tokens, enc):
-    for t in tokens:
-        part = text[i:i + len(t)]
-        if (part.lower() if enc else part) == t:
-            return len(t)
-    return 0
-
-
-def _ahead(text, j, enc):
-    return (_ENC_AHEAD if enc else _RAW_AHEAD).match(text, j) is not None
-
-
-def _pair(pair, mark, enc, out):
-    eq = _ENC[3] if enc else "="
-    idx = pair.lower().find(eq) if enc else pair.find(eq)
-    if idx <= 0:
-        out.append(pair)
-        return
-    name, sep, value = pair[:idx], pair[idx:idx + len(eq)], pair[idx + len(eq):]
-    if value and value != mark and _NAME.match(name) and secret_name(name):
-        out.append(name + sep + mark)
-    elif not enc and ("?" in value or "#" in value):
-        out.append(name + sep + _scan(value, mark, False))  # an unencoded nested URL
-    else:
-        out.append(pair)
-
-
-def _list(text, i, mark, enc, frag, out):
-    """Scan one parameter list from ``i``; returns where it ended."""
-    qstart, fstart, seps, eq = _ENC if enc else _RAW
-    n = len(text)
-    # A fragment is a route (#/callback?screen=...) only if it starts with / or ! and has no
-    # = before its first ?; otherwise (#token=ab?cd) it is one parameter list.
-    route = frag and _at(text, i, ROUTE_STARTS_ENC if enc else ROUTE_STARTS, enc) > 0
-    while True:
-        j = i
-        while j < n:
-            c = text[j]
-            if _stop(c) or (enc and c in "&;#"):
-                break
-            if _at(text, j, seps, enc) or (not frag and _at(text, j, fstart, enc)):
-                break
-            if route and _at(text, j, (eq,), enc):
-                route = False  # an assignment before the ?: a parameter list, not a route
-            if route and _at(text, j, qstart, enc):
-                break
+def _name_end(text, i):
+    j, n = i, len(text)
+    while j < n:
+        c = text[j]
+        if c in _NAME_CHARS:
             j += 1
-        if route and j < n:
-            q = _at(text, j, qstart, enc)
-            if q:
-                # keep the route and its ?; what follows is the parameter list
-                out.append(text[i:j + q])
-                i = j + q
-                route = False
-                continue
-        route = False
-        _pair(text[i:j], mark, enc, out)
-        if j >= n or _stop(text[j]):
-            return j
-        k = _at(text, j, seps, enc)
-        if k:
-            out.append(text[j:j + k])
-            i = j + k
-            continue
-        k = 0 if frag else _at(text, j, fstart, enc)
-        if k:
-            out.append(text[j:j + k])
-            return _list(text, j + k, mark, enc, True, out)
-        return j  # an encoded list ends at a raw delimiter
+        elif (c == "%" and j + 2 < n and text[j + 1] in _HEX and text[j + 2] in _HEX
+              and text[j:j + 3].lower() not in _NOT_NAME_ENC):
+            j += 3
+        else:
+            break
+    return j
 
 
-def _scan(text, mark, enc):
-    qstart, fstart, seps, _ = _ENC if enc else _RAW
-    out, i, n = [], 0, len(text)
-    if enc and _ahead(text, 0, enc):
-        i = _list(text, 0, mark, enc, False, out)
+def _value_end(text, j, enc):
+    n = len(text)
+    while j < n:
+        c = text[j]
+        if c.isspace() or c in _VALUE_STOPS or (enc and c == "%" and text[j:j + 3].lower() in _VALUE_STOPS_ENC):
+            break
+        j += 1
+    return j
+
+
+def mask(text, mark=MARK):
+    """``(text, n)``: ``text`` with ``n`` secret values replaced by ``mark``. No cheap path."""
+    out, last, count, i, n = [], 0, 0, 0, len(text)
     while i < n:
-        k = _at(text, i, qstart, enc)
-        if k:
-            out.append(text[i:i + k])
-            i = _list(text, i + k, mark, enc, False, out)
+        if not _boundary(text, i):
+            i += 1
             continue
-        k = _at(text, i, fstart, enc)
-        if k:
-            out.append(text[i:i + k])
-            i = _list(text, i + k, mark, enc, True, out)
+        j = _name_end(text, i)
+        if j == i:
+            i += 1
             continue
-        k = _at(text, i, seps, enc)
-        if k and _ahead(text, i + k, enc):
-            out.append(text[i:i + k])
-            i = _list(text, i + k, mark, enc, False, out)
+        if text.startswith("=", j):
+            v, enc = j + 1, False
+        elif text[j:j + 3].lower() == "%3d":
+            v, enc = j + 3, True
+        else:
+            i = j
             continue
-        if enc and text[i] == "=" and _ahead(text, i + 1, enc):
-            # an encoded query as a raw value (``data=token%3D...``): the value's start counts
-            out.append("=")
-            i = _list(text, i + 1, mark, enc, False, out)
+        if not secret_name(text[i:j]):
+            i = v  # the scan goes on inside a non-secret value (a nested redirect target)
             continue
-        out.append(text[i])
-        i += 1
-    return "".join(out)
+        e = _value_end(text, v, enc)
+        if e > v and text[v:e] != mark:
+            out.append(text[last:v])
+            out.append(mark)
+            last = e
+            count += 1
+        i = max(e, v)
+    if not count:
+        return text, 0
+    out.append(text[last:])
+    return "".join(out), count
 
 
 def redact(text, mark=MARK):
-    """``text`` with the value of every secret-looking query parameter replaced by ``mark``."""
+    """``text`` with the value of every secret-looking parameter replaced by ``mark``."""
     if not isinstance(text, str):
         return text
-    lower = text.lower()
-    has_enc = "%3d" in lower
-    if "=" not in text and not has_enc:
+    if "=" not in text and "%3d" not in text.lower():
         return text  # the cheap path: nothing query-like, nothing scanned
-    if "=" in text:
-        text = _scan(text, mark, False)
-    if has_enc:
-        text = _scan(text, mark, True)
-    return text
-
+    return mask(text, mark)[0]
 
 class RedactFormatter(logging.Formatter):
     """Formats with ``inner`` and redacts the result. The record is not touched."""
