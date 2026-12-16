@@ -122,6 +122,8 @@ def main(argv=None):
     import uvicorn
     from django.core.management import call_command
 
+    from .. import logredact
+
     try:
         setup()
         call_command("migrate", interactive=False, verbosity=1)
@@ -137,4 +139,6 @@ def main(argv=None):
         access_log=False,
         proxy_headers=False,
         server_header=False,
+        # uvicorn logs every websocket handshake with its query string, access log or not.
+        log_config=logredact.uvicorn_log_config(),
     )

@@ -166,7 +166,8 @@ def verify(token, method, path, headers, body=None, now=None, max_skew=MAX_SKEW,
         return None
     cache = NONCES if nonces is None else nonces
     if not cache.add(nonce, ts + max_skew, now=current):
-        log.warning("refused a replayed hub signature for %s %s", method, path)
+        # The path only: a query may carry a credential (#47).
+        log.warning("refused a replayed hub signature for %s %s", method, path.split("?", 1)[0])
         return None
     try:
         return decode_identity(ident) or {}

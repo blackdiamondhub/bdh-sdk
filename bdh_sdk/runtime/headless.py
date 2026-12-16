@@ -194,8 +194,13 @@ def application(spec, token=None):
 
 def setup(spec):
     """Configure logging, time zone and the broker, then run the app's ``startup``."""
+    from .. import logredact
+
     logging.basicConfig(level=os.environ.get("BDH_LOG_LEVEL", "INFO"),
                         format="%(levelname)s %(name)s: %(message)s")
+    # Secret-looking query values out of the root handlers' output (#47).
+    for handler in logging.getLogger().handlers:
+        logredact.protect(handler)
     tz = os.environ.get("BDH_TIME_ZONE")
     if tz and hasattr(time, "tzset"):
         # What Django does with TIME_ZONE, so local time matches the Django runtime.
