@@ -17,7 +17,9 @@ The rule (the hub's MCP read side and the BDH Display port it; all three load
   at a raw ``&`` or ``;`` directly followed by ``name=``. Pairs are split on raw ``&``
   and ``;`` only. A ``%26`` inside a value is part of the value. The list ends at
   whitespace, a quote, ``<``, ``>`` or a backslash. A ``#`` ends a query, and the
-  fragment after it is scanned as its own list, so a query value never runs into it.
+  fragment after it is scanned as its own list, so a query value never runs into it. A
+  fragment that starts with a route (``#/callback?screen=...``) keeps the route up to its
+  first ``?``; the parameters follow it.
 - **Secret names.** A name is secret when, percent-decoded, it is one of :data:`EXACT`
   (case-insensitive), or one of its words is in :data:`WORDS`. Words are split on
   ``_ - . ~ +`` and camelCase. So ``api_key``, ``apiKey``, ``X-Amz-Signature`` and
@@ -120,8 +122,9 @@ def _pair(pair, mark, enc, out):
 
 def _list(text, i, mark, enc, frag, out):
     """Scan one parameter list from ``i``; returns where it ended."""
-    _, fstart, seps, _ = _ENC if enc else _RAW
+    qstart, fstart, seps, _ = _ENC if enc else _RAW
     n = len(text)
+    route = frag  # a fragment may start with a route: #/callback?screen=...
     while True:
         j = i
         while j < n:
@@ -130,7 +133,18 @@ def _list(text, i, mark, enc, frag, out):
                 break
             if _at(text, j, seps, enc) or (not frag and _at(text, j, fstart, enc)):
                 break
+            if route and _at(text, j, qstart, enc):
+                break
             j += 1
+        if route and j < n:
+            q = _at(text, j, qstart, enc)
+            if q:
+                # keep the route and its ?; what follows is the parameter list
+                out.append(text[i:j + q])
+                i = j + q
+                route = False
+                continue
+        route = False
         _pair(text[i:j], mark, enc, out)
         if j >= n or _stop(text[j]):
             return j
