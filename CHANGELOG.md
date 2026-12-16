@@ -7,20 +7,25 @@
   `... 403`) even with `access_log=False`, so the display's signed screen id
   (`/voice/api/listen?...&screen=...`) sat in the voice container's log. New
   `bdh_sdk.logredact`: `redact(text)` replaces the value of each query parameter whose
-  name is secret-looking with `[redacted]` and keeps the name. Names, percent-decoded and
-  case-folded: exactly `screen`, `sig`, `code`, `pin`, `otp`, `session`, `ticket`, `pwd`,
-  `jwt`, or containing `token`, `key`, `secret`, `signature`, `password`, `passwd`,
-  `credential`, `auth`, `hmac`. Separators `? & ;` and their percent-encodings, `=` or
-  `%3D`; the value ends at `& ; #`, whitespace, a quote, `< > \` or `%26`. Idempotent.
-- The runtime installs it for every record before anything logs (`runtime.main`,
-  `runtime.setup`, headless `setup`) as a chained record factory, and as a handler filter
-  on uvicorn's handlers (`log_config=logredact.uvicorn_log_config()`), the Django console
-  handler and the headless root handlers. Args are redacted one by one, so formatters
-  that read `record.args` keep working; a record whose message still holds a secret is
-  flattened. Exception and stack text are redacted too.
-- `identity.verify` logs a replayed signature's path without its query.
+  name is secret-looking with `[redacted]` and keeps the name. A parameter list starts
+  after a raw `?` or `#` (the fragment is its own list) or at `&`/`;` followed by
+  `name=`; pairs split on raw `&`/`;` only, so a `%26` inside a value stays in it. A
+  name is secret if, percent-decoded, it is one of the exact names (`screen`, `sig`,
+  `code`, `pin`, `otp`, `session`, `ticket`, `token`, `key`, `secret`, ...) or one of its
+  words, split on `_ - . ~ +` and camelCase, is one (`api_key`, `apiKey`,
+  `X-Amz-Signature`, `id-token`); `keyboard`, `author`, `pinned` are not. A redirect
+  target nested in a value is scanned too, raw or percent-encoded (one level).
+  Idempotent. The vectors are `bdh_sdk/testing/logredact_vectors.json`, shared with the
+  hub MCP and the BDH Display.
+- Redaction is on output only: `RedactFormatter` wraps a handler's formatter and
+  redacts the text it produces; log records are never changed, so other handlers see
+  them as logged. The runtime wraps uvicorn's formatters
+  (`log_config=logredact.uvicorn_log_config()`), the Django console handler's, and the
+  headless root handlers' (`logredact.protect(handler)`). A line with no `=` or `%3D` is
+  not scanned. A handler an app adds itself is its own to protect.- `identity.verify` logs a replayed signature's path without its query.
 - Limits: a value logged without a `name=` before it (a bare token in a message, a header
-  dump) is not recognised; neither is a name outside the list. Lines written before this
+  dump) is not recognised; neither is a name outside the list, nor doubly encoded
+  nesting (`%253F`). Lines written before this
   version are not rewritten; they age out with the normal app update and Docker log
   rotation.
 

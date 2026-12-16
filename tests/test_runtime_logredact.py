@@ -4,10 +4,11 @@ uvicorn logs every websocket handshake with the full query string, accepted or r
 even with ``access_log=False``. The display's listen URL carries its signed screen id in
 the query, so the voice container's log held it. This runs ``runtime.main()`` in a
 subprocess, once per websocket implementation uvicorn has here, makes the requests that
-log a URL (accepted and refused websockets, an app's own ``log.info`` and
-``log.exception``, a replayed signature) with fake secrets under several names, and
-checks the whole stdout+stderr: no secret value, a ``[redacted]`` marker per planted
-name, and the harmless parameters intact.
+log a URL (accepted websockets, one refused by the runtime with 403 and one a signed
+route answers with its own 409, an app's own ``log.info`` and ``log.exception``, a
+replayed signature) with fake secrets under several names, and checks the whole
+stdout+stderr: no secret value, and one exact redacted line per kind with the path,
+status and harmless parameters intact.
 """
 import os
 import secrets
@@ -74,7 +75,14 @@ async def listen(scope, receive, send):
     await send({"type": "websocket.close", "code": 1000})
 
 
-websocket_urlpatterns = [path("demo/listen", listen)]
+async def deny(scope, receive, send):
+    # a signed handshake the route itself answers with its own status (ASGI denial response)
+    await receive()
+    await send({"type": "websocket.http.response.start", "status": 409, "headers": []})
+    await send({"type": "websocket.http.response.body", "body": b"no"})
+
+
+websocket_urlpatterns = [path("demo/listen", listen), path("demo/deny", deny)]
 '''
 
 
@@ -194,14 +202,16 @@ class RuntimeLogRedactTests(unittest.TestCase):
         port, proc, log, stop = self._serve(ws)
         fake = {n: secrets.token_urlsafe(24) for n in ("screen", "token", "sig", "api_key", "X-Amz-Signature",
                                                         "nested")}
-        listen = (f"/demo/listen?display=192.168.1.99&v=1.21&screen={fake['screen']}&token={fake['token']}"
-                  f"&sig={fake['sig']}&api_key={fake['api_key']}&X-Amz-Signature={fake['X-Amz-Signature']}"
-                  f"&next=%2Fcb%3Ftoken%3D{fake['nested']}%26x%3D1")
-        echo = listen.replace("/demo/listen", "/demo/echo")
+        query = (f"display=192.168.1.99&v=1.21&screen={fake['screen']}&token={fake['token']}"
+                 f"&sig={fake['sig']}&api_key={fake['api_key']}&X-Amz-Signature={fake['X-Amz-Signature']}"
+                 f"&next=%2Fcb%3Ftoken%3D{fake['nested']}%26x%3D1")
+        red = ("display=192.168.1.99&v=1.21&screen=[redacted]&token=[redacted]&sig=[redacted]"
+               "&api_key=[redacted]&X-Amz-Signature=[redacted]&next=%2Fcb%3Ftoken%3D[redacted]%26x%3D1")
+        listen, deny, echo = (f"/demo/{p}?{query}" for p in ("listen", "deny", "echo"))
 
         self.assertIn(" 101 ", _ws(port, listen, signed=True))       # accepted
-        self.assertIn(" 403 ", _ws(port, listen, signed=False))      # refused (unsigned)
-        self.assertIn(" 403 ", _ws(port, listen.replace("/demo/listen", "/demo/other"), signed=False))
+        self.assertIn(" 403 ", _ws(port, listen, signed=False))      # refused by the runtime (unsigned)
+        self.assertIn(" 409 ", _ws(port, deny, signed=True))         # signed, refused by the route itself
         headers = _headers(echo, True)
         self.assertIn(" 200 ", _get(port, echo, headers))           # the app's own log lines
         _get(port, echo, headers)                                   # replayed signature
@@ -211,18 +221,16 @@ class RuntimeLogRedactTests(unittest.TestCase):
 
         for name, value in fake.items():
             self.assertFalse(value in out, f"{ws}: the {name} value is in the runtime log")
-        for name in ("screen", "token", "sig", "api_key", "X-Amz-Signature"):
-            self.assertIn(f"{name}=[redacted]", out, ws)
-        self.assertIn("token%3D[redacted]", out, ws)
-        self.assertIn("display=192.168.1.99&v=1.21", out, ws)
-        # each kind of line was produced (so the absence above means something)
-        self.assertIn("WebSocket /demo/listen?", out, ws)
-        self.assertIn("[accepted]", out, ws)
-        self.assertIn("403", out, ws)
-        self.assertIn("request /demo/echo?", out, ws)
-        self.assertIn("literal http://", out, ws)
-        self.assertIn("ValueError: could not open /demo/echo?", out, ws)
-        self.assertIn("refused a replayed hub signature for GET /demo/echo", out, ws)
+        # one specific line per kind, so the absence above means something
+        self.assertIn(f'"WebSocket /demo/listen?{red}" [accepted]', out, ws)
+        self.assertIn(f'"WebSocket /demo/listen?{red}" 403', out, ws)
+        self.assertIn(f'"WebSocket /demo/deny?{red}" 409', out, ws)
+        self.assertIn(f"request /demo/echo?{red}\n", out, ws)
+        self.assertIn(f"literal http://127.0.0.1/demo/echo?{red}\n", out, ws)
+        self.assertIn(f"ValueError: could not open /demo/echo?{red}\n", out, ws)
+        # the replay warning names the path only
+        self.assertIn("refused a replayed hub signature for GET /demo/echo\n", out, ws)
+        self.assertNotIn("refused a replayed hub signature for GET /demo/echo?", out, ws)
 
 
 if __name__ == "__main__":

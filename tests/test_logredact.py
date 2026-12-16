@@ -1,242 +1,189 @@
-"""bdh_sdk.logredact: secret-looking query values never reach a log line (bdh-app-voice#47).
+"""bdh_sdk.logredact: secret-looking query values never reach a protected handler's output
+(bdh-app-voice#47).
 
-The vectors cover the class (any credential-looking parameter name, in any of the URL
-spellings a log line can hold), not only the display's ``screen`` id.
+The vectors live in ``bdh_sdk/testing/logredact_vectors.json``, shared with the hub MCP's
+read-side redaction and the BDH Display's LogRedact, and cover the class (any
+credential-looking parameter name, in any URL spelling a log line can hold).
 """
 import io
+import json
 import logging
+import logging.config
 import unittest
+from importlib import resources
 
 from bdh_sdk import logredact
 from bdh_sdk.logredact import MARK, redact
 
-FAKE = "Zm9vYmFyLmZha2UtdmFsdWU6ODAwMA"  # a fake value; never a real credential
 
-# (input, expected) pairs. Shared with the hub MCP's copy of the rule and the display's
-# LogRedact (their tests carry the same table).
-VECTORS = [
-    # the leak itself: the display's listen URL, as uvicorn logs it
-    (f'"WebSocket /voice/api/listen?display=192.168.1.99&v=1.21&screen={FAKE}" [accepted]',
-     f'"WebSocket /voice/api/listen?display=192.168.1.99&v=1.21&screen={MARK}" [accepted]'),
-    (f"/x?screen={FAKE}", f"/x?screen={MARK}"),
-    # exact names
-    (f"/x?sig={FAKE}&code={FAKE}&pin=1234&otp=987654", f"/x?sig={MARK}&code={MARK}&pin={MARK}&otp={MARK}"),
-    (f"/x?session={FAKE};ticket={FAKE}", f"/x?session={MARK};ticket={MARK}"),
-    (f"/x?pwd={FAKE}&jwt={FAKE}", f"/x?pwd={MARK}&jwt={MARK}"),
-    # names containing a secret word, any case
-    (f"/x?token={FAKE}", f"/x?token={MARK}"),
-    (f"/x?access_token={FAKE}&a=1", f"/x?access_token={MARK}&a=1"),
-    (f"/x?api_key={FAKE}", f"/x?api_key={MARK}"),
-    (f"/x?apiKey={FAKE}", f"/x?apiKey={MARK}"),
-    (f"/x?X-Amz-Signature={FAKE}&X-Amz-Date=20261216", f"/x?X-Amz-Signature={MARK}&X-Amz-Date=20261216"),
-    (f"/x?client_secret={FAKE}", f"/x?client_secret={MARK}"),
-    (f"/x?Password={FAKE}", f"/x?Password={MARK}"),
-    (f"/x?passwd={FAKE}", f"/x?passwd={MARK}"),
-    (f"/x?credential={FAKE}", f"/x?credential={MARK}"),
-    (f"/x?auth={FAKE}", f"/x?auth={MARK}"),
-    (f"/x?hmac={FAKE}", f"/x?hmac={MARK}"),
-    (f"/x?SCREEN={FAKE}", f"/x?SCREEN={MARK}"),
-    # percent-encoded name
-    (f"/x?%74oken={FAKE}", f"/x?%74oken={MARK}"),
-    # nested in an encoded redirect target, value ends at %26
-    (f"/login?next=%2Fcb%3Ftoken%3D{FAKE}%26x%3D1", f"/login?next=%2Fcb%3Ftoken%3D{MARK}%26x%3D1"),
-    (f"/login?next=%2Fcb%3Fa%3D1%26sig%3D{FAKE}", f"/login?next=%2Fcb%3Fa%3D1%26sig%3D{MARK}"),
-    (f"/login?next=%2fcb%3ftoken%3d{FAKE}", f"/login?next=%2fcb%3ftoken%3d{MARK}"),
-    # value ends at #, whitespace, quotes, brackets
-    (f"/x?token={FAKE}#frag", f"/x?token={MARK}#frag"),
-    (f"GET /x?token={FAKE} HTTP/1.1", f"GET /x?token={MARK} HTTP/1.1"),
-    (f"url='/x?token={FAKE}'", f"url='/x?token={MARK}'"),
-    (f'<a href="/x?token={FAKE}">', f'<a href="/x?token={MARK}">'),
-    # full URLs and several in one line
-    (f"wss://h:9110/voice/api/listen?screen={FAKE} then https://h/x?key={FAKE}",
-     f"wss://h:9110/voice/api/listen?screen={MARK} then https://h/x?key={MARK}"),
-    # untouched: harmless names, empty values, no query
-    ("/voice/api/listen?display=192.168.1.99&v=1.21", "/voice/api/listen?display=192.168.1.99&v=1.21"),
-    ("/x?token=&a=1", "/x?token=&a=1"),
-    ("/x?page=2&sort=name", "/x?page=2&sort=name"),
-    ("token=abc without a separator", "token=abc without a separator"),
-    ("plain text", "plain text"),
-    ("", ""),
-]
+def load_vectors():
+    data = json.loads(resources.files("bdh_sdk.testing").joinpath("logredact_vectors.json").read_text("utf-8"))
+    return data["fake"], data["cases"]
 
 
-class RedactTextTests(unittest.TestCase):
+FAKE, CASES = load_vectors()
+
+
+def fill(s, mark=MARK):
+    return s.replace("{F}", FAKE).replace("{M}", mark)
+
+
+class VectorTests(unittest.TestCase):
     def test_vectors(self):
-        for text, want in VECTORS:
-            with self.subTest(text=text):
-                self.assertEqual(redact(text), want)
+        self.assertGreaterEqual(len(CASES), 30)
+        for case in CASES:
+            with self.subTest(case["name"]):
+                got = redact(fill(case["in"]))
+                self.assertEqual(got, fill(case["out"]))
+                self.assertNotIn(FAKE, got)
 
     def test_idempotent(self):
-        for text, _ in VECTORS:
-            once = redact(text)
-            self.assertEqual(redact(once), once)
+        for case in CASES:
+            with self.subTest(case["name"]):
+                once = redact(fill(case["in"]))
+                self.assertEqual(redact(once), once)
+
+    def test_other_mark(self):
+        for case in CASES:
+            with self.subTest(case["name"]):
+                self.assertEqual(redact(fill(case["in"], "«redacted»"), "«redacted»"), fill(case["out"], "«redacted»"))
 
     def test_names(self):
-        for name in ("screen", "sig", "token", "id_token", "API_KEY", "x-amz-signature", "authorization",
-                     "%73creen", "Client-Secret"):
+        for name in ("screen", "SIG", "token", "api_key", "apiKey", "X-Amz-Signature", "id-token", "oauth.token",
+                     "client_secret", "%74oken", "api%5Fkey", "api%255Fkey", "sessionId"):
             self.assertTrue(logredact.secret_name(name), name)
-        for name in ("display", "v", "page", "screens_page", "signal", "sign", "pinned"):
+        for name in ("keyboard", "author", "display", "pinned", "signal", "screens_page", "zip_code", "monkey",
+                     "X-Amz-Date", "v", "next", "turkey", "authority"):
             self.assertFalse(logredact.secret_name(name), name)
 
-    def test_non_text(self):
-        self.assertIsNone(redact(None))
-        self.assertEqual(redact(b"?token=x"), b"?token=x")
+    def test_cheap_path(self):
+        line = "intent lights.on took 120 ms ? not a query"
+        self.assertIs(redact(line), line)
+        self.assertIs(redact(b"x?token=1"), b"x?token=1")  # not text: untouched
 
 
-def _record(msg, *args, exc_info=None, name="t"):
-    return logging.LogRecord(name, logging.INFO, __file__, 1, msg, args or None, exc_info)
+def _record(msg, *args, name="test_logredact"):
+    return logging.LogRecord(name, logging.INFO, __file__, 1, msg, args or None, None)
 
 
-class RedactRecordTests(unittest.TestCase):
-    def test_string_arg_keeps_tuple(self):
-        # uvicorn's handshake line: '%s - "WebSocket %s" %s', client, path, status
-        r = logredact.redact_record(_record('%s - "WebSocket %s" %s', "10.0.0.1:5", f"/l?screen={FAKE}", 403))
-        self.assertIsInstance(r.args, tuple)
-        self.assertEqual(len(r.args), 3)
-        self.assertEqual(r.getMessage(), f'10.0.0.1:5 - "WebSocket /l?screen={MARK}" 403')
+class _Collect(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.records, self.lines = [], []
 
-    def test_access_formatter_shape(self):
-        # uvicorn's AccessFormatter unpacks a 5-tuple; it must still be one.
-        args = ("1.2.3.4:5", "GET", f"/x?token={FAKE}", "1.1", 200)
-        r = logredact.redact_record(_record('%s - "%s %s HTTP/%s" %d', *args))
-        self.assertEqual(len(r.args), 5)
-        self.assertEqual(r.args[2], f"/x?token={MARK}")
-        self.assertEqual(r.args[4], 200)
-
-    def test_name_in_format_string(self):
-        # name in the format, value in an arg: flattened
-        r = logredact.redact_record(_record("/x?token=%s&a=1", FAKE))
-        self.assertEqual(r.getMessage(), f"/x?token={MARK}&a=1")
-        self.assertEqual(r.args, ())
-
-    def test_literal_message(self):
-        r = logredact.redact_record(_record(f"opened /x?sig={FAKE}"))
-        self.assertEqual(r.getMessage(), f"opened /x?sig={MARK}")
-
-    def test_dict_args(self):
-        r = logredact.redact_record(_record("%(u)s", {"u": f"/x?token={FAKE}"}))
-        self.assertEqual(r.getMessage(), f"/x?token={MARK}")
-
-    def test_object_arg(self):
-        class URL:
-            def __str__(self):
-                return f"/x?screen={FAKE}"
-
-        r = logredact.redact_record(_record("got %s", URL()))
-        self.assertEqual(r.getMessage(), f"got /x?screen={MARK}")
-
-    def test_non_string_msg(self):
-        class Msg:
-            def __str__(self):
-                return f"/x?token={FAKE}"
-
-        r = logredact.redact_record(_record(Msg()))
-        self.assertNotIn(FAKE, r.getMessage())
-
-    def test_exception_and_stack(self):
-        try:
-            raise ValueError(f"bad url /x?token={FAKE}")
-        except ValueError:
-            import sys
-
-            r = _record("failed", exc_info=sys.exc_info())
-        r.stack_info = f"Stack: /x?sig={FAKE}"
-        logredact.redact_record(r)
-        out = logging.Formatter().format(r)
-        self.assertNotIn(FAKE, out)
-        self.assertIn(f"token={MARK}", out)
-        self.assertIn(f"sig={MARK}", out)
-
-    def test_bad_call_untouched(self):
-        # wrong arg count: logging reports it itself; redaction must not raise
-        r = logredact.redact_record(_record("%s %s", "only one"))
-        self.assertEqual(r.msg, "%s %s")
+    def emit(self, record):
+        self.records.append(record)
+        self.lines.append(self.format(record))
 
 
-class InstallTests(unittest.TestCase):
+class OutputOnlyTests(unittest.TestCase):
+    """Redaction is on the protected handler's output; records and other handlers are untouched."""
+
     def setUp(self):
-        self.factory = logging.getLogRecordFactory()
-        self.addCleanup(logging.setLogRecordFactory, self.factory)
-        self.out = io.StringIO()
-        self.logger = logging.getLogger("test_logredact.install")
+        self.logger = logging.getLogger("test_logredact.routing")
+        self.logger.setLevel(logging.INFO)
         self.logger.propagate = False
-        self.logger.setLevel(logging.DEBUG)
-        self.handler = logging.StreamHandler(self.out)
-        self.handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
-        self.logger.addHandler(self.handler)
-        self.addCleanup(self.logger.removeHandler, self.handler)
+        fmt = "%(levelname)s %(name)s: %(message)s"
+        self.protected = logredact.protect(_Collect())
+        self.protected.formatter.inner = logging.Formatter(fmt)
+        self.plain = _Collect()
+        self.plain.setFormatter(logging.Formatter(fmt))
+        self.logger.addHandler(self.protected)
+        self.logger.addHandler(self.plain)
 
-    def test_install_covers_any_handler(self):
-        logredact.install()
-        self.assertTrue(logredact.installed())
-        # a handler added after install, with no filter of its own
-        late = io.StringIO()
-        h = logging.StreamHandler(late)
-        self.logger.addHandler(h)
-        self.addCleanup(self.logger.removeHandler, h)
-        self.logger.info("ws %s", f"/l?display=1&screen={FAKE}")
-        self.logger.warning(f"literal /l?token={FAKE}")
+    def tearDown(self):
+        self.logger.removeHandler(self.protected)
+        self.logger.removeHandler(self.plain)
+
+    def test_one_record_two_handlers(self):
+        url = f"/voice/api/listen?display=1&screen={FAKE}"
+        self.logger.warning('%s - "WebSocket %s" %d', "10.0.0.1:5", url, 403)
+        self.assertEqual(len(self.protected.records), 1)
+        self.assertEqual(len(self.plain.records), 1)
+        record = self.plain.records[0]
+        self.assertIs(self.protected.records[0], record)  # one record, delivered to both
+        self.assertEqual(record.levelno, logging.WARNING)
+        self.assertEqual(record.msg, '%s - "WebSocket %s" %d')  # not rewritten
+        self.assertEqual(record.args, ("10.0.0.1:5", url, 403))
+        plain = self.plain.lines[0]
+        self.assertEqual(plain, f'WARNING test_logredact.routing: 10.0.0.1:5 - "WebSocket {url}" 403')
+        self.assertEqual(self.protected.lines[0], redact(plain))
+        self.assertEqual(self.protected.lines[0],
+                         f'WARNING test_logredact.routing: 10.0.0.1:5 - "WebSocket /voice/api/listen?display=1&screen={MARK}" 403')
+
+    def test_record_stays_as_logged_for_later_handlers(self):
+        self.logger.info("/x?token=%s&a=1", FAKE)
+        self.assertNotIn(FAKE, self.protected.lines[0])
+        self.assertIn(FAKE, self.plain.lines[0])  # the plain handler runs after the protected one
+        self.assertEqual(self.plain.records[0].getMessage(), f"/x?token={FAKE}&a=1")
+
+    def test_exception_text(self):
         try:
-            raise RuntimeError(f"/l?api_key={FAKE}")
-        except RuntimeError:
-            self.logger.exception("boom")
-        for text in (self.out.getvalue(), late.getvalue()):
-            self.assertNotIn(FAKE, text)
-            self.assertIn(f"screen={MARK}", text)
-            self.assertIn(f"api_key={MARK}", text)
-            self.assertIn("display=1", text)
+            raise ValueError(f"fetch /x?sig={FAKE} failed")
+        except ValueError:
+            self.logger.exception("failed")
+        self.assertNotIn(FAKE, self.protected.lines[0])
+        self.assertIn(f"sig={MARK}", self.protected.lines[0])
+        self.assertIn(FAKE, self.plain.lines[0])
 
-    def test_install_idempotent_and_chained(self):
-        seen = []
-        base = logging.getLogRecordFactory()
+    def test_protect_idempotent(self):
+        before = self.protected.formatter
+        logredact.protect(self.protected)
+        self.assertIs(self.protected.formatter, before)
+        self.assertNotIsInstance(before.inner, logredact.RedactFormatter)
 
-        def mine(*a, **kw):
-            seen.append(1)
-            return base(*a, **kw)
-
-        logging.setLogRecordFactory(mine)
-        logredact.install()
-        installed = logging.getLogRecordFactory()
-        logredact.install()
-        self.assertIs(logging.getLogRecordFactory(), installed)
-        self.logger.info("/x?token=%s", FAKE)
-        self.assertEqual(seen, [1])  # the previous factory still runs, once
-        self.assertNotIn(FAKE, self.out.getvalue())
-
-    def test_filter_without_factory(self):
-        # an app that replaced the factory still gets the handler filter
-        logging.setLogRecordFactory(logging.LogRecord)
-        self.handler.addFilter(logredact.RedactFilter())
-        self.logger.info("ws %s", f"/l?screen={FAKE}")
-        self.assertNotIn(FAKE, self.out.getvalue())
-        self.assertIn(f"screen={MARK}", self.out.getvalue())
-
-    def test_propagated_record(self):
-        logredact.install()
-        parent = logging.getLogger("test_logredact.parent")
-        parent.propagate = False
-        buf = io.StringIO()
-        h = logging.StreamHandler(buf)
-        parent.addHandler(h)
-        self.addCleanup(parent.removeHandler, h)
-        logging.getLogger("test_logredact.parent.child").error("/x?sig=%s", FAKE)
-        self.assertNotIn(FAKE, buf.getvalue())
+    def test_protect_without_formatter(self):
+        handler = logredact.protect(_Collect())
+        handler.handle(_record("/x?key=%s", FAKE))
+        self.assertEqual(handler.lines, [f"/x?key={MARK}"])
 
 
-class UvicornConfigTests(unittest.TestCase):
-    def test_every_handler_filtered(self):
+class DictConfigTests(unittest.TestCase):
+    def test_dictconfig_default_formatter(self):
+        # The shape bdh_sdk.runtime.settings.LOGGING uses (that one is exercised for real in
+        # test_runtime_logredact); the default inner Formatter writes %(message)s, as before.
+        stream = io.StringIO()
+        logging.config.dictConfig({
+            "version": 1,
+            "disable_existing_loggers": False,
+            "formatters": {"bdh_redact": {"()": "bdh_sdk.logredact.formatter"}},
+            "handlers": {"console": {"class": "logging.StreamHandler", "formatter": "bdh_redact", "stream": stream}},
+            "loggers": {"test_logredact.django": {"handlers": ["console"], "level": "INFO", "propagate": False}},
+        })
+        logger = logging.getLogger("test_logredact.django")
         try:
-            import uvicorn  # noqa: F401
+            logger.info("request /x?sig=%s&v=1", FAKE)
+        finally:
+            logger.handlers.clear()
+        self.assertEqual(stream.getvalue(), f"request /x?sig={MARK}&v=1\n")
+
+    def test_uvicorn_log_config(self):
+        try:
+            from uvicorn.config import LOGGING_CONFIG
         except ImportError:
             self.skipTest("uvicorn not installed")
         config = logredact.uvicorn_log_config()
-        self.assertIn("bdh_redact", config["filters"])
-        self.assertTrue(config["handlers"])
-        for name, handler in config["handlers"].items():
-            self.assertIn("bdh_redact", handler["filters"], name)
-        from uvicorn.config import LOGGING_CONFIG
+        for name, spec in config["formatters"].items():
+            self.assertEqual(spec["()"], "bdh_sdk.logredact.formatter", name)
+            self.assertEqual(spec["inner"], LOGGING_CONFIG["formatters"][name]["()"], name)
+        self.assertNotIn("bdh_sdk", json.dumps(LOGGING_CONFIG))  # a copy; uvicorn's own untouched
+        self.assertEqual(config["handlers"], LOGGING_CONFIG["handlers"])  # routing unchanged
+        self.assertEqual(config["loggers"], LOGGING_CONFIG["loggers"])
 
-        self.assertNotIn("bdh_redact", str(LOGGING_CONFIG))  # a copy, uvicorn's own untouched
+    def test_uvicorn_access_formatter(self):
+        try:
+            import uvicorn.logging  # noqa: F401
+        except ImportError:
+            self.skipTest("uvicorn not installed")
+        fmt = logredact.formatter("uvicorn.logging.AccessFormatter",
+                                  fmt='%(levelprefix)s %(client_addr)s - "%(request_line)s" %(status_code)s',
+                                  use_colors=False)
+        self.assertIsInstance(fmt, logredact.RedactFormatter)
+        args = ("10.0.0.1:5", "GET", f"/x?token={FAKE}&a=1", "1.1", 200)
+        record = _record('%s - "%s %s HTTP/%s" %d', *args, name="uvicorn.access")
+        line = fmt.format(record)
+        self.assertEqual(line, f'INFO:     10.0.0.1:5 - "GET /x?token={MARK}&a=1 HTTP/1.1" 200 OK')
+        self.assertEqual(record.args, args)  # the record is not rewritten
 
 
 if __name__ == "__main__":

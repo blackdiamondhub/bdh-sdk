@@ -125,9 +125,9 @@ HUB_BRAND = json.loads(os.environ.get("BDH_HUB_BRAND") or "{}")
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
-    # Secret-looking query values out of every line (bdh_sdk.logredact). The record factory
-    # does it too; this covers an app that replaces the factory.
-    "filters": {"bdh_redact": {"()": "bdh_sdk.logredact.RedactFilter"}},
-    "handlers": {"console": {"class": "logging.StreamHandler", "filters": ["bdh_redact"]}},
+    # Secret-looking query values out of the console's output (bdh_sdk.logredact, #47).
+    # The default inner Formatter writes %(message)s, as before.
+    "formatters": {"bdh_redact": {"()": "bdh_sdk.logredact.formatter"}},
+    "handlers": {"console": {"class": "logging.StreamHandler", "formatter": "bdh_redact"}},
     "root": {"handlers": ["console"], "level": os.environ.get("BDH_LOG_LEVEL", "INFO")},
 }
