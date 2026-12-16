@@ -18,8 +18,9 @@ The rule (the hub's MCP read side and the BDH Display port it; all three load
   and ``;`` only. A ``%26`` inside a value is part of the value. The list ends at
   whitespace, a quote, ``<``, ``>`` or a backslash. A ``#`` ends a query, and the
   fragment after it is scanned as its own list, so a query value never runs into it. A
-  fragment that starts with a route (``#/callback?screen=...``) keeps the route up to its
-  first ``?``; the parameters follow it.
+  fragment that starts with a route (``#/callback?screen=...``: a leading ``/`` or ``!``
+  and no ``=`` before the first ``?``) keeps the route up to that ``?``; the parameters
+  follow it. Any other fragment (``#token=ab?cd``) is one parameter list.
 - **Secret names.** A name is secret when, percent-decoded, it is one of :data:`EXACT`
   (case-insensitive), or one of its words is in :data:`WORDS`. Words are split on
   ``_ - . ~ +`` and camelCase. So ``api_key``, ``apiKey``, ``X-Amz-Signature`` and
@@ -70,6 +71,8 @@ _STOPS = frozenset("\"'<>\\")
 # (query start, fragment start, pair separators, name/value separator) per level
 _RAW = (("?",), ("#",), ("&", ";"), "=")
 _ENC = (("%3f",), ("%23",), ("%26", "%3b"), "%3d")
+ROUTE_STARTS = ("/", "!")
+ROUTE_STARTS_ENC = ("/", "!", "%2f", "%21")
 
 
 def _decode(name):
@@ -122,9 +125,11 @@ def _pair(pair, mark, enc, out):
 
 def _list(text, i, mark, enc, frag, out):
     """Scan one parameter list from ``i``; returns where it ended."""
-    qstart, fstart, seps, _ = _ENC if enc else _RAW
+    qstart, fstart, seps, eq = _ENC if enc else _RAW
     n = len(text)
-    route = frag  # a fragment may start with a route: #/callback?screen=...
+    # A fragment is a route (#/callback?screen=...) only if it starts with / or ! and has no
+    # = before its first ?; otherwise (#token=ab?cd) it is one parameter list.
+    route = frag and _at(text, i, ROUTE_STARTS_ENC if enc else ROUTE_STARTS, enc) > 0
     while True:
         j = i
         while j < n:
@@ -133,6 +138,8 @@ def _list(text, i, mark, enc, frag, out):
                 break
             if _at(text, j, seps, enc) or (not frag and _at(text, j, fstart, enc)):
                 break
+            if route and _at(text, j, (eq,), enc):
+                route = False  # an assignment before the ?: a parameter list, not a route
             if route and _at(text, j, qstart, enc):
                 break
             j += 1
