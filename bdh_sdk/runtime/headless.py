@@ -66,6 +66,7 @@ class Request:
         self.bdh_mode = "guest"
         self.bdh_stay_key = ""
         self.bdh_hub_origin = ""
+        self.bdh_identity = {}
 
     def get_full_path(self):
         return self.path + ("?" + self.query_string if self.query_string else "")
@@ -74,7 +75,8 @@ class Request:
 def _routes():
     return {
         "/_bdh/manifest": ("GET", lambda spec, req: (200, endpoints.describe(spec))),
-        "/_bdh/hook": ("POST", lambda spec, req: endpoints.hook(spec, endpoints.json_body(req.body))),
+        "/_bdh/hook": ("POST", lambda spec, req: endpoints.hook(spec, endpoints.json_body(req.body),
+                                                                   req.bdh_identity)),
         "/_bdh/events": ("POST", lambda spec, req: endpoints.events(endpoints.json_body(req.body))),
         "/_bdh/push/authorize": ("GET", lambda spec, req: endpoints.push_authorize(spec, req)),
         "/_bdh/appliances/mapping": ("GET", lambda spec, req: endpoints.appliances_mapping(spec)),
@@ -170,6 +172,7 @@ def application(spec, token=None):
         if ident is None:
             return await _send_text(send, 403, "not signed by the hub")
         request.user = identity.user_for(ident)
+        request.bdh_identity = ident
         request.bdh_mode = str(ident.get("mode") or "guest")
         request.bdh_stay_key = str(ident.get("stay") or "")
         request.bdh_hub_origin = str(ident.get("o") or "")

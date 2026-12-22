@@ -6,6 +6,12 @@ shows it in a modal: a title, an optional line of text and an ``<iframe>`` of
 ``ttl`` seconds. Pushing again with the same ``key`` while it is showing just
 restarts the timer, and a different alert replaces the one on screen.
 
+A text-only alert sets ``message`` (at most :data:`MAX_MESSAGE` characters,
+shown in large type) instead of ``embed_url``; exactly one of the two must be
+set. ``tone`` picks one of the hub's fixed styles (:data:`TONES`): ``""`` for
+the default, ``"warn"`` for a problem. The hub renders the text as plain text
+and draws a fixed glyph for the tone.
+
 A new alert plays ``sound``: ``None`` for the hub's default chime,
 :data:`SILENT` for none, one of :data:`CHIMES`, or a path to an audio file
 on the hub. Set ``speak`` and the screens then read it out (Home Assistant
@@ -31,11 +37,16 @@ import logging
 import re
 from dataclasses import asdict, dataclass
 
-__all__ = ["CHIMES", "SILENT", "Alert", "apush", "dismiss", "push", "set_sender"]
+__all__ = ["CHIMES", "MAX_MESSAGE", "SILENT", "TONES", "Alert", "apush", "dismiss", "push",
+           "set_sender"]
 
 log = logging.getLogger(__name__)
 
 MAX_TTL = 600
+# The longest text-only pop-up message.
+MAX_MESSAGE = 400
+# The styles a text-only pop-up may ask for.
+TONES = ("", "warn")
 # The longest text the hub speaks (about 15 s): announcements and Alert.speak.
 MAX_TTS_TEXT = 200
 MAX_SPEAK = MAX_TTS_TEXT
@@ -79,7 +90,7 @@ class Alert:
     app: str
     key: str
     title: str
-    embed_url: str
+    embed_url: str = ""
     body: str = ""
     ttl: int = 60
     wake: bool = True
@@ -87,6 +98,8 @@ class Alert:
     speak: str = ""
     resound: bool = False
     admins_only: bool = False
+    message: str = ""
+    tone: str = ""
 
     def __post_init__(self):
         if not isinstance(self.app, str) or not _APP_ID.match(self.app):
@@ -95,8 +108,16 @@ class Alert:
             raise ValueError("alert key is required")
         if not self.title or not isinstance(self.title, str):
             raise ValueError("alert title is required")
+        if not isinstance(self.embed_url, str):
+            raise ValueError(f"embed_url must be a path on the hub, got {self.embed_url!r}")
+        if not isinstance(self.message, str) or len(self.message) > MAX_MESSAGE:
+            raise ValueError(f"message must be text of at most {MAX_MESSAGE} characters")
+        if not isinstance(self.tone, str) or self.tone not in TONES:
+            raise ValueError(f"tone must be one of {TONES!r}, got {self.tone!r}")
+        if bool(self.embed_url) == bool(self.message):
+            raise ValueError("exactly one of embed_url and message is required")
         # Same-origin paths only: the hub loads this in an iframe on every screen.
-        if not _hub_path(self.embed_url):
+        if self.embed_url and not _hub_path(self.embed_url):
             raise ValueError(f"embed_url must be a path on the hub, got {self.embed_url!r}")
         if isinstance(self.ttl, bool) or not isinstance(self.ttl, int) or not 1 <= self.ttl <= MAX_TTL:
             raise ValueError(f"ttl must be 1-{MAX_TTL} seconds, got {self.ttl!r}")

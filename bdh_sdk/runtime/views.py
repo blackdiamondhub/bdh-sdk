@@ -34,7 +34,8 @@ def hook(request):
 
     if not _internal(request):
         return _answer(endpoints.FORBIDDEN)
-    return _answer(endpoints.hook(app_spec(), endpoints.json_body(request.body)))
+    return _answer(endpoints.hook(app_spec(), endpoints.json_body(request.body),
+                                  getattr(request, "bdh_identity", None)))
 
 
 @require_GET

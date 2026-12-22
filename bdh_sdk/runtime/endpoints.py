@@ -29,14 +29,20 @@ def health(spec):
     return 200, {"ok": True, "app": spec.id}
 
 
-def hook(spec, body):
-    """Run a PluginSpec hook for the hub: ``{"hook": ..., <args>}`` -> ``{"result": ...}``."""
+def hook(spec, body, identity=None):
+    """Run a PluginSpec hook for the hub: ``{"hook": ..., <args>}`` -> ``{"result": ...}``.
+
+    ``identity`` is the signed ``X-BDH-Identity`` the caller has already
+    verified. Only the ``account`` hooks get it (:func:`account_hook`).
+    """
     from .. import hooks
     from ..occupancy import BadRequest, OccupancyError
     from ..tools import ToolError
 
     if body is None or not isinstance(body.get("hook"), str):
         return 400, {"error": "bad request"}
+    if body["hook"] in ACCOUNT_HOOKS:
+        return account_hook(spec, body, identity)
     kwargs = {k: body[k] for k in HOOK_ARGS if body.get(k) is not None}
     try:
         result = hooks.run(spec, body["hook"], **kwargs)
@@ -52,6 +58,70 @@ def hook(spec, body):
         log.exception("hook %s failed", body["hook"])
         return 500, {"error": "hook failed"}
     return 200, {"result": result}
+
+
+ACCOUNT_HOOKS = ("account", "account_accept")
+
+
+def account_hook(spec, body, identity):
+    """The ``account`` / ``account_accept`` hooks: a connector's cloud sign-in.
+
+    Refused (403) before the app is called unless ``identity`` is a signed
+    staff admin with a ``uid``. ``account_accept`` also needs a known
+    ``action`` (``code`` only with ``mfa_verify``; else 400) and a signed
+    ``deadline`` (epoch ms) that hasn't passed by the time it runs here, after
+    any queue; otherwise it answers ``stale`` without calling the app. Nothing
+    from the body (a code, a challenge) is ever logged, and a failure is
+    logged by exception class only.
+    """
+    import time
+
+    from .. import appliances as ap
+    from ..hooks import _resolve
+    from ..identity import signed_admin, user_for
+
+    name = body["hook"]
+    path = getattr(spec, name, None)
+    if not path:
+        return 404, {"error": "no such hook"}
+    if not signed_admin(identity):
+        return FORBIDDEN
+    cred_rev = body.get("cred_rev")
+    if not isinstance(cred_rev, str):
+        return 400, {"error": "bad request"}
+    user = user_for(identity)
+    if name == "account":
+        log.info("hook account")
+        try:
+            state = _resolve(path)(user, cred_rev)
+            if not isinstance(state, ap.AccountState):
+                raise TypeError("account must return an AccountState")
+        except Exception as exc:
+            log.warning("hook account failed: %s", type(exc).__name__)
+            return 500, {"error": "hook failed"}
+        return 200, {"result": state.to_dict()}
+    action = body.get("action", "accept")
+    if action not in ap.ACCOUNT_ACTIONS:
+        return 400, {"error": "bad request"}
+    code = body.get("code")
+    if (code is not None) != (action == "mfa_verify") or (code is not None and not isinstance(code, str)):
+        return 400, {"error": "bad request"}
+    challenge = body.get("challenge")
+    if not isinstance(challenge, str):
+        return 400, {"error": "bad request"}
+    log.info("hook account_accept action=%s", action)
+    deadline = body.get("deadline")
+    if (isinstance(deadline, bool) or not isinstance(deadline, (int, float))
+            or deadline / 1000.0 <= time.time()):
+        return 200, {"result": {"outcome": "stale", "reason": "expired"}}
+    try:
+        result = _resolve(path)(challenge, user, cred_rev, deadline, action=action, code=code)
+        if not isinstance(result, ap.AccountResult):
+            raise TypeError("account_accept must return an AccountResult")
+    except Exception as exc:
+        log.warning("hook account_accept action=%s failed: %s", action, type(exc).__name__)
+        return 500, {"outcome": "error"}
+    return 200, {"result": result.to_dict()}
 
 
 def push_authorize(spec, request):
@@ -105,7 +175,8 @@ def describe(spec, url=_no_url):
             for t in spec.tiles
         ],
         "hooks": [h for h in ("status", "shortcuts", "run_shortcut", "run_action", "stay", "card",
-                              "tools", "run_tool", "occupancy", "occupancy_status")
+                              "tools", "run_tool", "occupancy", "occupancy_status", "account",
+                              "account_accept")
                   if getattr(spec, h)],
         "settings": [
             {**{f: getattr(s, f) for f in setting_fields},

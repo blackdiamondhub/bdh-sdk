@@ -692,6 +692,15 @@ class PluginSpec:
       :mod:`bdh_sdk.occupancy`. They come together, the app must be
       ``lifecycle="always"`` (the work runs in the background), and
       ``occupancy_label`` (e.g. ``"TV photos"``) names what it looks after.
+    - ``account`` / ``account_accept``: a connector's sign-in to its vendor's
+      cloud, on its hub Settings page. ``account`` is
+      ``(identity, cred_rev) -> AccountState`` and ``account_accept`` is
+      ``(challenge, identity, cred_rev, deadline, action=, code=) ->
+      AccountResult`` (:mod:`bdh_sdk.appliances`). The hub calls them only
+      for a signed-in admin, and the runtime refuses them without a signed
+      staff admin identity carrying ``uid``. ``account_accept`` needs
+      ``account``; ``account`` needs ``account_settings``, the settings keys
+      (e.g. the email and password) the hub's credential revision covers.
 
     ``assistant=False`` keeps the app out of the hub's assistant entirely:
     the tool gateway then offers none of its tools, shortcuts or status
@@ -810,11 +819,18 @@ class PluginSpec:
     # "on_demand:lights"), passed as ha.call_service(path=...). The hub
     # shows which ran before it starts blocking.
     ha_paths: tuple[str, ...] = field(default_factory=tuple)
+    # A connector's sign-in to its vendor's cloud, shown on its hub Settings page:
+    # ``account`` -> AccountState, ``account_accept`` -> AccountResult, and the
+    # settings keys (``("email", "password")``) the hub's credential revision covers.
+    account: str | None = None
+    account_accept: str | None = None
+    account_settings: tuple[str, ...] = field(default_factory=tuple)
 
     def __post_init__(self):
         self._check_ha()
         self._check_connector()
         self._check_headless()
+        self._check_account()
         if bool(self.tools) != bool(self.run_tool):
             raise ValueError(f"plugin {self.id!r} needs both tools and run_tool, or neither")
         if not isinstance(self.assistant, bool):
@@ -850,6 +866,24 @@ class PluginSpec:
             raise ValueError(
                 f"plugin {self.id!r} wake_every must be 0 or {MIN_WAKE_EVERY}..{MAX_WAKE_EVERY} seconds"
             )
+
+    def _check_account(self):
+        if isinstance(self.account_settings, (str, bytes)):
+            raise ValueError(f"plugin {self.id!r} account_settings must be a list")
+        keys = tuple(self.account_settings)
+        if self.account_accept and not self.account:
+            raise ValueError(f"plugin {self.id!r} has account_accept but no account hook")
+        if self.account and not keys:
+            raise ValueError(f"plugin {self.id!r} has an account hook but no account_settings")
+        if keys and not self.account:
+            raise ValueError(f"plugin {self.id!r} has account_settings but no account hook")
+        declared = {s.key for s in self.settings}
+        for key in keys:
+            if not isinstance(key, str) or key not in declared:
+                raise ValueError(f"plugin {self.id!r} account_settings {key!r} is not one of its settings")
+        if len(set(keys)) != len(keys):
+            raise ValueError(f"plugin {self.id!r} has duplicate account_settings")
+        object.__setattr__(self, "account_settings", keys)
 
     def _check_ha(self):
         if (not isinstance(self.min_hub, int) or isinstance(self.min_hub, bool)

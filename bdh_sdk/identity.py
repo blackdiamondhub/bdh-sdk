@@ -7,7 +7,8 @@ headers instead:
 ``X-BDH-Identity``
     base64url JSON ``{"u": username, "n": first name, "staff": bool,
     "mode": "guest"|"admin"|..., "stay": stay key, "o": the hub origin the
-    visitor is using}``; ``u``/``n``/``staff`` are absent for anonymous visitors.
+    visitor is using, "uid": the user's id on the hub}``; ``u``/``n``/``staff``/``uid``
+    are absent for anonymous visitors (and ``uid`` from hubs before SDK 0.68).
 ``X-BDH-Time``
     Unix seconds when the hub signed the request.
 ``X-BDH-Nonce``
@@ -185,6 +186,7 @@ class AnonymousHubUser:
     username = ""
     first_name = ""
     pk = id = None
+    uid = None
 
     def get_username(self):
         return self.username
@@ -201,16 +203,19 @@ ANONYMOUS = AnonymousHubUser()
 
 class HubUser(AnonymousHubUser):
     """A signed-in hub user, as vouched for by the hub. Not a model: apps
-    can't store references to it, only its ``username``."""
+    can't store references to it, only its ``username``. ``uid`` is the
+    user's id on the hub (a positive int) when the hub signed one, else None:
+    a stable id for an audit line, not a database key."""
     is_authenticated = True
     is_anonymous = False
     is_active = True
 
-    def __init__(self, username, first_name="", is_staff=False):
+    def __init__(self, username, first_name="", is_staff=False, uid=None):
         self.username = username
         self.first_name = first_name
         self.is_staff = bool(is_staff)
         self.is_superuser = self.is_staff
+        self.uid = uid if _valid_uid(uid) else None
 
     def has_perm(self, perm, obj=None):
         return self.is_staff
@@ -225,10 +230,22 @@ class HubUser(AnonymousHubUser):
         return hash(("HubUser", self.username))
 
 
+def _valid_uid(uid):
+    return isinstance(uid, int) and not isinstance(uid, bool) and uid > 0
+
+
 def user_for(identity):
     if identity and identity.get("u"):
-        return HubUser(str(identity["u"]), str(identity.get("n") or ""), bool(identity.get("staff")))
+        return HubUser(str(identity["u"]), str(identity.get("n") or ""), bool(identity.get("staff")),
+                       identity.get("uid"))
     return ANONYMOUS
+
+
+def signed_admin(identity):
+    """True when the signed ``identity`` is a staff user in admin mode with a ``uid``."""
+    user = user_for(identity)
+    return (isinstance(user, HubUser) and user.is_staff and user.uid is not None
+            and isinstance(identity, dict) and identity.get("mode") == "admin")
 
 
 class IdentityMiddleware:
@@ -251,6 +268,7 @@ class IdentityMiddleware:
             from django.http import HttpResponseForbidden
             return HttpResponseForbidden("not signed by the hub")
         request.user = user_for(identity)
+        request.bdh_identity = identity
         request.bdh_internal = internal
         request.bdh_mode = str(identity.get("mode") or "guest")
         request.bdh_stay_key = str(identity.get("stay") or "")

@@ -264,6 +264,7 @@ PERMISSION_RULES = {
     "state.delete": _own_app,
     "state.keys": _own_app,
     "secrets.get": _anyone,  # always the caller's own secrets
+    "secrets.get_record": _anyone,
     "secrets.set": _anyone,
     "secrets.delete": _anyone,
     "alerts.push": _alerts_rule,
@@ -287,6 +288,7 @@ PERMISSION_RULES = {
     "speakers.play": _require("speakers"),
     "speakers.tts": _require("speakers"),
     "hub.brand": _anyone,
+    "hub.quiet_hours": _anyone,
     "displays.status": _require("displays.read"),
     "stays.current": _require("stays.read"),
     "assistant.status": _anyone,
@@ -399,6 +401,11 @@ class FakeBroker:
         self.settings = {}
         self.state = {}
         self.secrets = {}
+        self.secret_revs = {}  # (app, name) -> rev, for fenced secrets.set (SDK 0.68)
+        self.cred_rev = ""  # what secrets.get_record reports as the app's credential revision
+        # hub.quiet_hours's answer; "quiet" also makes announce(respect_quiet_hours=True) skip speakers.
+        self.quiet_hours = {"quiet": False, "from": "22:00", "until": "07:00", "source": "default",
+                            "announce_respects_quiet_hours": True}
         self.instances = [dict(DEFAULT_INSTANCE)]
         # Scoped ha.call: what the admin picked or approved, keyed
         # (instance id, cap) -> set of entity ids, cap being "pick:<glob>" or
@@ -766,6 +773,8 @@ class FakeBroker:
             return self._speakers(op, p)
         elif op == "displays.status":
             return self._displays()
+        elif op == "hub.quiet_hours":
+            return dict(self.quiet_hours)
         elif op == "stays.current":
             return self._stay()
         elif op in ("assistant.status", "assistant.set"):
@@ -883,6 +892,10 @@ class FakeBroker:
                 raise FakeBroker.Error("too_large", "audio is over 2 MB", 413)
         elif not str(p.get("message") or "").strip():
             raise FakeBroker.Error("invalid", "message is required")
+        respect = p.get("respect_quiet_hours", False) if op == "speakers.announce" else False
+        if not isinstance(respect, bool):
+            raise FakeBroker.Error("invalid", "respect_quiet_hours must be true or false")
+        quiet = respect and bool(self.quiet_hours.get("quiet"))
         known = {}
         for d in self.speakers:
             known[d["id"]] = d
@@ -898,11 +911,15 @@ class FakeBroker:
                 result[i] = sdk.OFFLINE
             elif not (caps.get("audio") or (op == "speakers.announce" and caps.get("text"))):
                 result[i] = sdk.UNSUPPORTED
+            elif quiet:
+                result[i] = sdk.QUIET
             else:
                 result[i] = sdk.PLAYED
         if p.get("detail"):
             return result
-        failed = [i for i, status in result.items() if status != sdk.PLAYED]
+        if quiet and result and all(s == sdk.QUIET for s in result.values()):
+            return sdk.QUIET
+        failed = [i for i, status in result.items() if status not in (sdk.PLAYED, sdk.QUIET)]
         if result and len(failed) == len(result):
             raise FakeBroker.Error("announce_error", "failed on every speaker", 500)
         return failed
@@ -980,13 +997,29 @@ class FakeBroker:
         key = (self.app_id, name)
         if op == "secrets.get":
             return {"found": key in self.secrets, "value": self.secrets.get(key)}
+        if op == "secrets.get_record":
+            found = key in self.secrets
+            return {"found": found, "value": self.secrets.get(key), "rev": self.secret_revs.get(key),
+                    "fenced": True, "cred_rev": self.cred_rev}
         if op == "secrets.set":
             value = p.get("value")
             if not isinstance(value, str) or not value:
                 raise FakeBroker.Error("invalid", "value must be a non-empty string")
-            self.secrets[key] = value
+            rev, cred_rev = p.get("rev"), p.get("cred_rev")
+            if rev is None and cred_rev is None:
+                self.secrets[key] = value
+                self.secret_revs.pop(key, None)
+                return None
+            if rev is not None and (isinstance(rev, bool) or not isinstance(rev, int) or rev < 1):
+                raise FakeBroker.Error("invalid", "rev must be a positive integer")
+            if cred_rev is not None and not isinstance(cred_rev, str):
+                raise FakeBroker.Error("invalid", "cred_rev must be a string")
+            from ..secrets import _fence
+            res = _fence(self.secrets, self.secret_revs, key, value, rev, cred_rev, self.cred_rev)
+            return {"result": res.result, "rev": res.rev} if res.result != "cred_changed" else {"result": res.result}
         elif op == "secrets.delete":
             self.secrets.pop(key, None)
+            self.secret_revs.pop(key, None)
         return None
 
     # Shares: the hub's rules (bdh_sdk.shares), kept in memory. The caller is

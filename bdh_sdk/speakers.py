@@ -48,11 +48,12 @@ from urllib.parse import quote
 
 from . import ha
 from .alerts import CHIMES, MAX_TTS_TEXT, SILENT
+from .rpc import BrokerError
 
 __all__ = [
-    "DEFAULT_TTS", "FAILED", "MAX_PLAY_BYTES", "MAX_PLAY_SECONDS", "OFFLINE", "PLAYED", "UNSUPPORTED",
-    "AnnounceError", "announce", "canonical", "chime_seconds", "devices", "ha_announce", "ha_list_speakers",
-    "ha_tts_audio", "list_speakers", "play", "set_backend", "set_synth", "tts_audio",
+    "DEFAULT_TTS", "FAILED", "MAX_PLAY_BYTES", "MAX_PLAY_SECONDS", "OFFLINE", "PLAYED", "QUIET", "UNSUPPORTED",
+    "AnnounceError", "NotSent", "announce", "canonical", "chime_seconds", "devices", "ha_announce",
+    "ha_list_speakers", "ha_tts_audio", "list_speakers", "play", "set_backend", "set_synth", "tts_audio",
 ]
 
 log = logging.getLogger(__name__)
@@ -79,6 +80,8 @@ _TTS_CACHE_SIZE = 32
 
 # A speaker's result in announce(..., detail=True) and play(..., detail=True).
 PLAYED, FAILED, UNSUPPORTED, OFFLINE = "played", "failed", "unsupported", "offline"
+# Skipped because the hub is in quiet hours (announce(..., respect_quiet_hours=True) only).
+QUIET = "quiet"
 
 # speakers.play limits (the hub checks them too).
 MAX_PLAY_BYTES = 2 * 1024 * 1024
@@ -89,6 +92,12 @@ _tts_lock = threading.Lock()
 
 class AnnounceError(Exception):
     """Raised when an announcement can't be played on any speaker."""
+
+
+class NotSent(AnnounceError, BrokerError):
+    """The announcement never left: the broker connection was refused, so the
+    hub can't have played it and a retry can't speak twice. Any other failure
+    (a timeout, a lost reply) may have played."""
 
 
 _backend = None
@@ -328,7 +337,8 @@ def check_message(message):
     return message
 
 
-def announce(message, speakers, volume=None, chime=None, tts_engine=DEFAULT_TTS, voice=None, *, detail=False):
+def announce(message, speakers, volume=None, chime=None, tts_engine=DEFAULT_TTS, voice=None, *, detail=False,
+             respect_quiet_hours=False):
     """Speak ``message`` on ``speakers`` (ids from :func:`list_speakers` or :func:`devices`).
 
     ``volume`` (0-100) applies to Sonos only; ``None`` keeps each speaker's
@@ -344,12 +354,24 @@ def announce(message, speakers, volume=None, chime=None, tts_engine=DEFAULT_TTS,
     answers with the failed list, turned into ``played``/``failed``).
     Raises ValueError for an empty message or one over :data:`MAX_TTS_TEXT`
     characters, before anything plays.
+
+    ``respect_quiet_hours=True`` (SDK 0.68+) asks the hub to skip speakers
+    while it is in quiet hours, checked again just before each one plays: a
+    skipped speaker is :data:`QUIET` with ``detail=True``; without it the
+    call returns ``"quiet"`` when every speaker was skipped, else the ids that
+    failed (quiet ones aren't failures). Older hubs ignore it and play, so
+    check :func:`bdh_sdk.quiet_hours.now` first. Without a hub (straight to
+    Home Assistant) it is ignored. Raises :class:`NotSent` when the call
+    never reached the hub.
     """
+    if not isinstance(respect_quiet_hours, bool):
+        raise TypeError("respect_quiet_hours must be True or False")
     check_message(message)
     if _backend is not None:
+        extra = {"respect_quiet_hours": True} if respect_quiet_hours else {}
         if not detail:
-            return _backend.announce(message, speakers, volume, chime, tts_engine, voice)
-        result = _backend.announce(message, speakers, volume, chime, tts_engine, voice, detail=True)
+            return _backend.announce(message, speakers, volume, chime, tts_engine, voice, **extra)
+        result = _backend.announce(message, speakers, volume, chime, tts_engine, voice, detail=True, **extra)
         if isinstance(result, list):
             return {s: FAILED if s in result else PLAYED for s in dict.fromkeys(speakers)}
         return result

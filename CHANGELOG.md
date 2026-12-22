@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.68.0b1 (2026-12-22)
+
+For the GE SmartHQ laundry connector (BlackDiamondHub#592). Needs the matching hub release for
+the new broker ops; on an older hub the new calls fail closed as described.
+
+- **Text-only alerts.** `Alert(message=..., tone="" | "warn")`: a pop-up with only text, no
+  embedded page. `embed_url` is now optional; exactly one of `embed_url` and `message` is set.
+  `message` is at most `MAX_MESSAGE` (400) characters; `tone` is one of `TONES`. Embedded alerts
+  are unchanged. An older hub refuses a text-only alert.
+- **`laundry/1`** base type (monitor-only) with `LAUNDRY_STATES`, `LAUNDRY_KINDS`,
+  `LAUNDRY_PHASES`; the signal family `laundry_fault` is reserved for the codes
+  `drain_timeout` and `laundry_fault`. Seam 1.3.
+- **`ApplianceRef.binding_gen`** (optional int) round-trips.
+- **Connector accounts.** `PluginSpec(account=, account_accept=, account_settings=)` and the
+  `account` / `account_accept` remote hooks: signed admin only (`identity.signed_admin`, which
+  needs the new `HubUser.uid`), a signed deadline (a stale request is answered `stale` and the
+  app isn't called), and failures logged by class name only (never the code).
+  `AccountState` (with the optional `machines` list and `machines_cred_rev`), `AccountResult`
+  (with `retry_at` and the reasons `busy`, `daily_limit`, `too_soon`, `too_many`) and
+  `normalize_code()` (6 digits; spaces and dashes stripped).
+- **Speakers.** `announce(..., respect_quiet_hours=True)` asks the hub to skip speakers in quiet
+  hours (`QUIET`, or `"quiet"` without `detail`). `NotSent` is raised when the broker
+  connection was refused, so the hub can't have played it.
+- **`bdh_sdk.quiet_hours.now()`** reads the hub's quiet hours (`hub.quiet_hours`); raises
+  `Unavailable` when it can't.
+- **Fenced secrets.** `secrets.set(name, value, rev=, cred_rev=)` returns a `SetResult`
+  (`written`, `same`, `conflict`, `cred_changed`); `secrets.get_record(name)` returns a
+  `Record(value, rev, cred_rev)`. A hub without them raises `secrets.Unsupported`, before any
+  write. `FakeBroker` and the memory backend follow the hub's rule.
 ## 0.67.2b1 (2026-12-16)
 
 - **Secret-looking query values never reach a log line** (bdh-app-voice#47). uvicorn logs

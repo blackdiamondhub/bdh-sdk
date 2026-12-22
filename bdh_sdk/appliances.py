@@ -88,6 +88,11 @@ from .appliance_contracts import (
 )
 
 __all__ = [
+    "ACCOUNT_ACTIONS",
+    "ACCOUNT_ERRORS",
+    "ACCOUNT_OUTCOMES",
+    "ACCOUNT_PURPOSES",
+    "ACCOUNT_STATES",
     "BOOL",
     "CAUSES",
     "CHECK",
@@ -104,10 +109,15 @@ __all__ = [
     "GOOD",
     "HA",
     "IDENTITY_FIELDS",
+    "LAUNDRY_FAULT",
+    "LAUNDRY_FAULT_CODES",
     "LINK_REASONS",
     "LIST",
     "MAINTENANCE",
+    "MAX_ACCOUNT_MACHINES",
     "MAX_COMMANDS",
+    "MFA_REASONS",
+    "MFA_STAGES",
     "NOT_HEATING",
     "NUM",
     "OFFLINE",
@@ -132,6 +142,8 @@ __all__ = [
     "VERDICTS",
     "VIAS",
     "Accepted",
+    "AccountResult",
+    "AccountState",
     "Confirmed",
     "ApplianceRef",
     "ApplianceType",
@@ -166,6 +178,7 @@ __all__ = [
     "execute_scope",
     "get_type",
     "mine",
+    "normalize_code",
     "preflight",
     "register",
     "register_extension",
@@ -205,6 +218,9 @@ READINESS = "readiness"
 STALE = "stale"
 CONTROL_FAILED = "control_failed"  # the hub's: repeated commands on one control didn't take
 FAMILIES = (OFFLINE, VENDOR_ALARM, MAINTENANCE, NOT_HEATING, READINESS, STALE, CONTROL_FAILED)
+#: The reserved ``laundry/1`` fault family and the only codes a Signal of it may carry.
+LAUNDRY_FAULT = "laundry_fault"
+LAUNDRY_FAULT_CODES = ("drain_timeout", "laundry_fault")
 
 # Sensor value kinds (BOOL, NUM, STR, LIST; any sensor may also be None) and SensorDef live in
 # appliance_contracts with the rest of the contract format; they are re-exported here.
@@ -564,7 +580,9 @@ class ApplianceRef:
 
     ``type`` is the base type; ``extends`` is the extension id the binding uses
     (or None), and ``local_id`` the connector's own id for the device, when it
-    proposed the appliance with :func:`register`.
+    proposed the appliance with :func:`register`. ``binding_gen`` is the hub's
+    generation of the current binding (a new one each time the appliance is
+    bound again), or None from a hub that doesn't send it.
     """
 
     key: str
@@ -572,6 +590,7 @@ class ApplianceRef:
     name: str
     extends: str | None = None
     local_id: str = ""
+    binding_gen: int | None = None
 
     def __post_init__(self):
         _name("appliance key", self.key, _KEY_RE)
@@ -585,6 +604,8 @@ class ApplianceRef:
                 raise ValueError(f"{self.extends} extends {known.extends}, not {self.type}")
         if not isinstance(self.local_id, str) or len(self.local_id) > MAX_LOCAL_ID:
             raise ValueError(f"appliance local_id must be a string of at most {MAX_LOCAL_ID} characters")
+        if self.binding_gen is not None:
+            _gen("appliance binding_gen", self.binding_gen)
 
     @property
     def contract(self):
@@ -597,12 +618,15 @@ class ApplianceRef:
             d["extends"] = self.extends
         if self.local_id:
             d["local_id"] = self.local_id
+        if self.binding_gen is not None:
+            d["binding_gen"] = self.binding_gen
         return d
 
     @classmethod
     def from_dict(cls, d):
         _dict("appliance", d)
-        return cls(d.get("key"), d.get("type"), d.get("name"), d.get("extends"), _opt(d, "local_id", ""))
+        return cls(d.get("key"), d.get("type"), d.get("name"), d.get("extends"), _opt(d, "local_id", ""),
+                   d.get("binding_gen"))
 
 
 @dataclass(frozen=True)
@@ -740,6 +764,8 @@ class Signal:
     def __post_init__(self):
         _name("signal code", self.code, _CODE_RE)
         _name("signal family", self.family)
+        if self.family == LAUNDRY_FAULT and self.code not in LAUNDRY_FAULT_CODES:
+            raise ValueError(f"a {LAUNDRY_FAULT} signal's code must be one of {LAUNDRY_FAULT_CODES!r}")
         severity_rank(self.severity)
         if not isinstance(self.active, bool):
             raise ValueError("signal active must be True or False")
@@ -1925,3 +1951,169 @@ class _Client:
 
 #: The consumer client (seam S6).
 client = _Client()
+# -- account hooks (a connector's sign-in to its vendor's cloud) ---------------------------------
+
+#: :attr:`AccountState.state` values.
+ACCOUNT_STATES = ("ok", "needs_terms", "needs_consent", "needs_mfa", "mfa_unsupported", "mfa_locked",
+                  "bad_credentials", "refused", "starting", "finishing")
+#: :attr:`AccountState.purpose` values (the challenge's purpose; ``""`` with no challenge).
+ACCOUNT_PURPOSES = ("", "terms", "consent", "mfa")
+#: :attr:`AccountState.mfa_stage` values: ``send`` shows Send code, ``code`` the code box.
+MFA_STAGES = ("", "send", "code")
+#: :attr:`AccountState.mfa_reason` values.
+MFA_REASONS = ("", "first", "signed_out")
+#: :attr:`AccountState.last_error` values.
+ACCOUNT_ERRORS = ("", "wrong_code", "expired", "send_failed", "no_answer", "too_many", "too_soon", "busy",
+                  "daily_limit", "finish_failed", "save_pending", "save_failed")
+#: :attr:`AccountResult.outcome` values.
+ACCOUNT_OUTCOMES = ("accepted", "rejected", "stale", "no_answer", "sent", "send_failed", "finishing",
+                    "wrong_code", "expired", "bad_format", "too_many", "too_soon", "locked", "busy",
+                    "daily_limit", "not_lan", "error")
+#: The ``action`` values of the ``account_accept`` hook.
+ACCOUNT_ACTIONS = ("accept", "mfa_send", "mfa_verify")
+#: At most this many machines in :attr:`AccountState.machines`.
+MAX_ACCOUNT_MACHINES = 16
+MAX_EMAIL = 254
+MAX_CHALLENGE = 64
+MAX_TERMS_URL = 1024
+_MACHINE_RE = re.compile(r"[A-Z0-9]{6,16}")
+_MFA_CODE_RE = re.compile(r"[0-9]{6}")
+_MFA_CODE_STRIP = re.compile(r"[\s\-\u2013]")
+
+
+def _choice(what, value, choices):
+    if not isinstance(value, str) or value not in choices:
+        raise ValueError(f"{what} {value!r} is not one of {choices!r}")
+    return value
+
+
+def _limited(what, value, limit):
+    if not isinstance(value, str) or len(value) > limit:
+        raise ValueError(f"{what} must be a string of at most {limit} characters")
+    return value
+
+
+@dataclass(frozen=True)
+class AccountState:
+    """What a connector's ``account`` hook tells the hub about its cloud sign-in.
+
+    ``machines`` lists the serials (``[A-Z0-9]{6,16}``, at most
+    :data:`MAX_ACCOUNT_MACHINES`) on the account under the credential revision
+    ``machines_cred_rev``; empty means unknown. The hub only lets an admin
+    listen to a serial in that list, and only while ``machines_cred_rev`` is
+    the current revision.
+    """
+
+    state: str
+    email: str = ""
+    retry_at: float | None = None
+    terms_url: str = ""
+    challenge: str = ""
+    purpose: str = ""
+    mfa_stage: str = ""
+    save_until: float | None = None
+    resend_at: float | None = None
+    tries_left: int | None = None
+    hold_until: float | None = None
+    mfa_reason: str = ""
+    last_error: str = ""
+    machines: tuple = ()
+    machines_cred_rev: str = ""
+
+    def __post_init__(self):
+        _choice("account state", self.state, ACCOUNT_STATES)
+        _limited("account email", self.email, MAX_EMAIL)
+        _time("account retry_at", self.retry_at, optional=True)
+        _limited("account terms_url", self.terms_url, MAX_TERMS_URL)
+        _limited("account challenge", self.challenge, MAX_CHALLENGE)
+        _choice("account purpose", self.purpose, ACCOUNT_PURPOSES)
+        if bool(self.challenge) != bool(self.purpose):
+            raise ValueError("account challenge and purpose go together")
+        _choice("account mfa_stage", self.mfa_stage, MFA_STAGES)
+        _time("account save_until", self.save_until, optional=True)
+        _time("account resend_at", self.resend_at, optional=True)
+        if self.tries_left is not None:
+            _gen("account tries_left", self.tries_left)
+        _time("account hold_until", self.hold_until, optional=True)
+        _choice("account mfa_reason", self.mfa_reason, MFA_REASONS)
+        _choice("account last_error", self.last_error, ACCOUNT_ERRORS)
+        machines = _tuple("account machines", self.machines)
+        if len(machines) > MAX_ACCOUNT_MACHINES:
+            raise ValueError(f"account machines is at most {MAX_ACCOUNT_MACHINES} entries")
+        for serial in machines:
+            if not isinstance(serial, str) or not _MACHINE_RE.fullmatch(serial):
+                raise ValueError(f"account machine {serial!r} is not a serial")
+        if len(set(machines)) != len(machines):
+            raise ValueError("account machines repeats a serial")
+        object.__setattr__(self, "machines", machines)
+        _limited("account machines_cred_rev", self.machines_cred_rev, MAX_ID)
+        if machines and not self.machines_cred_rev:
+            raise ValueError("account machines needs machines_cred_rev")
+
+    def to_dict(self):
+        d = {"state": self.state}
+        for name in ("email", "retry_at", "terms_url", "challenge", "purpose", "mfa_stage", "save_until",
+                     "resend_at", "tries_left", "hold_until", "mfa_reason", "last_error",
+                     "machines_cred_rev"):
+            value = getattr(self, name)
+            if value not in ("", None):
+                d[name] = value
+        if self.machines:
+            d["machines"] = list(self.machines)
+        return d
+
+    @classmethod
+    def from_dict(cls, d):
+        _dict("account state", d)
+        return cls(d.get("state"), _opt(d, "email", ""), d.get("retry_at"), _opt(d, "terms_url", ""),
+                   _opt(d, "challenge", ""), _opt(d, "purpose", ""), _opt(d, "mfa_stage", ""),
+                   d.get("save_until"), d.get("resend_at"), d.get("tries_left"), d.get("hold_until"),
+                   _opt(d, "mfa_reason", ""), _opt(d, "last_error", ""), _opt(d, "machines", ()),
+                   _opt(d, "machines_cred_rev", ""))
+
+
+@dataclass(frozen=True)
+class AccountResult:
+    """What a connector's ``account_accept`` hook answers for one tap.
+
+    ``retry_at`` (epoch seconds) says when the admin may try again, for
+    ``busy``, ``daily_limit``, ``too_soon`` and ``too_many``.
+    """
+
+    outcome: str
+    next_state: str = ""
+    retry_at: float | None = None
+
+    def __post_init__(self):
+        _choice("account outcome", self.outcome, ACCOUNT_OUTCOMES)
+        if self.next_state:
+            _choice("account next_state", self.next_state, ACCOUNT_STATES)
+        elif not isinstance(self.next_state, str):
+            raise ValueError("account next_state must be a string")
+        _time("account retry_at", self.retry_at, optional=True)
+
+    def to_dict(self):
+        d = {"outcome": self.outcome}
+        if self.next_state:
+            d["next_state"] = self.next_state
+        if self.retry_at is not None:
+            d["retry_at"] = self.retry_at
+        return d
+
+    @classmethod
+    def from_dict(cls, d):
+        _dict("account result", d)
+        return cls(d.get("outcome"), _opt(d, "next_state", ""), d.get("retry_at"))
+
+
+def normalize_code(code):
+    """A typed sign-in code as its 6 digits: spaces and dashes removed.
+
+    Raises ``ValueError`` (the ``bad_format`` outcome) for anything else.
+    """
+    if not isinstance(code, str):
+        raise ValueError("code must be a string")
+    digits = _MFA_CODE_STRIP.sub("", code)
+    if not _MFA_CODE_RE.fullmatch(digits):
+        raise ValueError("code must be 6 digits")
+    return digits
