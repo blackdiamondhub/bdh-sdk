@@ -241,6 +241,25 @@ class PluginSpecAccountTests(unittest.TestCase):
             with self.subTest(kw=kw), self.assertRaises(ValueError):
                 _spec(**kw)
 
+    def test_no_account_leaves_a_bad_setting_to_the_hub(self):
+        """Regression (hub test_non_setting_rejected): a plugin without an account whose ``settings``
+        holds something that isn't a Setting builds; the hub's validate() then names the bad entry.
+        _check_account used to read ``.key`` off every entry and raise AttributeError here."""
+        from bdh_sdk.plugins import PluginSpec
+
+        for settings in (("a",), (1, None), (object(),)):
+            with self.subTest(settings=settings):
+                spec = PluginSpec(id="bad", app="bad", settings=settings)
+                self.assertEqual(spec.account_settings, ())
+
+    def test_account_with_a_non_setting_entry_is_a_value_error(self):
+        """With an account, a non-Setting entry can't satisfy account_settings: ValueError, never
+        AttributeError."""
+        s = _spec()
+        for settings in (("email", "password"), (*s.settings[:1], "password")):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                _spec(settings=settings)
+
 
 class UidTests(unittest.TestCase):
     def test_uid_kept_only_when_valid(self):

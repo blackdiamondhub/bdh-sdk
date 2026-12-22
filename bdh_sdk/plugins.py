@@ -877,7 +877,12 @@ class PluginSpec:
             raise ValueError(f"plugin {self.id!r} has an account hook but no account_settings")
         if keys and not self.account:
             raise ValueError(f"plugin {self.id!r} has account_settings but no account hook")
-        declared = {s.key for s in self.settings}
+        if not keys:
+            # No account: leave ``settings`` to the hub's own validation, which names a bad entry
+            # ("is not a Setting") instead of failing here on an attribute it doesn't have.
+            object.__setattr__(self, "account_settings", ())
+            return
+        declared = {getattr(s, "key", None) for s in self.settings}
         for key in keys:
             if not isinstance(key, str) or key not in declared:
                 raise ValueError(f"plugin {self.id!r} account_settings {key!r} is not one of its settings")
