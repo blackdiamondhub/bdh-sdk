@@ -234,6 +234,14 @@ class PluginSpecAccountTests(unittest.TestCase):
         s = _spec()
         self.assertEqual(s.account_settings, ("email", "password"))
 
+    def test_a_plugin_without_an_account_leaves_its_settings_to_the_hub(self):
+        # 0.68.0b1 read every setting's key here, so a malformed tuple raised AttributeError before the
+        # hub's validate() could name it (hub test_non_setting_rejected).
+        s = plugins.PluginSpec(id="bad", app="bad", settings=("a",))
+        self.assertEqual(s.account_settings, ())
+        with self.assertRaises(ValueError):
+            _spec(account_settings=("email",), settings=("a",))
+
     def test_refusals(self):
         for kw in (dict(account=None), dict(account_settings=()), dict(account_settings=("nope",)),
                    dict(account_settings=("email", "email")), dict(account_settings="email"),

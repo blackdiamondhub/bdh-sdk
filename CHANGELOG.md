@@ -3,6 +3,7 @@
 ## 0.68.0b2 (2026-12-22)
 
 - `account_accept` answers 400 for an integer deadline too large for a float. It used to raise `OverflowError` from `math.isfinite()` and answer 500. The range check now runs first.
+- A `PluginSpec` with no account hook no longer reads its settings' keys while checking `account_settings`. A malformed settings tuple raised `AttributeError` there, before the hub's `validate()` could report it.
 
 ## 0.68.0b1 (2026-12-22)
 

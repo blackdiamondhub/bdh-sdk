@@ -877,7 +877,8 @@ class PluginSpec:
             raise ValueError(f"plugin {self.id!r} has an account hook but no account_settings")
         if keys and not self.account:
             raise ValueError(f"plugin {self.id!r} has account_settings but no account hook")
-        declared = {s.key for s in self.settings}
+        # Only for an account plugin: a malformed settings tuple is the hub's validate() to report.
+        declared = {getattr(s, "key", None) for s in self.settings} if keys else set()
         for key in keys:
             if not isinstance(key, str) or key not in declared:
                 raise ValueError(f"plugin {self.id!r} account_settings {key!r} is not one of its settings")
