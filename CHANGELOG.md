@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.68.0b2 (2026-12-22)
+
+- `account_accept` answers 400 for an integer deadline too large for a float. It used to raise `OverflowError` from `math.isfinite()` and answer 500. The range check now runs first.
+
 ## 0.68.0b1 (2026-12-22)
 
 For the GE SmartHQ laundry connector (BlackDiamondHub#592). Needs the matching hub release for
