@@ -116,8 +116,9 @@ def account_hook(spec, body, identity):
         return 400, {"error": "bad request"}
     deadline = body.get("deadline")
     # The deadline is epoch ms: anything else (a bool, NaN, infinity, seconds) is a bad request.
-    if (isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or not math.isfinite(deadline)
-            or not MIN_DEADLINE_MS <= deadline < MAX_DEADLINE_MS):
+    # The range check runs before isfinite(): an int too big for a float makes isfinite() raise.
+    if (isinstance(deadline, bool) or not isinstance(deadline, (int, float))
+            or not MIN_DEADLINE_MS <= deadline < MAX_DEADLINE_MS or not math.isfinite(deadline)):
         return 400, {"error": "bad request"}
     log.info("hook account_accept action=%s", action)
     # Checked here, on the worker, after any queue: a tap that waited past its deadline isn't run.

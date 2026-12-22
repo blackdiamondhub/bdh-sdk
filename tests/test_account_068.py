@@ -338,7 +338,8 @@ class AccountHookTests(unittest.TestCase):
     def test_invalid_deadline_is_refused_before_dispatch(self):
         now_s = time.time()
         for deadline in (None, True, False, "9999999999999", float("nan"), float("inf"), float("-inf"),
-                         -1, 0, int(now_s) + 30, now_s + 30, 10 ** 14, 1e300, [1], {"ms": 1}):
+                         -1, 0, int(now_s) + 30, now_s + 30, 10 ** 14, 1e300, [1], {"ms": 1},
+                         10 ** 400, -(10 ** 400)):
             with self.subTest(deadline=deadline):
                 body = {"hook": "account_accept", "challenge": "c1", "cred_rev": "r1", "action": "mfa_verify",
                         "code": CODE, "deadline": deadline}
@@ -409,6 +410,18 @@ class InProcessHeadlessTests(unittest.TestCase):
         (b_status, _), (status, body) = asyncio.run(run())
         self.assertEqual(b_status, 200)
         self.assertEqual((status, json.loads(body)), (200, {"result": {"outcome": "stale", "reason": "expired"}}))
+        self.assertEqual([s for s in SEEN if s[0] == "accept"], [])
+
+    def test_oversized_int_deadline_is_a_bad_request_not_a_crash(self):
+        # An int too big for a float made math.isfinite() raise OverflowError (a 500).
+        from bdh_sdk.runtime import headless
+        app = headless.application(_spec(), token=self.TOKEN)
+        for deadline in (10 ** 400, -(10 ** 400), 2 ** 1024):
+            with self.subTest(deadline=deadline):
+                status, body = asyncio.run(self._call(app, "POST", "/_bdh/hook", {
+                    "hook": "account_accept", "challenge": "c1", "cred_rev": "r1", "action": "mfa_verify",
+                    "code": CODE, "deadline": deadline}, ADMIN))
+                self.assertEqual((status, json.loads(body)), (400, {"error": "bad request"}))
         self.assertEqual([s for s in SEEN if s[0] == "accept"], [])
 
     def test_signed_manifest_carries_account_settings(self):
