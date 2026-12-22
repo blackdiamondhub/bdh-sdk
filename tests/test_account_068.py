@@ -1,5 +1,6 @@
 """SDK 0.68.0 (GE SmartHQ, BlackDiamondHub#592): text-only alerts, laundry/1, the account
 hooks, binding_gen, quiet hours, speakers' respect_quiet_hours/NotSent and fenced secrets."""
+import asyncio
 import json
 import logging
 import os
@@ -8,16 +9,19 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from importlib.util import find_spec
 from pathlib import Path
+from unittest import mock
 
 from bdh_sdk import alerts, identity, plugins, quiet_hours, rpc, secrets, speakers
 from bdh_sdk import appliance_contracts as ac
 from bdh_sdk import appliances as ap
 from bdh_sdk.runtime import endpoints
 from bdh_sdk.testing import FakeBroker
+from bdh_sdk.testing.appliances import FakeAppliances
 
 ROOT = Path(__file__).resolve().parents[1]
 ADMIN = {"u": "sam", "staff": True, "mode": "admin", "uid": 7}
@@ -25,10 +29,15 @@ CODE = "481516"
 
 # What the fake account hooks saw (reset per test).
 SEEN = []
+# fake_account(cred_rev="block") holds the headless worker until RELEASE is set.
+BLOCKING, RELEASE = threading.Event(), threading.Event()
 
 
 def fake_account(user, cred_rev):
     SEEN.append(("account", user, cred_rev))
+    if cred_rev == "block":
+        BLOCKING.set()
+        RELEASE.wait(10)
     if cred_rev == "boom":
         raise RuntimeError("secret detail")
     if cred_rev == "junk":
@@ -153,6 +162,16 @@ class BindingGenTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 ap.ApplianceRef("k", "laundry/1", "n", binding_gen=bad)
 
+    def test_fake_mine_carries_the_generation(self):
+        hub = FakeAppliances("smarthq")
+        hub.add("ge-d828a1b2c3", "laundry/1", "Upstairs", local_id="D828A1B2C3")
+        with hub.installed():
+            before = ap.mine()
+            hub.rebind("ge-d828a1b2c3")
+            after = ap.mine()
+        self.assertEqual([(r.key, r.local_id, r.binding_gen) for r in before], [("ge-d828a1b2c3", "D828A1B2C3", 1)])
+        self.assertEqual([(r.key, r.local_id, r.binding_gen) for r in after], [("ge-d828a1b2c3", "D828A1B2C3", 2)])
+
 
 class AccountWireTests(unittest.TestCase):
     def test_state_round_trip(self):
@@ -182,12 +201,24 @@ class AccountWireTests(unittest.TestCase):
     def test_result(self):
         r = ap.AccountResult("too_soon", retry_at=1767000000.0)
         self.assertEqual(ap.AccountResult.from_dict(r.to_dict()), r)
-        for outcome in ("busy", "daily_limit", "too_soon", "too_many", "finishing", "not_lan", "error"):
+        for outcome in ("finishing", "not_lan", "error", "accepted"):
             ap.AccountResult(outcome)
         with self.assertRaises(ValueError):
             ap.AccountResult("nope")
         for reason in ("busy", "daily_limit", "too_soon", "too_many"):
             self.assertIn(reason, ap.ACCOUNT_ERRORS)
+
+    def test_retry_reasons_need_retry_at(self):
+        self.assertEqual(ap.ACCOUNT_RETRY_OUTCOMES, ("busy", "daily_limit", "too_soon", "too_many"))
+        for outcome in ap.ACCOUNT_RETRY_OUTCOMES:
+            with self.subTest(outcome=outcome):
+                r = ap.AccountResult(outcome, retry_at=1767000000.0)
+                self.assertEqual(ap.AccountResult.from_dict(json.loads(json.dumps(r.to_dict()))), r)
+                for bad in (None, 0, -1.0, float("nan"), float("inf"), True, "1767000000"):
+                    with self.subTest(bad=bad), self.assertRaises(ValueError):
+                        ap.AccountResult(outcome, retry_at=bad)
+                with self.assertRaises(ValueError):
+                    ap.AccountResult.from_dict({"outcome": outcome})
 
     def test_normalize_code(self):
         for typed in ("123456", "123 456", "123-456", "123\u2013456", " 123 456 "):
@@ -222,9 +253,17 @@ class UidTests(unittest.TestCase):
     def test_signed_admin(self):
         self.assertTrue(identity.signed_admin(ADMIN))
         for ident in (None, {}, {**ADMIN, "mode": "guest"}, {**ADMIN, "staff": False},
-                      {k: v for k, v in ADMIN.items() if k != "uid"}, {**ADMIN, "uid": True}):
+                      {k: v for k, v in ADMIN.items() if k != "uid"}, {**ADMIN, "uid": True},
+                      {**ADMIN, "staff": 1}, {**ADMIN, "staff": "yes"}, {**ADMIN, "staff": "false"},
+                      {k: v for k, v in ADMIN.items() if k != "staff"}):
             with self.subTest(ident=ident):
                 self.assertFalse(identity.signed_admin(ident))
+
+    def test_legacy_staff_truthiness_unchanged(self):
+        # HubUser keeps its old reading of "staff"; only the account hooks need literal True.
+        self.assertTrue(identity.user_for({**ADMIN, "staff": 1}).is_staff)
+        self.assertTrue(identity.user_for({**ADMIN, "staff": "yes"}).is_staff)
+        self.assertFalse(identity.user_for({**ADMIN, "staff": 0}).is_staff)
 
 
 class AccountHookTests(unittest.TestCase):
@@ -242,6 +281,7 @@ class AccountHookTests(unittest.TestCase):
 
     def test_refused_without_signed_admin(self):
         for ident in (None, {}, {**ADMIN, "mode": "guest"}, {**ADMIN, "staff": False},
+                      {**ADMIN, "staff": 1}, {**ADMIN, "staff": "true"},
                       {k: v for k, v in ADMIN.items() if k != "uid"}):
             for name in ("account", "account_accept"):
                 with self.subTest(ident=ident, hook=name):
@@ -290,20 +330,25 @@ class AccountHookTests(unittest.TestCase):
         self.assertEqual(self.accept(challenge="too_soon", action="mfa_send")[1],
                          {"result": {"outcome": "too_soon", "retry_at": 1767000000.0}})
 
-    def test_past_or_missing_deadline_is_stale_and_app_not_called(self):
-        stale = (200, {"result": {"outcome": "stale", "reason": "expired"}})
-        for deadline in (_future_ms(-1), None, True, "9999999999999"):
-            with self.subTest(deadline=deadline):
-                self.assertEqual(self.accept(deadline=deadline, action="mfa_verify", code=CODE), stale)
+    def test_past_deadline_is_stale_and_app_not_called(self):
+        self.assertEqual(self.accept(deadline=_future_ms(-1), action="mfa_verify", code=CODE),
+                         (200, {"result": {"outcome": "stale", "reason": "expired"}}))
         self.assertEqual(SEEN, [])
 
-    def test_request_queued_past_its_deadline_is_stale(self):
-        # A request that waited behind a stalled worker: valid when signed, expired when it runs.
-        body = {"hook": "account_accept", "challenge": "c1", "cred_rev": "r1", "action": "mfa_verify",
-                "code": CODE, "deadline": int((time.time() + 0.2) * 1000)}
-        time.sleep(0.3)
-        self.assertEqual(self.hook(body)[1]["result"]["outcome"], "stale")
+    def test_invalid_deadline_is_refused_before_dispatch(self):
+        now_s = time.time()
+        for deadline in (None, True, False, "9999999999999", float("nan"), float("inf"), float("-inf"),
+                         -1, 0, int(now_s) + 30, now_s + 30, 10 ** 14, 1e300, [1], {"ms": 1}):
+            with self.subTest(deadline=deadline):
+                body = {"hook": "account_accept", "challenge": "c1", "cred_rev": "r1", "action": "mfa_verify",
+                        "code": CODE, "deadline": deadline}
+                if deadline is None:
+                    del body["deadline"]
+                self.assertEqual(self.hook(body), (400, {"error": "bad request"}))
         self.assertEqual(SEEN, [])
+
+    def test_float_ms_deadline_is_accepted(self):
+        self.assertEqual(self.accept(deadline=(time.time() + 30) * 1000.0)[1]["result"]["outcome"], "accepted")
 
     def test_exception_is_sanitised(self):
         with self.assertLogs("bdh_sdk.runtime.endpoints", logging.INFO) as logs:
@@ -314,6 +359,76 @@ class AccountHookTests(unittest.TestCase):
         self.assertNotIn("GE said", text)
         self.assertIn("RuntimeError", text)
         self.assertTrue(all(r.exc_info is None for r in logs.records))
+
+
+class InProcessHeadlessTests(unittest.TestCase):
+    """The real headless ASGI app (one worker thread), driven in-process with signed requests."""
+
+    TOKEN = "tok"
+
+    def setUp(self):
+        SEEN.clear()
+        BLOCKING.clear()
+        RELEASE.clear()
+        self.addCleanup(RELEASE.set)
+
+    async def _call(self, app, method, path, body=None, ident=None):
+        raw = b"" if body is None else json.dumps(body).encode()
+        headers = identity.signed_headers(self.TOKEN, method, path, ident, body=raw)
+        sent, chunks = [], [raw]
+
+        async def receive():
+            return {"type": "http.request", "body": chunks.pop(0) if chunks else b"", "more_body": False}
+
+        async def send(message):
+            sent.append(message)
+
+        scope = {"type": "http", "method": method, "path": path, "raw_path": path.encode(), "query_string": b"",
+                 "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()]}
+        await app(scope, receive, send)
+        return sent[0]["status"], sent[1]["body"]
+
+    def test_tap_queued_behind_a_busy_worker_past_its_deadline_is_stale(self):
+        from bdh_sdk.runtime import headless
+        app = headless.application(_spec(), token=self.TOKEN)
+
+        async def run():
+            blocker = asyncio.ensure_future(self._call(app, "POST", "/_bdh/hook",
+                                                       {"hook": "account", "cred_rev": "block"}, ADMIN))
+            while not BLOCKING.is_set():
+                await asyncio.sleep(0.01)
+            # Signed and still valid when it arrives; the single worker is busy.
+            tap = asyncio.ensure_future(self._call(app, "POST", "/_bdh/hook", {
+                "hook": "account_accept", "challenge": "c1", "cred_rev": "r1", "action": "mfa_verify",
+                "code": CODE, "deadline": int((time.time() + 0.3) * 1000)}, ADMIN))
+            await asyncio.sleep(0.6)  # the deadline passes while it waits
+            self.assertFalse(tap.done())
+            RELEASE.set()
+            return await blocker, await tap
+
+        (b_status, _), (status, body) = asyncio.run(run())
+        self.assertEqual(b_status, 200)
+        self.assertEqual((status, json.loads(body)), (200, {"result": {"outcome": "stale", "reason": "expired"}}))
+        self.assertEqual([s for s in SEEN if s[0] == "accept"], [])
+
+    def test_signed_manifest_carries_account_settings(self):
+        from bdh_sdk.runtime import headless
+        status, body = asyncio.run(self._call(headless.application(_spec(), token=self.TOKEN), "GET", "/_bdh/manifest"))
+        self.assertEqual(status, 200)
+        manifest = json.loads(body)
+        self.assertEqual(manifest["account_settings"], ["email", "password"])
+        self.assertEqual(manifest, json.loads(json.dumps(endpoints.describe(_spec()))))
+
+    def test_manifest_without_account_hooks_is_unchanged(self):
+        from bdh_sdk.runtime import headless
+        plain = _spec(account=None, account_accept=None, account_settings=())
+        status, body = asyncio.run(self._call(headless.application(plain, token=self.TOKEN), "GET", "/_bdh/manifest"))
+        self.assertEqual(status, 200)
+        self.assertNotIn("account_settings", json.loads(body))
+        old = endpoints.describe(plugins.PluginSpec(id="plain", app="plain"))
+        self.assertNotIn("account_settings", old)
+        # The 0.67 wire shape, key for key and in order.
+        self.assertEqual(list(old)[-6:], ["tiles", "hooks", "settings", "settings_pages", "stat_keys", "saver_sources"])
 
 
 @unittest.skipIf(find_spec("uvicorn") is None, "runtime extra not installed")
@@ -486,16 +601,21 @@ class SpeakersQuietTests(unittest.TestCase):
         self.assertFalse(cm.exception.maybe_sent)
 
     def test_other_failures_are_not_not_sent(self):
-        def timeout(p):
+        def bad_gateway(p):
             raise FakeBroker.Error("bad_gateway", "x", 502)
-        self.broker.on("speakers.announce", timeout)
+        self.broker.on("speakers.announce", bad_gateway)
         with self.assertRaises(rpc.BrokerError) as cm:
-            speakers.announce("hi", ["a"])
+            speakers.announce("hi", ["a"], respect_quiet_hours=True)
         self.assertNotIsInstance(cm.exception, speakers.NotSent)
+        self.assertIs(cm.exception.maybe_sent, True)
 
     def test_ha_direct_ignores_flag(self):
         rpc.uninstall()
         self.assertIsNone(speakers._backend)
+        with mock.patch.object(speakers, "ha_announce", return_value=[]) as ha:
+            self.assertEqual(speakers.announce("hi", ["media_player.kitchen"], respect_quiet_hours=True), [])
+        ha.assert_called_once_with("hi", ["media_player.kitchen"], None, None, speakers.DEFAULT_TTS, None,
+                                   detail=False)
 
 
 class FencedSecretsMemoryTests(unittest.TestCase):
@@ -532,6 +652,16 @@ class FencedSecretsMemoryTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             secrets.set("tok", "v", app="smarthq", cred_rev=5)
 
+    def test_versioned_secret_cannot_be_deleted(self):
+        secrets.set("tok", "v3", app="smarthq", rev=3)
+        with self.assertRaises(ValueError):
+            secrets.delete("tok", app="smarthq")
+        self.assertEqual(secrets.get_record("tok", app="smarthq"), secrets.Record("v3", 3, ""))
+        secrets.set("plain", "x", app="smarthq")
+        secrets.delete("plain", app="smarthq")
+        self.assertIsNone(secrets.get("plain", app="smarthq"))
+        secrets.delete("never_set", app="smarthq")
+
     def test_backend_without_fence_is_unsupported(self):
         class Old:
             def get(self, a, n):
@@ -565,12 +695,17 @@ class FencedSecretsBrokerTests(unittest.TestCase):
         self.assertEqual(self.broker.secrets[("smarthq", "tok")], "v1")
         payload = self.broker.ops("secrets.set")[0]
         self.assertEqual((payload["rev"], payload["cred_rev"]), (1, "r1"))
+        # Every fenced write probed the read-only op first.
+        names = [o for o, _ in self.broker.calls if o.startswith("secrets.")]
+        self.assertEqual(names, ["secrets.get_record"] + ["secrets.get_record", "secrets.set"] * 4
+                         + ["secrets.get_record"])
 
     def test_get_record_is_uncached_and_read_only(self):
         secrets.set("tok", "v1", rev=1)
+        before = len(self.broker.ops("secrets.get_record"))
         secrets.get_record("tok")
         secrets.get_record("tok")
-        self.assertEqual(len(self.broker.ops("secrets.get_record")), 2)
+        self.assertEqual(len(self.broker.ops("secrets.get_record")), before + 2)
         self.assertIn("secrets.get_record", rpc._READ_OPS)
         self.assertIn("hub.quiet_hours", rpc._READ_OPS)
 
@@ -581,6 +716,33 @@ class FencedSecretsBrokerTests(unittest.TestCase):
         with self.assertRaises(secrets.Unsupported):
             secrets.get_record("tok")
         self.assertEqual(self.broker.ops("secrets.set"), [])
+
+    def test_fenced_set_on_a_legacy_hub_writes_nothing(self):
+        # A legacy hub: no get_record, and a plain overwrite for any secrets.set (rev ignored).
+        def unknown(p):
+            raise FakeBroker.Error("unknown_op", "no such op", 404)
+
+        def legacy_set(p):
+            self.broker.secrets[("smarthq", p["name"])] = p["value"]
+        self.broker.on("secrets.get_record", unknown)
+        self.broker.on("secrets.set", legacy_set)
+        secrets.set("tok", "current")
+        before = len(self.broker.ops("secrets.set"))
+        for kw in (dict(rev=9), dict(cred_rev="r1"), dict(rev=9, cred_rev="r1")):
+            with self.subTest(kw=kw), self.assertRaises(secrets.Unsupported):
+                secrets.set("tok", "late", **kw)
+        self.assertEqual(len(self.broker.ops("secrets.set")), before)
+        self.assertEqual(self.broker.secrets[("smarthq", "tok")], "current")
+
+    def test_versioned_secret_cannot_be_deleted(self):
+        self.assertEqual(secrets.set("tok", "v3", rev=3).result, "written")
+        with self.assertRaises(ValueError):
+            secrets.delete("tok")
+        self.assertEqual(secrets.get_record("tok"), secrets.Record("v3", 3, ""))
+        self.assertEqual(self.broker.secrets[("smarthq", "tok")], "v3")
+        secrets.set("plain", "x")
+        secrets.delete("plain")
+        self.assertNotIn(("smarthq", "plain"), self.broker.secrets)
 
     def test_unfenced_reply_is_unsupported(self):
         self.broker.on("secrets.set", lambda p: None)  # an older hub: writes and answers nothing

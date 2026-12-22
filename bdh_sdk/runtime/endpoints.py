@@ -61,19 +61,24 @@ def hook(spec, body, identity=None):
 
 
 ACCOUNT_HOOKS = ("account", "account_accept")
+# A signed account_accept deadline is epoch milliseconds: 2001-09-09 up to 5138-11-16.
+MIN_DEADLINE_MS = 10 ** 12
+MAX_DEADLINE_MS = 10 ** 14
 
 
 def account_hook(spec, body, identity):
     """The ``account`` / ``account_accept`` hooks: a connector's cloud sign-in.
 
     Refused (403) before the app is called unless ``identity`` is a signed
-    staff admin with a ``uid``. ``account_accept`` also needs a known
-    ``action`` (``code`` only with ``mfa_verify``; else 400) and a signed
-    ``deadline`` (epoch ms) that hasn't passed by the time it runs here, after
-    any queue; otherwise it answers ``stale`` without calling the app. Nothing
+    admin with literal ``staff: true`` and a ``uid``. ``account_accept`` also
+    needs a known ``action`` (``code`` only with ``mfa_verify``) and a finite
+    epoch-ms ``deadline``, else 400. A deadline that has passed by the time
+    the request runs here, after any queue, answers outcome ``stale`` with
+    reason ``expired`` without calling the app. Nothing
     from the body (a code, a challenge) is ever logged, and a failure is
     logged by exception class only.
     """
+    import math
     import time
 
     from .. import appliances as ap
@@ -109,10 +114,14 @@ def account_hook(spec, body, identity):
     challenge = body.get("challenge")
     if not isinstance(challenge, str):
         return 400, {"error": "bad request"}
-    log.info("hook account_accept action=%s", action)
     deadline = body.get("deadline")
-    if (isinstance(deadline, bool) or not isinstance(deadline, (int, float))
-            or deadline / 1000.0 <= time.time()):
+    # The deadline is epoch ms: anything else (a bool, NaN, infinity, seconds) is a bad request.
+    if (isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or not math.isfinite(deadline)
+            or not MIN_DEADLINE_MS <= deadline < MAX_DEADLINE_MS):
+        return 400, {"error": "bad request"}
+    log.info("hook account_accept action=%s", action)
+    # Checked here, on the worker, after any queue: a tap that waited past its deadline isn't run.
+    if deadline / 1000.0 <= time.time():
         return 200, {"result": {"outcome": "stale", "reason": "expired"}}
     try:
         result = _resolve(path)(challenge, user, cred_rev, deadline, action=action, code=code)
@@ -194,6 +203,8 @@ def describe(spec, url=_no_url):
             {"key": s.key, "title": s.title, "description": s.description, "kind": s.kind}
             for s in spec.saver_sources
         ],
+        # Only for account-enabled plugins, so older manifests stay byte-identical.
+        **({"account_settings": list(spec.account_settings)} if spec.account else {}),
     }
 
 

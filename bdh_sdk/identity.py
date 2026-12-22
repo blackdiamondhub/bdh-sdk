@@ -242,10 +242,15 @@ def user_for(identity):
 
 
 def signed_admin(identity):
-    """True when the signed ``identity`` is a staff user in admin mode with a ``uid``."""
+    """True when the signed ``identity`` is a staff user in admin mode with a ``uid``.
+
+    Stricter than :func:`user_for` (which keeps its legacy truthiness for
+    ``staff``): only a literal ``staff: true`` counts here.
+    """
     user = user_for(identity)
     return (isinstance(user, HubUser) and user.is_staff and user.uid is not None
-            and isinstance(identity, dict) and identity.get("mode") == "admin")
+            and isinstance(identity, dict) and identity.get("staff") is True
+            and identity.get("mode") == "admin")
 
 
 class IdentityMiddleware:

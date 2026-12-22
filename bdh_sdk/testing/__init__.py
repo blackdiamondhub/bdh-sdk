@@ -1018,6 +1018,8 @@ class FakeBroker:
             res = _fence(self.secrets, self.secret_revs, key, value, rev, cred_rev, self.cred_rev)
             return {"result": res.result, "rev": res.rev} if res.result != "cred_changed" else {"result": res.result}
         elif op == "secrets.delete":
+            if key in self.secret_revs:
+                raise FakeBroker.Error("versioned", "a versioned secret can't be deleted", 409)
             self.secrets.pop(key, None)
             self.secret_revs.pop(key, None)
         return None

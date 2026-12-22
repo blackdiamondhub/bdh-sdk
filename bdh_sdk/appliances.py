@@ -92,6 +92,7 @@ __all__ = [
     "ACCOUNT_ERRORS",
     "ACCOUNT_OUTCOMES",
     "ACCOUNT_PURPOSES",
+    "ACCOUNT_RETRY_OUTCOMES",
     "ACCOUNT_STATES",
     "BOOL",
     "CAUSES",
@@ -1971,6 +1972,8 @@ ACCOUNT_OUTCOMES = ("accepted", "rejected", "stale", "no_answer", "sent", "send_
                     "daily_limit", "not_lan", "error")
 #: The ``action`` values of the ``account_accept`` hook.
 ACCOUNT_ACTIONS = ("accept", "mfa_send", "mfa_verify")
+#: Outcomes that must carry :attr:`AccountResult.retry_at` (when the admin may try again).
+ACCOUNT_RETRY_OUTCOMES = ("busy", "daily_limit", "too_soon", "too_many")
 #: At most this many machines in :attr:`AccountState.machines`.
 MAX_ACCOUNT_MACHINES = 16
 MAX_EMAIL = 254
@@ -2091,6 +2094,8 @@ class AccountResult:
         elif not isinstance(self.next_state, str):
             raise ValueError("account next_state must be a string")
         _time("account retry_at", self.retry_at, optional=True)
+        if self.outcome in ACCOUNT_RETRY_OUTCOMES and not self.retry_at:
+            raise ValueError(f"account outcome {self.outcome!r} needs retry_at")
 
     def to_dict(self):
         d = {"outcome": self.outcome}

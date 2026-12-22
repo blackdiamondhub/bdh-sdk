@@ -531,7 +531,12 @@ class SecretsBackend:
     def delete(self, app_id, name):
         with self._lock:
             self._cache.pop(name, None)
-        self.client.call("secrets.delete", {"name": name})
+        try:
+            self.client.call("secrets.delete", {"name": name})
+        except BrokerError as exc:
+            if exc.code == "versioned":
+                raise ValueError("a versioned secret can't be deleted") from None
+            raise
 
     def get_record(self, app_id, name):
         """Uncached: the fence needs the hub's current answer."""
@@ -550,6 +555,9 @@ class SecretsBackend:
 
     def set_fenced(self, app_id, name, value, rev=None, cred_rev=None):
         from . import secrets
+        # Probe with the read-only op first: an older hub would take a fenced
+        # set as a plain overwrite, so nothing is written unless it can fence.
+        self.get_record(app_id, name)
         payload = {"name": name, "value": value}
         if rev is not None:
             payload["rev"] = rev

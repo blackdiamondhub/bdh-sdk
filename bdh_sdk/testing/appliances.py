@@ -27,6 +27,7 @@ Use it with :func:`install_fake_appliances`::
 """
 import asyncio
 import contextlib
+import dataclasses
 import hashlib
 import itertools
 import json
@@ -320,7 +321,8 @@ class FakeAppliances:
         self._up()
         app = self._caller(app_id)
         with self._lock:
-            return {"appliances": [a["ref"].to_dict() for a in self.appliances.values() if a["connector"] == app]}
+            return {"appliances": [dataclasses.replace(a["ref"], binding_gen=a["binding_gen"]).to_dict()
+                                   for a in self.appliances.values() if a["connector"] == app]}
 
     def describe(self, app_id, payload):
         self._up()

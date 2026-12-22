@@ -105,6 +105,8 @@ class MemorySecretBackend:
         self._revs.pop((app_id, name), None)
 
     def delete(self, app_id, name):
+        if (app_id, name) in self._revs:
+            raise ValueError("a versioned secret can't be deleted")
         self._data.pop((app_id, name), None)
         self._revs.pop((app_id, name), None)
 
@@ -202,5 +204,9 @@ def get_record(name, *, app=None):
 
 
 def delete(name, *, app=None):
-    """Forget the secret ``name``; no error if it isn't set."""
+    """Forget the secret ``name``; no error if it isn't set.
+
+    Raises ``ValueError`` for a versioned secret (one written with ``rev``):
+    the hub refuses to delete those, and the value and ``rev`` stay.
+    """
     _backend.delete(_app(app), check_name(name))
