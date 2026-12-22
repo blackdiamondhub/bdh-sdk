@@ -11,7 +11,7 @@ entry and the hub's ``ApplianceContract`` row (``docs/appliance-seam.md``)::
                                            "confirm": "screen", "observe": None, "guest": False}}}
 
 Base types (``lights/1``, ``pet_feeder/1``, ``water_heater/1``,
-``heat_pump/1``, ``generator/1``) live in :data:`BASE` and are owned by the hub. An app adds
+``heat_pump/1``, ``generator/1``, ``laundry/1``) live in :data:`BASE` and are owned by the hub. An app adds
 an :class:`Extension` of one base type, namespaced by its own app id
 (``gemstone.lights/1``); its sensors and controls start with ``<owner>_``.
 
@@ -33,6 +33,9 @@ __all__ = [
     "CONTROL_KINDS",
     "EXERCISE_RESULTS",
     "GENERATOR_STATES",
+    "LAUNDRY_KINDS",
+    "LAUNDRY_PHASES",
+    "LAUNDRY_STATES",
     "PRINCIPAL_CLASSES",
     "SENSITIVE_BASES",
     "SENSITIVITIES",
@@ -710,12 +713,34 @@ BASE = {c.id: c for c in (
         "maintenance_due": SensorDef(BOOL),
         "fault_codes": SensorDef(LIST),
     }),
+    # A washer, dryer or combo, monitor-only (no controls). ``state`` is one of LAUNDRY_STATES,
+    # ``kind`` one of LAUNDRY_KINDS and ``phase`` one of LAUNDRY_PHASES; times are whole seconds
+    # and epoch seconds (None when not observed).
+    Contract("laundry/1", "Laundry machine", sensors={
+        "online": SensorDef(BOOL, required=True),
+        "state": SensorDef(STR, required=True),
+        "kind": SensorDef(STR),
+        "cycle": SensorDef(STR),
+        "phase": SensorDef(STR),
+        "remaining_s": SensorDef(NUM, "s"),
+        "delay_remaining_s": SensorDef(NUM, "s"),
+        "door_open": SensorDef(BOOL),
+        "door_locked": SensorDef(BOOL),
+        "cycle_started_at": SensorDef(NUM),
+        "last_finished_at": SensorDef(NUM),
+        "fault_codes": SensorDef(LIST),
+    }),
 )}
 
 #: ``generator/1`` ``state`` values: the engine/readiness state, never the hub's verdict.
 GENERATOR_STATES = ("ready", "running", "exercising", "warning", "fault", "off", "offline", "unknown")
 #: ``generator/1`` ``exercise_result`` values for the latest judged exercise occurrence.
 EXERCISE_RESULTS = ("ok", "failed", "missed", "skipped", "unconfirmed", "pending")
+#: ``laundry/1`` ``state``, ``kind`` and ``phase`` values.
+LAUNDRY_STATES = ("off", "standby", "running", "paused", "delayed", "finished", "fault", "unknown")
+LAUNDRY_KINDS = ("washer", "dryer", "combo")
+LAUNDRY_PHASES = ("fill", "wash", "rinse", "spin", "drain", "dry", "cool_down", "steam", "tumble",
+                  "other", "none")
 
 
 # -- extensions ------------------------------------------------------------------------------------

@@ -51,7 +51,7 @@ _READ_OPS = frozenset({
     "settings.get", "state.get", "state.keys", "hub.brand",
     "ha.get_entity_state", "ha.get_entity_states", "ha.get_history",
     "ha.get_all_states", "ha.get_static", "ha.instances", "ha.registry", "speakers.list", "speakers.devices",
-    "secrets.get",
+    "secrets.get", "secrets.get_record", "hub.quiet_hours",
     "displays.status", "stays.current", "tools.list", "assistant.status",
     "appliances.mine", "appliances.state", "appliances.history", "appliances.command_status",
     "appliances.next_allowed", "appliances.open_commands",
@@ -531,7 +531,45 @@ class SecretsBackend:
     def delete(self, app_id, name):
         with self._lock:
             self._cache.pop(name, None)
-        self.client.call("secrets.delete", {"name": name})
+        try:
+            self.client.call("secrets.delete", {"name": name})
+        except BrokerError as exc:
+            if exc.code == "versioned":
+                raise ValueError("a versioned secret can't be deleted") from None
+            raise
+
+    def get_record(self, app_id, name):
+        """Uncached: the fence needs the hub's current answer."""
+        from . import secrets
+        try:
+            res = self.client.call("secrets.get_record", {"name": name})
+        except BrokerError as exc:
+            if exc.code in ("unknown_op", "not_found"):
+                raise secrets.Unsupported("this hub can't fence secret writes") from None
+            raise
+        if not isinstance(res, dict) or res.get("fenced") is not True:
+            raise secrets.Unsupported("this hub can't fence secret writes")
+        found = res.get("found") is True
+        return secrets.Record(res.get("value") if found else None, res.get("rev") if found else None,
+                              res.get("cred_rev") or "")
+
+    def set_fenced(self, app_id, name, value, rev=None, cred_rev=None):
+        from . import secrets
+        # Probe with the read-only op first: an older hub would take a fenced
+        # set as a plain overwrite, so nothing is written unless it can fence.
+        self.get_record(app_id, name)
+        payload = {"name": name, "value": value}
+        if rev is not None:
+            payload["rev"] = rev
+        if cred_rev is not None:
+            payload["cred_rev"] = cred_rev
+        with self._lock:
+            self._cache.pop(name, None)
+        res = self.client.call("secrets.set", payload)
+        # An older hub ignores rev and answers nothing: never treat that as fenced.
+        if not isinstance(res, dict) or res.get("result") not in secrets.SET_RESULTS:
+            raise secrets.Unsupported("this hub didn't fence the write")
+        return secrets.SetResult(res["result"], res.get("rev"))
 
     def clear(self):
         with self._lock:
@@ -724,16 +762,27 @@ class SpeakersBackend:
         # A hub from before SDK 0.50 only has the (id, label) list.
         return [speakers._from_pair(i, label) for i, label in self.list_speakers()]
 
-    def announce(self, message, speakers, volume=None, chime=None, tts_engine=None, voice=None, detail=False):
+    def announce(self, message, speakers, volume=None, chime=None, tts_engine=None, voice=None, detail=False,
+                 respect_quiet_hours=False):
+        from . import speakers as sdk_speakers
         payload = {"message": message, "speakers": list(speakers), "volume": volume,
                    "chime": chime, "voice": voice}
         if tts_engine is not None:
             payload["tts_engine"] = tts_engine
         if detail:
             payload["detail"] = True
-        result = self._call("announce", payload, timeout=120)
+        if respect_quiet_hours:
+            payload["respect_quiet_hours"] = True
+        try:
+            result = self._call("announce", payload, timeout=120)
+        except BrokerError as exc:
+            if exc.code == "unavailable" and not exc.maybe_sent:
+                raise sdk_speakers.NotSent(str(exc), exc.code, exc.status, maybe_sent=False) from None
+            raise
         if detail:
             return result if isinstance(result, (dict, list)) else {}
+        if respect_quiet_hours and result == sdk_speakers.QUIET:
+            return result
         return result or []
 
     def play(self, audio, speakers, volume=None, night=False, detail=False):
