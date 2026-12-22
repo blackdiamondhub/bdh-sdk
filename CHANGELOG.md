@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.68.0 (2026-12-22)
+
+- Final release of 0.68.0b1 and 0.68.0b2.
+- `PluginSpec` with no account and no settings no longer fails in `_check_account` (#142).
+
 ## 0.68.0b2 (2026-12-22)
 
 - `account_accept` answers 400 for an integer deadline too large for a float. It used to raise `OverflowError` from `math.isfinite()` and answer 500. The range check now runs first.
