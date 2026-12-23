@@ -3,7 +3,7 @@
 ## 0.68.0 (2026-12-22)
 
 - Final release of 0.68.0b1 and 0.68.0b2.
-- `PluginSpec` with no account and no settings no longer fails in `_check_account` (#142).
+- `PluginSpec` without an account whose `settings` hold a non-`Setting` entry no longer raises `AttributeError` in `_check_account`; it reaches the hub's normal settings validation again (#142).
 
 ## 0.68.0b2 (2026-12-22)
 
