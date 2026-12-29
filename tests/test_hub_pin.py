@@ -150,7 +150,9 @@ class SkipTests(unittest.TestCase):
                 (404, None, "/repos/x/commits?sha=main"),
                 (502, None, "/repos/x/compare/a...b"),
             ]:
-                def urlopen(req, timeout=None, _e=http_error(code, remaining)):
+                err = http_error(code, remaining)
+
+                def urlopen(req, timeout=None, _e=err):
                     raise _e
                 hub_pin.urllib.request.urlopen = urlopen
                 with self.assertRaises(hub_pin.Skip, msg=code):
