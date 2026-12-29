@@ -4,7 +4,8 @@ name: Hub pin
 # main and include its latest stack-e2e/tests/e2e changes (#144). Runs on
 # every PR and push, and nightly so hub drift shows up without an SDK change
 # (a failed nightly run is just a red run; nothing else is posted).
-# Skips with a warning if the GitHub API can't answer; never fails falsely.
+# Skips with a warning only on an outage (rate limit, 5xx, network); the log
+# says "online check performed" or "online check skipped: <reason>".
 
 on:
   pull_request:

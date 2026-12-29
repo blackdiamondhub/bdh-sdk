@@ -9,8 +9,9 @@ CI only; the `bdh_sdk` package is unchanged from 0.68.0.
   an app whose catalog has only beta entries (door_watch 0.1.0b1) failed stack-e2e (#144).
 - New `hub-pin.yml` workflow (`.github/scripts/hub_pin.py`, on PRs, pushes and nightly): fails when that pin isn't a full
   SHA, the pins disagree, the pin isn't on hub main, or it is behind the newest hub
-  commit that touched `stack-e2e.yml` or `tests/e2e/`. Skips with a warning when the
-  GitHub API can't answer (rate limit, no access, network).
+  commit that touched `stack-e2e.yml` or `tests/e2e/`. Skips with a warning only on an
+  outage (rate limit, 5xx, network); access errors are retried anonymously and fail if
+  they persist.
 
 ## 0.68.0 (2026-12-22)
 
