@@ -105,9 +105,9 @@ def fake_api(main_vs_pin, latest, latest_vs_pin, fail=None):
                 raise exc
         if path.startswith(f"/repos/{hub_pin.HUB_REPO}/commits?"):
             return [{"sha": latest, "commit": {"message": "hub fix (#609)\n\nbody"}}] if latest else []
-        if path.endswith(f"/compare/main...{PIN}"):
+        if "/compare/main..." in path:
             return {"status": main_vs_pin}
-        if path.endswith(f"/compare/{latest}...{PIN}"):
+        if f"/compare/{latest}..." in path:
             return {"status": latest_vs_pin}
         raise AssertionError(path)
     get.calls = calls
@@ -246,16 +246,18 @@ class ApiGetTests(unittest.TestCase):
     COMPARE = "/repos/x/compare/main...abc"
 
     def test_outages_skip(self):
-        for err in (
-            http_error(403, {"x-ratelimit-remaining": "0"}),
-            http_error(403, {"retry-after": "60"}),
-            http_error(403, body=b'{"message": "You have exceeded a secondary rate limit"}'),
-            http_error(429),
-            http_error(502),
-            urllib.error.URLError("no route"),
-            TimeoutError(),
+        # Factories: an HTTPError's body can only be read once.
+        for make in (
+            lambda: http_error(403, {"x-ratelimit-remaining": "0"}),
+            lambda: http_error(403, {"retry-after": "60"}),
+            lambda: http_error(403, body=b'{"message": "You have exceeded a secondary rate limit"}'),
+            lambda: http_error(429),
+            lambda: http_error(502),
+            lambda: urllib.error.URLError("no route"),
+            lambda: TimeoutError(),
         ):
             for token in ("", "t"):
+                err = make()
                 get = hub_pin.api_get(token, urlopen=scripted([err]))
                 with self.assertRaises(hub_pin.Skip, msg=(err, token)):
                     get(self.COMMITS)

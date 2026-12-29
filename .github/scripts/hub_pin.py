@@ -151,7 +151,7 @@ def api_get(token, urlopen=None):
         except urllib.error.HTTPError as e:
             try:
                 body = e.read().decode("utf-8", "replace") if e.fp else ""
-            except Exception:
+            except (OSError, ValueError):
                 body = ""
             if _is_rate_limited(e, body):
                 raise Skip(f"rate limited (HTTP {e.code}) on {path}") from None
