@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.68.1 (2026-12-29)
+
+CI only; the `bdh_sdk` package is unchanged from 0.68.0.
+
+- `app-ci.yml` (and the SDK's own `ci.yml`) call the hub's `stack-e2e.yml` at
+  `11e847d9` (hub#609), which sorts catalog versions in PEP 440 order. Before it,
+  an app whose catalog has only beta entries (door_watch 0.1.0b1) failed stack-e2e (#144).
+- New `hub-pin` CI job (`.github/scripts/hub_pin.py`): fails when that pin isn't a full
+  SHA, the pins disagree, the pin isn't on hub main, or it is behind the newest hub
+  commit that touched `stack-e2e.yml` or `tests/e2e/`. Skips with a warning when the
+  GitHub API can't answer (rate limit, no access, network).
+
 ## 0.68.0 (2026-12-22)
 
 - Final release of 0.68.0b1 and 0.68.0b2.

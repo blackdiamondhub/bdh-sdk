@@ -104,10 +104,27 @@ jobs:
           python -m pip install -e ".[runtime]"
           python -m unittest tests.test_scrollhint tests.test_settings_layout -v
 
+  hub-pin:
+    # The hub commit app-ci.yml and this file pin for stack-e2e.yml must be on
+    # hub main and include its latest stack-e2e/tests/e2e changes (#144).
+    # Skips with a warning if the GitHub API can't answer; never fails falsely.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check the hub pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/hub_pin.py
+
   stack-e2e:
     # This SDK installed into the app runtime and building the apps, with the
     # hub and supervisor pinned by the hub's tests/e2e/stack.lock.json.
-    uses: blackdiamondhub/BlackDiamondHub/.github/workflows/stack-e2e.yml@b106d68367b10e64228bc0573728b9ade58760ef
+    uses: blackdiamondhub/BlackDiamondHub/.github/workflows/stack-e2e.yml@11e847d9f48ec86ebdc964d4d39cbfa80a5502f5
     with:
       sdk_repo: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
       sdk_ref: ${{ github.event.pull_request.head.sha || github.sha }}
