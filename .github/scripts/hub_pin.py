@@ -5,14 +5,20 @@ That commit also fixes the hub's tests/e2e (catalog.py, stack.lock.json), so a
 pin left behind a hub fix keeps the old bug in every app's CI: 0.68.0 pinned a
 hub commit from before hub#609 and beta-only apps failed stack-e2e.
 
-Offline (always): every pin is a full 40-hex SHA and all pins agree.
+Offline (always): each workflow in WORKFLOWS calls the hub's stack-e2e.yml, every
+hub pin is a full 40-hex SHA, and all pins agree.
 Online (GitHub API): the pin is on hub main, and no hub main commit that
-touched stack-e2e.yml or tests/e2e/ is missing from it. No token, rate limits
-or network trouble skip the online part with a warning, never a false failure.
+touched stack-e2e.yml or tests/e2e/ is missing from it.
+
+Only an outage skips the online part (rate limit, 5xx, network): a warning and
+exit 0. A proven finding still fails even if a later lookup is skipped. An
+auth/access error with a token is retried anonymously (the hub is public); one
+that persists fails, so a broken setup can't stay green.
 
     python .github/scripts/hub_pin.py [--offline]
 
-Uses GH_TOKEN or GITHUB_TOKEN when set; works without one on a public hub.
+Uses GH_TOKEN or GITHUB_TOKEN when set. The log says "online check performed"
+or "online check skipped: <reason>".
 """
 import json
 import os
@@ -25,12 +31,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 HUB_REPO = "blackdiamondhub/BlackDiamondHub"
+STACK_E2E = ".github/workflows/stack-e2e.yml"
 WORKFLOWS = (
     ROOT / ".github" / "workflows" / "app-ci.yml",
     ROOT / ".github" / "workflows" / "ci.yml",
 )
 # Hub paths whose changes reach callers of stack-e2e.yml.
-WATCHED_PATHS = (".github/workflows/stack-e2e.yml", "tests/e2e")
+WATCHED_PATHS = (STACK_E2E, "tests/e2e")
 API = "https://api.github.com"
 
 USES_RE = re.compile(
@@ -41,7 +48,11 @@ SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 class Skip(Exception):
-    """The API can't answer (no access, rate limit, network): skip, don't fail."""
+    """GitHub can't answer right now (rate limit, 5xx, network): skip, don't fail."""
+
+
+class ApiError(Exception):
+    """GitHub answered with an error that isn't an outage: fail."""
 
 
 def parse_pins(text):
@@ -50,104 +61,140 @@ def parse_pins(text):
 
 
 def offline_problems(pins_by_file):
-    """Problems visible without the API. pins_by_file: {name: [(workflow, ref)]}."""
+    """Problems visible without the API. pins_by_file: {name: [(workflow, ref)]}.
+
+    Every file given must call the hub's stack-e2e.yml.
+    """
     problems = []
     refs = set()
     for name, pins in pins_by_file.items():
+        if not any(workflow == STACK_E2E for workflow, _ in pins):
+            problems.append(f"{name}: no `uses: {HUB_REPO}/{STACK_E2E}@<sha>` call")
         for workflow, ref in pins:
             refs.add(ref)
             if not SHA_RE.match(ref):
                 problems.append(f"{name}: {workflow}@{ref} is not a full 40-character commit SHA")
     if len(refs) > 1:
         problems.append("hub pins disagree: " + ", ".join(sorted(refs)) + " (move them together)")
-    if not refs:
-        problems.append(f"no {HUB_REPO} workflow pin found in " + ", ".join(pins_by_file))
     return problems
 
 
 def online_problems(pin, get):
-    """Problems from the hub's history. get(path) returns parsed JSON or raises Skip.
+    """(problems, skips) from the hub's history. get(path) returns parsed JSON,
+    or raises Skip (outage) or ApiError (a problem).
 
     The pin must be an ancestor of (or equal to) hub main, and must contain the
-    newest main commit touching each WATCHED_PATHS entry.
+    newest main commit touching each WATCHED_PATHS entry. Each lookup is
+    independent: a Skip in one is recorded and never hides another's finding.
     """
-    problems = []
-    # History first: a repo we can't read raises Skip here, before a compare
-    # 404 could be mistaken for "the pinned commit doesn't exist".
-    latest_by_path = {}
+    problems, skips = [], []
+
+    try:
+        status = get(f"/repos/{HUB_REPO}/compare/main...{pin}")["status"]
+        if status not in ("identical", "behind"):
+            problems.append(f"hub pin {pin} is not on hub main (compare main...pin: {status})")
+            return problems, skips
+    except Skip as e:
+        skips.append(str(e))
+    except ApiError as e:
+        problems.append(f"GitHub API error: {e}")
+
     for path in WATCHED_PATHS:
-        q = urllib.parse.urlencode({"sha": "main", "path": path, "per_page": 1})
-        latest_by_path[path] = get(f"/repos/{HUB_REPO}/commits?{q}")
-    status = get(f"/repos/{HUB_REPO}/compare/main...{pin}")["status"]
-    if status not in ("identical", "behind"):
-        problems.append(f"hub pin {pin} is not on hub main (compare main...pin: {status})")
-        return problems
-    for path, commits in latest_by_path.items():
-        if not commits:
-            continue
-        latest = commits[0]["sha"]
-        if latest == pin:
-            continue
-        status = get(f"/repos/{HUB_REPO}/compare/{latest}...{pin}")["status"]
-        if status not in ("identical", "ahead"):
-            title = commits[0].get("commit", {}).get("message", "").splitlines()[:1]
-            problems.append(
-                f"hub pin {pin} is behind {latest[:12]} on hub main, which changed {path}"
-                + (f" ({title[0]})" if title else "")
-                + f". Move the pin to {latest} or later."
-            )
-    return problems
+        try:
+            q = urllib.parse.urlencode({"sha": "main", "path": path, "per_page": 1})
+            commits = get(f"/repos/{HUB_REPO}/commits?{q}")
+            if not commits:
+                continue
+            latest = commits[0]["sha"]
+            if latest == pin:
+                continue
+            status = get(f"/repos/{HUB_REPO}/compare/{latest}...{pin}")["status"]
+            if status not in ("identical", "ahead"):
+                title = commits[0].get("commit", {}).get("message", "").splitlines()[:1]
+                problems.append(
+                    f"hub pin {pin} is behind {latest[:12]} on hub main, which changed {path}"
+                    + (f" ({title[0]})" if title else "")
+                    + f". Move the pin to {latest} or later."
+                )
+        except Skip as e:
+            skips.append(str(e))
+        except ApiError as e:
+            problems.append(f"GitHub API error: {e}")
+    return problems, skips
 
 
-def api_get(token):
-    def get(path):
+def _is_rate_limited(err, body):
+    if err.code == 429:
+        return True
+    if err.code == 403:
+        return (err.headers.get("x-ratelimit-remaining") == "0"
+                or err.headers.get("retry-after") is not None
+                or "rate limit" in body.lower())
+    return False
+
+
+def api_get(token, urlopen=None):
+    """get(path) for the GitHub API. See Skip / ApiError for how errors map."""
+    opener = urlopen or (lambda req, timeout: urllib.request.urlopen(req, timeout=timeout))
+
+    def once(path, auth):
         req = urllib.request.Request(API + path, headers={
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "bdh-sdk-hub-pin",
         })
-        if token:
-            req.add_header("Authorization", f"Bearer {token}")
+        if auth:
+            req.add_header("Authorization", f"Bearer {auth}")
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with opener(req, timeout=30) as resp:
                 return json.load(resp)
         except urllib.error.HTTPError as e:
-            if e.code in (401, 403, 429):
-                left = e.headers.get("x-ratelimit-remaining")
-                why = "rate limited" if left == "0" or e.code == 429 else f"HTTP {e.code}"
-                raise Skip(f"{why} on {path}" + ("" if token else " (no token)")) from None
-            if e.code == 404 and "/compare/" not in path:
-                raise Skip(f"HTTP 404 on {path}: no access to {HUB_REPO}?") from None
-            if e.code == 404:
-                # The repo answered but the commit isn't in it.
-                return {"status": "missing"}
+            try:
+                body = e.read().decode("utf-8", "replace") if e.fp else ""
+            except Exception:
+                body = ""
+            if _is_rate_limited(e, body):
+                raise Skip(f"rate limited (HTTP {e.code}) on {path}") from None
             if e.code >= 500:
                 raise Skip(f"HTTP {e.code} on {path}") from None
-            raise
+            if auth and e.code in (401, 403, 404):
+                return once(path, "")  # The hub is public: try anonymously.
+            if e.code == 404 and "/compare/" in path:
+                return {"status": "missing"}  # Readable repo, unknown commit.
+            raise ApiError(f"HTTP {e.code} on {path}" + (" (anonymous)" if token else "")) from None
         except (urllib.error.URLError, TimeoutError, OSError) as e:
             raise Skip(f"network error on {path}: {e}") from None
-    return get
+
+    return lambda path: once(path, token)
 
 
-def main(argv):
+def main(argv, get=None):
     pins_by_file = {}
     for wf in WORKFLOWS:
         pins_by_file[wf.relative_to(ROOT).as_posix()] = parse_pins(wf.read_text())
-    problems = offline_problems(pins_by_file)
     for name, pins in pins_by_file.items():
         for workflow, ref in pins:
             print(f"{name}: {HUB_REPO}/{workflow}@{ref}")
-    if not problems and "--offline" not in argv:
+    problems = offline_problems(pins_by_file)
+    if problems:
+        print("hub pin check: online check not run (offline checks failed)")
+    elif "--offline" in argv:
+        print("hub pin check: online check not run (--offline)")
+    else:
         pin = next(ref for pins in pins_by_file.values() for _, ref in pins)
         token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
-        try:
-            problems = online_problems(pin, api_get(token))
-        except Skip as e:
-            print(f"::warning title=hub pin check skipped::{e}. Offline checks passed; "
-                  "ancestry against hub main not verified.")
-            return 0
-        if not problems:
-            print(f"hub pin {pin} is on hub main and has the latest stack-e2e changes.")
+        problems, skips = online_problems(pin, get or api_get(token))
+        if skips:
+            reason = "; ".join(skips)
+            what = "skipped" if not problems else "partly skipped (the findings below still fail)"
+            print(f"hub pin check: online check {what}: {reason}")
+            print(f"::warning title=hub pin check skipped::{reason}")
+        elif not problems:
+            print(f"hub pin check: online check performed: {pin} is on hub main and has "
+                  f"the latest changes to {', '.join(WATCHED_PATHS)}"
+                  + ("" if token else " (anonymous)"))
+        else:
+            print("hub pin check: online check performed")
     for p in problems:
         print(f"::error title=hub pin::{p}")
     return 1 if problems else 0
