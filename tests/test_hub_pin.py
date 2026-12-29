@@ -44,6 +44,11 @@ class ParseTests(unittest.TestCase):
         self.assertTrue(pins["app-ci.yml"], "app-ci.yml has no hub stack-e2e pin")
         self.assertEqual(hub_pin.offline_problems(pins), [])
 
+    def test_guard_runs_on_prs_and_nightly(self):
+        text = (ROOT / ".github" / "workflows" / "hub-pin.yml").read_text()
+        for needle in ("pull_request:", "schedule:", "- cron:", "python .github/scripts/hub_pin.py"):
+            self.assertIn(needle, text)
+
 
 class OfflineTests(unittest.TestCase):
     def test_short_sha_branch_and_tag_fail(self):
