@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.68.3 (2026-12-30)
+
+CI only; the `bdh_sdk` package is unchanged from 0.68.0.
+
+- `app-ci.yml` (and the SDK's own `ci.yml`) call the hub's `stack-e2e.yml` at
+  `a8f211b8` (hub#614). The stack test no longer counts the supervisor's hub-level
+  probe as app traffic, and the `e2e_probe` app declares `min_hub=1` (hub#613).
+  `hub-pin` fails on main until this pin moves (#149).
+
 ## 0.68.2 (2026-12-30)
 
 CI only; the `bdh_sdk` package is unchanged from 0.68.0.
