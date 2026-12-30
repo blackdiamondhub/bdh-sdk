@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.68.2 (2026-12-30)
+
+CI only; the `bdh_sdk` package is unchanged from 0.68.0.
+
+- `app-ci.yml` (and the SDK's own `ci.yml`) call the hub's `stack-e2e.yml` at
+  `1ccd673a` (hub#612). Its stack lock runs the supervisor with container evidence
+  (224da8cf), the app runtime on SDK 0.68.0 (2671537b) and the SDK at `v0` 7011fcb9.
+  `hub-pin` failed on main until this pin moved (#147).
+
 ## 0.68.1 (2026-12-29)
 
 CI only; the `bdh_sdk` package is unchanged from 0.68.0.
