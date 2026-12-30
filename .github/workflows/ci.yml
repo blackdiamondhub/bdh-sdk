@@ -107,7 +107,7 @@ jobs:
   stack-e2e:
     # This SDK installed into the app runtime and building the apps, with the
     # hub and supervisor pinned by the hub's tests/e2e/stack.lock.json.
-    uses: blackdiamondhub/BlackDiamondHub/.github/workflows/stack-e2e.yml@11e847d9f48ec86ebdc964d4d39cbfa80a5502f5
+    uses: blackdiamondhub/BlackDiamondHub/.github/workflows/stack-e2e.yml@510cdff632f1d1fe90eaa943476e8f508222e249
     with:
       sdk_repo: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
       sdk_ref: ${{ github.event.pull_request.head.sha || github.sha }}
