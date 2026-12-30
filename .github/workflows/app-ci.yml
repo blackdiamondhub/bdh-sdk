@@ -775,7 +775,7 @@ jobs:
     # rest of the stack pinned by the hub's tests/e2e/stack.lock.json.
     needs: [sdk, image]
     if: ${{ inputs.stack_e2e && inputs.image }}
-    uses: blackdiamondhub/BlackDiamondHub/.github/workflows/stack-e2e.yml@510cdff632f1d1fe90eaa943476e8f508222e249
+    uses: blackdiamondhub/BlackDiamondHub/.github/workflows/stack-e2e.yml@1ccd673afaeaf8cc97b91dc4e0d1101ac8d01160
     with:
       app_artifact: stack-e2e-app
       # Same rule: empty (or v0) means the SDK the stack's pinned hub uses
