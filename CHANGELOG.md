@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.68.1 (2026-12-29)
+
+CI only; the `bdh_sdk` package is unchanged from 0.68.0.
+
+- `app-ci.yml` (and the SDK's own `ci.yml`) call the hub's `stack-e2e.yml` at
+  `510cdff6` (hub#611). It includes hub#609, which sorts catalog versions in PEP 440
+  order (before it, an app whose catalog has only beta entries, door_watch 0.1.0b1,
+  failed stack-e2e, #144), and hub#611, whose e2e fake Home Assistant answers
+  `list_for_display` so scoped `ha.call` works.
+- New `hub-pin.yml` workflow (`.github/scripts/hub_pin.py`, on PRs, pushes and nightly): fails when that pin isn't a full
+  SHA, the pins disagree, the pin isn't on hub main, or it is behind the newest hub
+  commit that touched `stack-e2e.yml` or `tests/e2e/`. Skips with a warning only on an
+  outage (rate limit, 5xx, network); access errors are retried anonymously and fail if
+  they persist.
+
 ## 0.68.0 (2026-12-22)
 
 - Final release of 0.68.0b1 and 0.68.0b2.
