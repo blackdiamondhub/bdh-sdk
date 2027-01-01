@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.69.0b1 (unreleased)
+
+- `bdh_sdk.network_routes` (#82 in bdh-app-device-control): `status(route)` and
+  `set(route, tv, on, ticket=, request_id=)` for network routes the hub manages, e.g. Sun Peaks'
+  "TVs via USA" UniFi traffic route. New permission `unifi.route:<route>`; `set` needs an admin's
+  action ticket for exactly `{route, tv, on}` and is never retried (a lost answer is `unconfirmed`).
+  The app never sees the UniFi key, the route or any MAC.
+- `bdh.actionTicket({op, args, request_id})` in `embed.js`: asks the hub shell for an admin action
+  ticket (the hub's `/_bdh/tickets/action`); guests get `not_admitted`.
+- `FakeBroker` serves `network_routes.*` from a `MemoryRoutesBackend` (`broker.routes`).
+
 ## 0.68.3 (2026-12-30)
 
 CI only; the `bdh_sdk` package is unchanged from 0.68.0.

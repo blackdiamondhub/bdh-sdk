@@ -515,6 +515,27 @@ never raises for those, so it is safe in an `except` block. Bad arguments raise
 `ValueError`. Without a backend (unit tests) notifications are recorded in
 memory: `notify.sent()`. `FakeBroker` keeps them in `broker.phone_notifications`.
 
+## Network routes (SDK 0.69)
+
+`bdh_sdk.network_routes` lets an app show and switch the TVs on a network route the **hub** manages
+(today: Sun Peaks' "TVs via USA" UniFi traffic route through the WireGuard tunnel to Mercer Island).
+The hub keeps the UniFi console, its key, the pinned route and each TV's UniFi clients; the app sees
+only TV keys, labels and states.
+
+```python
+from bdh_sdk import network_routes as nr
+from bdh_sdk.appliances import ticket
+
+nr.status("tvs_via_usa")      # {"seq", "route_state", "tunnel", "tvs": [{"key","label","mode","state"}]}
+nr.set("tvs_via_usa", "office", True, ticket=ticket(request), request_id=rid)   # {"result": "confirmed", ...}
+```
+
+Declare `unifi.route:tvs_via_usa`. `set` needs an admin's action ticket for exactly `{route, tv, on}`:
+the page gets one with `bdh.actionTicket({op: 'network_routes.set', args: {route, tv, on}, request_id})`
+and posts it (`bdh_ticket`) with the same `request_id`. `result` is `confirmed` (read back),
+`unchanged` or `unconfirmed` (don't retry; read the status again). Drop any status whose `seq` is
+lower than one already shown. See the module docstring for every state and error code.
+
 ## Appliances (connectors)
 
 A *connector* is an app that knows one vendor or model family of appliances

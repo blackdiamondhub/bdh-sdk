@@ -54,7 +54,7 @@ _READ_OPS = frozenset({
     "secrets.get", "secrets.get_record", "hub.quiet_hours",
     "displays.status", "stays.current", "tools.list", "assistant.status",
     "appliances.mine", "appliances.state", "appliances.history", "appliances.command_status",
-    "appliances.next_allowed", "appliances.open_commands",
+    "appliances.next_allowed", "appliances.open_commands", "network_routes.status",
 })
 # Never in _READ_OPS: appliances.preflight (one answer or fail closed) and appliances.command.
 _RETRY_STATUS = frozenset({502, 503, 504})
@@ -590,6 +590,30 @@ class NotifyBackend:
         return bool(res.get("delivered"))
 
 
+class NetworkRoutesBackend:
+    """``network_routes.set_backend`` backend: ``network_routes.status`` / ``set`` via the broker, which
+    takes the app from the token and checks the ``unifi.route:<route>`` grant (and, for ``set``, the
+    admin's action ticket). ``set`` is never retried: a lost answer is ``unconfirmed``."""
+
+    def __init__(self, client):
+        self.client = client
+
+    def _call(self, op, payload, timeout=None):
+        from .network_routes import RouteError
+        try:
+            return self.client.call(op, payload, timeout=timeout) or {}
+        except BrokerError as exc:
+            if op == "network_routes.set" and exc.maybe_sent:
+                return {"route": payload.get("route"), "result": "unconfirmed", "seq": None}
+            raise RouteError(exc.code, str(exc)) from None
+
+    def status(self, payload):
+        return self._call("network_routes.status", payload)
+
+    def set(self, payload):
+        return self._call("network_routes.set", payload, timeout=20.0)
+
+
 class AppliancesBackend:
     """``appliances.set_backend`` backend: ``appliances.report`` / ``event`` /
     ``signal`` via the broker, which takes the app from the token, checks the
@@ -838,6 +862,7 @@ def install(rpc_client=None):
         appliances,
         events,
         ha,
+        network_routes,
         notify,
         secrets,
         settings,
@@ -858,6 +883,7 @@ def install(rpc_client=None):
     storage.set_state_backend(StateBackend(rpc_client))
     secrets.set_backend(SecretsBackend(rpc_client))
     notify.set_backend(NotifyBackend(rpc_client))
+    network_routes.set_backend(NetworkRoutesBackend(rpc_client))
     appliances.set_backend(AppliancesBackend(rpc_client))
     alerts.set_sender(lambda alert: bg.send("alerts.push", alert.as_dict()),
                       lambda app, key: bg.send("alerts.dismiss", {"app": app, "key": key}))
@@ -892,6 +918,7 @@ def uninstall():
         appliances,
         events,
         ha,
+        network_routes,
         notify,
         secrets,
         settings,
@@ -915,6 +942,7 @@ def uninstall():
     storage.set_state_backend(None)
     secrets.set_backend(None)
     notify.set_backend(None)
+    network_routes.set_backend(None)
     appliances.set_backend(None)
     alerts.set_sender(None)
     ha.set_backend(None)

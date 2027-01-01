@@ -179,15 +179,20 @@
         if (extra) for (var k in extra) if (Object.prototype.hasOwnProperty.call(extra, k)) err[k] = extra[k];
         return err;
     }
-    function ask(type, req, timeoutMs, take) {
+    function commandBody(type, req) {
+        if (!req || typeof req.key !== 'string' || typeof req.control !== 'string' || !('value' in req)) {
+            return askError('bad_request', type + ' needs {key, control, value}');
+        }
+        return {key: req.key, control: req.control, value: req.value};
+    }
+    function ask(type, req, timeoutMs, take, body) {
         return new Promise(function (resolve, reject) {
-            if (!req || typeof req.key !== 'string' || typeof req.control !== 'string' || !('value' in req)) {
-                reject(askError('bad_request', type + ' needs {key, control, value}'));
-                return;
-            }
+            var msg = (body || commandBody)(type, req);
+            if (msg instanceof Error) { reject(msg); return; }
             var id = req.request_id ? String(req.request_id) : askId();
             if (pendingAsks[id]) { reject(askError('bad_request', 'request_id already waiting')); return; }
-            if (!send(type, {key: req.key, control: req.control, value: req.value, request_id: id})) {
+            msg.request_id = id;
+            if (!send(type, msg)) {
                 reject(askError('no_shell', 'Open this on the hub to do that.'));
                 return;
             }
@@ -222,6 +227,23 @@
         });
     }
 
+    /* bdh.actionTicket({op, args, request_id?}) -> Promise<{ticket, request_id, expires_in}>:
+     * a one-use admin action ticket for exactly this op and args (e.g. op 'network_routes.set',
+     * args {route, tv, on}), for the page's own backend (body field bdh_ticket, with the same
+     * request_id). Rejects like bdh.ticket; a guest gets err.code 'not_admitted'. */
+    function actionBody(type, req) {
+        if (!req || typeof req.op !== 'string' || !req.op || !req.args || typeof req.args !== 'object'
+                || Array.isArray(req.args)) {
+            return askError('bad_request', 'bdh.actionTicket needs {op, args}');
+        }
+        return {kind: 'action', op: req.op, args: req.args};
+    }
+    function actionTicket(req) {
+        return ask('bdh.ticket', req, 10000, function (d, id) {
+            return {ticket: d.ticket, request_id: id, expires_in: d.expires_in};
+        }, actionBody);
+    }
+
     /* bdh.confirm({key, control, value, request_id?}) -> Promise<{command_id, request_id}>:
      * the hub shows its hold-to-confirm sheet for a control that needs the screen, and
      * submits the command itself once held. Rejects with err.code: cancelled, refused
@@ -245,6 +267,7 @@
         toast: function (message, level) { return send('toast', {message: String(message), level: level || 'info'}); },
         confirm: confirmAny,
         ticket: ticket,
+        actionTicket: actionTicket,
         alert: function (message) { return confirmDialog(message, {cancel: null, danger: false}); },
         on: on,
         stats: function (fn) { if (typeof fn === 'function') statsProviders.push(fn); },

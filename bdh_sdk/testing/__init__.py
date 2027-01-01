@@ -254,6 +254,11 @@ def _anyone(grants, app_id, p):
     return None
 
 
+def _route_rule(grants, app_id, p):
+    route = p.get("route") if isinstance(p.get("route"), str) else ""
+    return None if f"unifi.route:{route}" in grants else f"needs the 'unifi.route:{route}' permission"
+
+
 # What the hub broker checks before running each op (BlackDiamondHub
 # broker/rpc.py). ``rule(grants, app_id, payload)`` returns why the call is
 # refused, or None. The hub's tests check this covers every op it serves.
@@ -298,6 +303,9 @@ PERMISSION_RULES = {
     "lifecycle.wake_at": _anyone,
     "lifecycle.cancel_wake": _anyone,
     "notify.phone": _require("notify.phone"),
+    # The hub checks the admin's action ticket for network_routes.set itself.
+    "network_routes.status": _route_rule,
+    "network_routes.set": _route_rule,
     "appliances.report": _require("appliances.report"),
     "appliances.event": _require("appliances.report"),
     "appliances.signal": _require("appliances.report"),
@@ -460,6 +468,10 @@ class FakeBroker:
         # A bdh_sdk.testing.FakeAppliances answering every appliances.* op (register, preflight,
         # the consumer ops...) with this broker's app_id as the caller; None = reports only.
         self.appliance_hub = None
+        # network_routes.*: a bdh_sdk.network_routes.MemoryRoutesBackend; its RouteError codes come back
+        # as broker errors (409). Set ``routes.tvs`` to {route: [tv dicts]}.
+        from ..network_routes import MemoryRoutesBackend
+        self.routes = MemoryRoutesBackend()
         self.handlers = {}
         self._install = install
         self._server = None
@@ -711,6 +723,13 @@ class FakeBroker:
     def __exit__(self, *exc):
         self.stop()
 
+    def _routes(self, op, p):
+        from ..network_routes import RouteError
+        try:
+            return getattr(self.routes, op.split(".")[1])(p)
+        except RouteError as exc:
+            raise FakeBroker.Error(exc.code, str(exc), 409) from None
+
     def _handle(self, path, headers, raw):
         import fnmatch
 
@@ -783,6 +802,8 @@ class FakeBroker:
             return self._lifecycle(op, p)
         elif op == "notify.phone":
             return self._notify(p)
+        elif op in ("network_routes.status", "network_routes.set"):
+            return self._routes(op, p)
         elif op.startswith("appliances.") and self.appliance_hub is not None:
             return self._appliance_hub(op, p)
         elif op in ("appliances.report", "appliances.event", "appliances.signal"):
