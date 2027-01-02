@@ -557,6 +557,9 @@ jobs:
           python -m pip install --upgrade pip build
           pip install -r hub/requirements.txt
           pip install "$BDH_SDK_SPEC"
+          # The SDK runtime's server: apps' real-iframe tests serve the hub's ASGI front door with it
+          # (device_control#82). Without it those tests fail loudly rather than skip.
+          pip install "uvicorn>=0.30"
           python -m build --wheel -o dist app
           pip install dist/*.whl
 
