@@ -14,32 +14,40 @@ on or off::
     #  "tvs": [{"key": "office", "label": "Office", "mode": "toggle", "state": "off"}, ...]}
 
     nr.set("tvs_via_usa", "office", True, ticket=ticket, request_id=rid)
-    # {"result": "confirmed", "seq": 8, ...same fields as status}
+    # {"route": "tvs_via_usa", "result": "confirmed", "seq": 8}
 
-Both need the ``unifi.route:<route>`` permission. :func:`set` also needs an admin's **action ticket**
+Both need the ``unifi.route:<route>`` permission, and only the app the hub's site config names for the
+route may call them (any other install is ``forbidden``, even with the same grant). :func:`set` also
+needs an admin's **action ticket**
 for exactly this change: the page asks the hub for one with
 ``bdh.actionTicket({op: "network_routes.set", args: {route, tv, on}, request_id})`` and posts it to
 its backend, which passes it on with the same ``request_id`` (:func:`bdh_sdk.appliances.ticket` reads
-it from the request, with the visitor id the hub signed). A guest never gets one.
+it from the request, with the visitor id the hub signed). A guest never gets one, and the backend must
+also check the signed identity is an admin (:func:`bdh_sdk.identity.signed_admin`) before asking.
 
 ``mode`` is ``toggle`` (the admin can turn it on or off), ``network`` (the TV is on a network the
 hub's site config says is always routed; read-only, ``state`` is ``on`` only while that network's route
 is enabled and matches, else ``unknown``) or ``unmapped`` (no UniFi client picked for it in Settings).
 ``state`` is ``on``, ``off``, ``mixed`` (some of its clients listed) or ``unknown``.
 
-``route_state``: ``ok``, ``invalid`` (the route changed in UniFi: fix it in Settings),
-``unreachable``, ``not_configured`` or ``stopped`` (an admin stopped changes). ``tunnel``:
-``connected``, ``down`` or ``unknown``. Nothing here says where a TV's traffic actually goes: if the
-tunnel is down, traffic may fall back to the local internet.
+``state`` is what is **configured** in UniFi (read back), not where the TV's traffic was seen to go:
+nothing here checks egress. Say "On", never "in the USA".
 
-:func:`set` answers ``result``: ``confirmed`` (read back from UniFi), ``unchanged`` (already so; no
+``route_state``: ``ok``, ``invalid`` (the route changed in UniFi: fix it in Settings; ``problem`` says
+how), ``unreachable``, ``not_configured`` or ``stopped`` (an admin stopped changes; ``stop_state`` is
+``disabled`` (read back off), ``unconfirmed`` or ``stopping`` (not finished: treat as unconfirmed)).
+``tunnel``: ``connected``, ``down`` or ``unknown``. If the tunnel is down, traffic may fall back to the
+local internet.
+
+:func:`set` answers only ``{route, result, seq}``; read :func:`status` afterwards for the states.
+``result``: ``confirmed`` (read back from UniFi), ``unchanged`` (already so; no
 write), ``unconfirmed`` (the write may or may not have landed: read the status again, never retry on
-your own) or raises :class:`RouteError` with ``code`` (``not_admitted``, ``bad_ticket``,
-``authority_changed``, ``config_changed``, ``busy``, ``route_invalid``, ``stopped``,
-``not_configured``, ``unifi_error`` (UniFi refused or couldn't be reached; nothing was written),
-``invalid``, ``forbidden``...). ``seq`` orders answers: the hub
-takes it *before* it reads UniFi, so a status with a lower ``seq`` than one already shown is older
-and must be dropped.
+your own; a lost or failed reply from :func:`set` means the same) or raises :class:`RouteError` with
+``code`` (``not_admitted``, ``bad_ticket`` (also a replayed ticket), ``authority_changed``,
+``config_changed``, ``busy``, ``route_invalid``, ``stopped``, ``not_configured``, ``unifi_error``
+(UniFi refused or couldn't be reached; nothing was written), ``invalid``, ``forbidden``...). ``seq``
+orders answers: the hub takes it *before* it reads UniFi, so a status with a lower ``seq`` than one
+already shown is older and must be dropped.
 
 In a container (after :func:`bdh_sdk.rpc.install`) the calls go to the broker as
 ``network_routes.status`` / ``network_routes.set``. Without a backend, :class:`MemoryRoutesBackend`
@@ -93,39 +101,55 @@ def action_args(route, tv, on):
 
 class MemoryRoutesBackend:
     """In-memory routes for tests: ``tvs`` is ``{route: [{"key", "label", "mode", "state"}]}``;
-    :meth:`set` flips a toggle TV and records the call in ``calls`` (the ticket as given)."""
+    :meth:`set` flips a toggle TV and records the call in ``calls`` (the ticket as given), answering
+    ``{route, result, seq}`` like the hub. Set ``forbidden = True`` to act as another app's install
+    (every call is refused ``forbidden``), ``tunnel`` / ``route_state`` / ``stop_state`` to shape status."""
 
     def __init__(self, tvs=None):
         self.tvs = tvs if tvs is not None else {}
         self.calls = []
         self.seq = 0
         self.tunnel = "connected"
+        self.route_state = "ok"
+        self.stop_state = None
+        self.forbidden = False
+
+    def _check(self):
+        if self.forbidden:
+            raise RouteError("forbidden", "this route belongs to another app")
 
     def _answer(self, route):
         if route not in self.tvs:
             return {"route": route, "configured": False, "seq": self.seq, "route_state": "not_configured",
                     "tunnel": "unknown", "tvs": []}
-        return {"route": route, "configured": True, "seq": self.seq, "route_state": "ok",
-                "tunnel": self.tunnel, "tvs": [dict(tv) for tv in self.tvs[route]]}
+        out = {"route": route, "configured": True, "seq": self.seq, "route_state": self.route_state,
+               "tunnel": self.tunnel, "tvs": [dict(tv) for tv in self.tvs[route]]}
+        if self.route_state == "stopped":
+            out["stop_state"] = self.stop_state or "stopping"
+        return out
 
     def status(self, payload):
+        self._check()
         return self._answer(payload["route"])
 
     def set(self, payload):
         self.calls.append(dict(payload))
+        self._check()
         route = payload["route"]
         if not payload.get("ticket"):
             raise RouteError("bad_ticket")
+        if self.route_state == "stopped":
+            raise RouteError("stopped")
         for tv in self.tvs.get(route, ()):
             if tv["key"] == payload["tv"]:
                 if tv["mode"] != "toggle":
                     raise RouteError("invalid", "that TV can't be changed here")
                 want = "on" if payload["on"] else "off"
                 if tv["state"] == want:
-                    return {**self._answer(route), "result": "unchanged"}
+                    return {"route": route, "result": "unchanged", "seq": self.seq}
                 tv["state"] = want
                 self.seq += 1
-                return {**self._answer(route), "result": "confirmed"}
+                return {"route": route, "result": "confirmed", "seq": self.seq}
         raise RouteError("invalid", "no such TV")
 
 

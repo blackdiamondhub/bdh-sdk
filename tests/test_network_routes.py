@@ -57,6 +57,33 @@ class ArgsTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "invalid")
         self.assertFalse(nr.status("other_route")["configured"])
 
+    def test_set_answers_only_route_result_and_seq(self):
+        # Code-review check 5: the app re-reads status; set never carries states it could show stale.
+        res = nr.set("tvs_via_usa", "office", True, ticket="t", request_id="r1")
+        self.assertEqual(res, {"route": "tvs_via_usa", "result": "confirmed", "seq": 1})
+        self.assertEqual(set(nr.set("tvs_via_usa", "office", True, ticket="t", request_id="r2")),
+                         {"route", "result", "seq"})
+
+    def test_another_apps_install_is_forbidden(self):
+        nr.backend().forbidden = True
+        for call in (lambda: nr.status("tvs_via_usa"),
+                     lambda: nr.set("tvs_via_usa", "office", True, ticket="t", request_id="r1")):
+            with self.assertRaises(nr.RouteError) as ctx:
+                call()
+            self.assertEqual(ctx.exception.code, "forbidden")
+        self.assertEqual(nr.backend().tvs["tvs_via_usa"][0]["state"], "off")
+
+    def test_a_stopped_route_says_how_far_the_stop_got(self):
+        b = nr.backend()
+        b.route_state = "stopped"
+        self.assertEqual(nr.status("tvs_via_usa")["stop_state"], "stopping")
+        b.stop_state = "disabled"
+        self.assertEqual(nr.status("tvs_via_usa")["stop_state"], "disabled")
+        with self.assertRaises(nr.RouteError) as ctx:
+            nr.set("tvs_via_usa", "office", True, ticket="t", request_id="r1")
+        self.assertEqual(ctx.exception.code, "stopped")
+        self.assertNotIn("stop_state", {**nr.status("other_route")})
+
 
 class BrokerTests(unittest.TestCase):
     def broker(self, permissions):
@@ -103,6 +130,17 @@ class BrokerTests(unittest.TestCase):
         with self.assertRaises(nr.RouteError) as ctx:
             backend.set({"route": "tvs_via_usa", "tv": "office", "on": True, "ticket": "t", "request_id": "r"})
         self.assertEqual(ctx.exception.code, "busy")
+
+    def test_a_hub_error_reply_to_set_is_unconfirmed_not_a_failure(self):
+        # Code-review check 5: a 5xx (the hub may have written) reads as "may have landed", never "failed".
+        client = mock.Mock()
+        client.call.side_effect = rpc.BrokerError("boom", "error", 500, maybe_sent=True)
+        res = rpc.NetworkRoutesBackend(client).set({"route": "tvs_via_usa", "tv": "office", "on": True,
+                                                    "ticket": "t", "request_id": "r"})
+        self.assertEqual(res, {"route": "tvs_via_usa", "result": "unconfirmed", "seq": None})
+        client.call.side_effect = rpc.BrokerError("boom", "error", 500, maybe_sent=True)
+        with self.assertRaises(nr.RouteError):  # a status read is never turned into an answer
+            rpc.NetworkRoutesBackend(client).status({"route": "tvs_via_usa"})
 
     def test_uninstall_restores_memory(self):
         self.broker(("unifi.route:tvs_via_usa",))
