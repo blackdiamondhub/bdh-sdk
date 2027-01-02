@@ -174,3 +174,24 @@ test('confirm refusals pass through with the hub words', async () => {
     await assert.rejects(p, { code, message: 'Words' });
   }
 });
+
+test('actionTicket posts kind action with exactly op/args/request_id and resolves on its reply', async () => {
+  const f = load();
+  const args = { route: 'tvs_via_usa', tv: 'office', on: true };
+  const p = f.bdh.actionTicket({ op: 'network_routes.set', args, request_id: 'a-1', key: 'x', app_id: 'evil' });
+  assert.deepStrictEqual(plain(f.asks()), [{ target: HUB, msg: { bdh: 1, type: 'bdh.ticket', kind: 'action', op: 'network_routes.set', args, request_id: 'a-1' } }]);
+  f.deliver({ type: 'bdh.ticket.result', request_id: 'a-1', ok: true, ticket: 'bdhat1.abc', expires_in: 30 });
+  assert.deepStrictEqual(plain(await p), { ticket: 'bdhat1.abc', request_id: 'a-1', expires_in: 30 });
+});
+
+test('actionTicket passes a guest refusal through and refuses bad requests locally', async () => {
+  const f = load();
+  const p = f.bdh.actionTicket({ op: 'network_routes.set', args: { tv: 'office', on: true }, request_id: 'a-2' });
+  f.deliver({ type: 'bdh.ticket.result', request_id: 'a-2', ok: false, error: 'not_admitted' });
+  await assert.rejects(p, { code: 'not_admitted' });
+  const before = f.asks().length;
+  await assert.rejects(f.bdh.actionTicket({ args: {} }), { code: 'bad_request' });
+  await assert.rejects(f.bdh.actionTicket({ op: 'x', args: [1] }), { code: 'bad_request' });
+  await assert.rejects(f.bdh.actionTicket({ op: 'x' }), { code: 'bad_request' });
+  assert.strictEqual(f.asks().length, before);
+});

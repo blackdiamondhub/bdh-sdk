@@ -85,6 +85,8 @@ SOURCE_KINDS = ("bridge", "self", "hybrid")
 #   appliances.control:<contract>[.<control|*>]
 #                                command them, with a principal's ticket (client.command); a bare
 #                                contract means every control. "*" never covers a sensitive contract.
+#   unifi.route:<route>          see and (with an admin's action ticket) switch the TVs on a network route the
+#                                hub manages, e.g. unifi.route:tvs_via_usa (bdh_sdk.network_routes)
 #   reads:<contract id>          read other apps' datasets of a contract, e.g. reads:calendar.upcoming/1
 #                                (bdh_sdk.contracts; added for each reads={"contract", "why"} entry)
 _ENTITY_GLOB = r"[a-z0-9_*]+(\.[a-z0-9_*]+)?"
@@ -104,7 +106,8 @@ _PERMISSION_RE = re.compile(
     r"(@(none|([a-z0-9_]+:)?(pick:[a-z0-9_]+\.[a-z0-9_*]+|approve:scene|[a-z0-9_]+\.[a-z0-9_]+)))?"
     rf"|events\.(publish|subscribe):{_TOPIC_GLOB}"
     r"|alerts|speakers|media|displays\.read|stays\.read|tools|assistant\.control|notify\.phone|prefs\.read"
-    rf"|appliances\.report|appliances\.register|{_APPLIANCE_PERMISSION}|reads:{CONTRACT_ID})"
+    rf"|appliances\.report|appliances\.register|{_APPLIANCE_PERMISSION}|reads:{CONTRACT_ID}"
+    r"|unifi\.route:[a-z][a-z0-9_]{0,39})"
 )
 
 
