@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.69.0b1 (unreleased)
+## 0.69.0b1 (2027-01-02)
 
 - `bdh_sdk.network_routes` (#82 in bdh-app-device-control): `status(route)` and
   `set(route, tv, on, ticket=, request_id=)` for network routes the hub manages, e.g. Sun Peaks'
